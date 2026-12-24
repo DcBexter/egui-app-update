@@ -8,7 +8,7 @@
 
 ## Für Entwickler
 
-- Installer: `#define OhneLizenz` für Repos ohne `LICENSE`.
+- Installer: `#define OhneLizenz` für Repos ohne `LICENSE`, `#define Modus32` für Programme, deren früheres Setup nicht im 64-Bit-Modus lief.
 
 ## Neu in 0.4.0
 

@@ -10,6 +10,8 @@
 ;   #define Exe "Pixel-Panel.exe"    Programmdatei nach dem Installieren, sonst der Name mit .exe
 ;   #define StartFlags "unchecked"   „Programm starten“ am Ende nicht angehakt
 ;   #define NurDeutsch
+;   #define Modus32                  für Programme, deren früheres Setup ohne ArchitecturesInstallIn64BitMode war.
+;                                    Sonst entsteht beim Aktualisieren ein zweites Deinstallationsprogramm.
 ;   #define OhneLizenz               das Repo hat keine Datei LICENSE
 ;   #define Datei "Foto-Pruefer"     Anfang der Setup-Datei, sonst der Name mit Bindestrichen
 ; Eigene Abschnitte stehen im Programm davor oder dahinter, auch ein zweites [Setup] oder [Code]. Pfade gelten ab packaging.
@@ -43,7 +45,9 @@ DisableReadyPage=yes
 ; ohne Administratorrechte in das eigene Konto, dort kann sich das Programm selbst aktualisieren
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
+#ifndef Modus32
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 SetupIconFile=icon.ico
 UninstallDisplayName={#Name}
 UninstallDisplayIcon={app}\{#Exe}
