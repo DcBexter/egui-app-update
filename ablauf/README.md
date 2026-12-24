@@ -1,0 +1,31 @@
+# Ablauf und Installer für alle Programme
+
+Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übergibt nur, was ihm eigen ist, zum Abschauen: [Pixel Panel](https://github.com/DcBexter/pixel-panel/tree/main/.github/workflows).
+
+| Teil | Aufgabe |
+| --- | --- |
+| [`ablauf/pruefen`](pruefen/action.yml) | Format, Clippy und Tests. Eine Action, damit die Pflichtprüfungen auf `main` ihre Namen behalten. |
+| [`rust-vorbereiten.yml`](../.github/workflows/rust-vorbereiten.yml) | Entscheidet, ob zu bauen und zu veröffentlichen ist, und stellt die Neuerungen bereit |
+| [`rust-pakete.yml`](../.github/workflows/rust-pakete.yml) | Baut Setup, `.deb`, `.rpm` und `.tar.gz`. Installiert, startet und entfernt jedes, das Setup auch über die letzte Version. |
+| [`rust-release.yml`](../.github/workflows/rust-release.yml) | Veröffentlicht als GitHub-Release, wenn es eine neue Version gibt |
+| [`installer/basis.iss`](../installer/basis.iss) | Der gemeinsame Teil des Setups. `packaging/windows.iss` im Programm bindet ihn ein. |
+| [`rust.json`](../rust.json) | Vorgabe für Renovate: `"extends": ["github>DcBexter/rust-bausteine:rust"]` |
+
+Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. Programme nennen den vollen Commit und dahinter die Version: `uses: DcBexter/rust-bausteine/ablauf/pruefen@<Commit> # v0.2.0`. So findet Renovate die nächste.
+
+## Neuerungen schreiben
+
+Sie erscheinen im Update-Fenster und werden von Menschen gelesen, die das Programm nur benutzen. Also sagen, was sie davon haben, ohne Namen von Bibliotheken, Dateien oder Funktionen:
+
+- Gut: **Updates:** Bricht das Laden ab, geht es beim nächsten Versuch weiter.
+- Nicht: `Updater::install` gibt jetzt `Result` zurück.
+
+Technisches gehört im Release von `rust-bausteine` unter eine andere Überschrift, etwa `## Für Entwickler`. Von selbst kommen nur Punkte unter „Neu in“ und „New in“ in die Programme, und `neuerungen.py` lässt weg, was trotzdem technisch klingt. Bleibt nichts übrig, steht dort „Kleine Verbesserungen im Hintergrund“.
+
+## Eine neue Version kommt in die Programme
+
+1. Hier einen Tag setzen und ein GitHub-Release anlegen, mit den Neuerungen unter `## Neu in 0.2.1` und `## New in 0.2.1`.
+2. Renovate öffnet in jedem Programm einen PR, in Pixel Panel sofort, in den übrigen einen Tag später. Bindet das Programm das Crate ein, erhöht der PR auch die Version des Programms.
+3. Sind die Pflichtprüfungen grün, merged Renovate. Auf `main` entsteht daraus ein Release mit den Neuerungen von hier.
+
+Ein Fehler in Pixel Panel hält die übrigen nicht von selbst auf: Innerhalb des Tages eine berichtigte Version taggen. `0.3.0` nach `0.2.x` heißt, dass sich etwas ändert, worauf Programme sich einstellen müssen. Dieser PR bleibt für einen Menschen offen.

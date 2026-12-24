@@ -1,3 +1,4 @@
+<!-- en: Shared building blocks for my Rust programs: updates, look, installer and release workflow -->
 <h1 align="center"><img src="packaging/logo.png" alt="Rust-Bausteine" width="800"></h1>
 
 <p align="center">
@@ -17,6 +18,8 @@ Hier steht einmal, was sonst in jedem Programm von [DcBexter](https://dcbexter.g
 | Feature | Im Code | Was es macht |
 | --- | --- | --- |
 | `update` | `rust_bausteine::update` | [Updates, Zurückrollen und Über-Fenster](crates/egui-app-update/README.md) |
+
+Auch das Windows-Setup, die Linux-Pakete und der [Ablauf vom Prüfen bis zum Release](ablauf/README.md) kommen von hier.
 
 ## So geht’s
 
