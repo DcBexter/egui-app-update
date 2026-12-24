@@ -1,4 +1,5 @@
-# Format, Clippy und Tests auf beiden Systemen. Das Release macht release.yml.
+# Format, Clippy und Tests auf beiden Systemen, dazu die Skripte und Abläufe, von denen alle Programme abhängen.
+# Das Release macht release.yml.
 name: CI
 
 on:
@@ -17,11 +18,6 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
-  CARGO_PROFILE_DEV_DEBUG: 0
-
 jobs:
   test:
     name: ${{ matrix.os }}
@@ -32,13 +28,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
+      # dieselbe Action wie in den Programmen, hier aus diesem Commit: So fällt ein Fehler darin vor dem Release auf
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo fmt --all --check
-        if: runner.os == 'Linux'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./ablauf/pruefen
+      # ohne Features bindet das Crate nichts ein
+      - run: cargo clippy --locked -p rust-bausteine --all-features -- -D warnings
+
+  skripte:
+    name: Skripte
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --workspace --all-features
+          persist-credentials: false
+      - run: python3 ablauf/test_neuerungen.py
+      - run: python3 ablauf/test_version.py
+      - run: shellcheck ablauf/*.sh
+      - uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        with:
+          # diese beiden Felder gibt es, actionlint kennt sie noch nicht
+          args: -color -ignore "property .workflow_(repository|sha). is not defined"
