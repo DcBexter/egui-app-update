@@ -15,6 +15,10 @@ on:
         description: Name, wie ihn Menschen lesen, etwa „Pixel Panel“
         type: string
         required: true
+      version:
+        description: Ausgabe „version“ von rust-vorbereiten.yml. Nötig, wenn in Cargo.toml version = "0.0.0" steht.
+        type: string
+        default: ''
       datei:
         description: Anfang der Dateinamen im Release, sonst der Name mit Bindestrichen. Nötig bei Umlauten, dann auch als Datei in windows.iss.
         type: string
@@ -82,8 +86,13 @@ jobs:
       - name: Version lesen
         env:
           ANFANG: ${{ inputs.datei }}
+          BESTIMMT: ${{ inputs.version }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          case $version in 0.0.*)
+            version=${BESTIMMT:?rust-pakete.yml braucht hier die Version aus rust-vorbereiten.yml}
+            echo EINTRAGEN=true >> "$GITHUB_ENV" ;;
+          esac
           echo "VERSION=${version:?}" >> "$GITHUB_ENV"
           echo "DATEI=${ANFANG:-${NAME// /-}}" >> "$GITHUB_ENV"
       # Kurznamen wie AWS-LC~2.0 wechseln beim Auspacken, aws-lc-sys würde damit jedes Mal neu übersetzt
@@ -95,6 +104,10 @@ jobs:
           key: ${{ matrix.os }}
           # Caches von Tags kann kein anderer Lauf lesen
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # nach dem Cache, dessen Schlüssel sonst mit jeder Version wechselt
+      - name: Version eintragen
+        if: env.EINTRAGEN
+        run: python .gemeinsam/ablauf/version.py eintragen "$VERSION"
       - run: cargo build --workspace --release --locked
       - name: Lizenztexte der Bibliotheken sammeln
         run: python .gemeinsam/ablauf/lizenzen.py target/LIZENZEN.txt "$NAME"

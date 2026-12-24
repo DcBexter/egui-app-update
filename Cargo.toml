@@ -2,9 +2,9 @@
 resolver = "3"
 members = ["crates/*"]
 
-# Eine Version für alles in diesem Repo, sie entspricht dem Tag.
+# Platzhalter: Eine Version gilt für alles in diesem Repo, die Nummer vergibt der Ablauf nach dem Merge.
 [workspace.package]
-version = "0.4.3"
+version = "0.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/DcBexter/rust-bausteine"

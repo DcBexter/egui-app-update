@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": "Für alle Rust-Programme: \"extends\": [\"github>DcBexter/rust-bausteine:rust\"]",
-  "extends": ["config:recommended", "helpers:pinGitHubActionDigests", "schedule:monthly", ":semanticCommitsDisabled"],
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests", "schedule:monthly", ":semanticCommits"],
   "timezone": "Europe/Berlin",
   "dependencyDashboard": false,
   "minimumReleaseAge": "7 days",
@@ -13,6 +13,12 @@
   "vulnerabilityAlerts": { "enabled": true, "automerge": true, "schedule": ["at any time"], "minimumReleaseAge": null },
   "lockFileMaintenance": { "enabled": true, "automerge": true },
   "packageRules": [
+    {
+      "description": "Der PR-Titel bestimmt die nächste Version: Fremde Bibliotheken allein geben keine",
+      "matchPackageNames": ["*"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": null
+    },
     {
       "description": "Kleine Updates gesammelt in einem PR, spart CI-Minuten",
       "matchUpdateTypes": ["minor", "patch", "digest", "pinDigest"],
@@ -37,6 +43,7 @@
       "prHourlyLimit": 0,
       "separateMinorPatch": true,
       "groupName": "rust-bausteine",
+      "semanticCommitType": "fix",
       "automerge": false
     },
     {

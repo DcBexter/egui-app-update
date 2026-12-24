@@ -1,4 +1,4 @@
-# Format, Clippy und Tests auf beiden Systemen. Das Release zu einem Tag v* macht release.yml.
+# Format, Clippy und Tests auf beiden Systemen. Das Release macht release.yml.
 name: CI
 
 on:
@@ -13,7 +13,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # github.workflow ist beim Aufruf aus release.yml deren Name, so bricht keiner den anderen ab
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

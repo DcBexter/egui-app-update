@@ -9,10 +9,55 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 | [`rust-pakete.yml`](../.github/workflows/rust-pakete.yml) | Baut Setup, `.deb`, `.rpm` und `.tar.gz`. Installiert, startet und entfernt jedes, das Setup auch über die letzte Version. |
 | [`rust-release.yml`](../.github/workflows/rust-release.yml) | Veröffentlicht als GitHub-Release, wenn es eine neue Version gibt |
 | [`installer/basis.iss`](../installer/basis.iss) | Der gemeinsame Teil des Setups. `packaging/windows.iss` im Programm bindet ihn ein. |
+| [`rust-aufraeumen.yml`](../.github/workflows/rust-aufraeumen.yml) | Nimmt nach dem Release die Texte aus `neuerungen` in `NEUERUNGEN.md` auf |
 | [`ablauf/sonar.ps1`](sonar.ps1) | Prüft den Code mit SonarQube auf dem eigenen Rechner, siehe [unten](#sonarqube) |
 | [`rust.json`](../rust.json) | Vorgabe für Renovate: `"extends": ["github>DcBexter/rust-bausteine:rust"]` |
 
 Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. Programme nennen den vollen Commit und dahinter die Version: `uses: DcBexter/rust-bausteine/ablauf/pruefen@<Commit> # v0.2.0`. So findet Renovate die nächste.
+
+## Nummer und Neuerungen
+
+Kein PR trägt eine Nummer ein, so nehmen sich zwei keine weg. Nach dem Merge zählt der Ablauf vom letzten Tag weiter: `feat:` erhöht die mittlere Zahl, `fix:` und `perf:` die letzte, `!` vor dem Doppelpunkt die erste (vor 1.0 die mittlere). Andere Titel geben keine neue Version.
+
+Zu jedem PR, der eine neue Version ergibt, gehört eine Datei `neuerungen/<Name des Branches>.md`:
+
+```markdown
+## Neu
+
+- **Suche:** findet auch Ordner.
+
+## New
+
+- **Search:** finds folders too.
+```
+
+Statt dessen oder zusätzlich geht `## Für Entwickler`. Neuerungen der eigenen Bibliotheken kommen von selbst dazu.
+
+Die Pflichtprüfung (`ablauf/pruefen`) lehnt einen PR ab, wenn die Art im Titel oder die Datei fehlt und wenn jemand die Nummer oder `NEUERUNGEN.md` von Hand ändert.
+
+**Ein Programm umstellen:**
+
+1. In `Cargo.toml` steht `version = "0.0.0"`, danach `cargo update --workspace`.
+2. `packaging/neuerungen.md` wird zu `NEUERUNGEN.md` im Hauptordner. `AGENTS.md` und `CLAUDE.md` aus der [Vorlage](https://github.com/DcBexter/vorlage) übernehmen.
+3. `release.yml` läuft bei jedem Push auf `main` und bekommt zwei Ergänzungen:
+
+   ```yaml
+   pakete:
+     with:
+       version: ${{ needs.version.outputs.version }}
+
+   aufraeumen:
+     needs: [version, release]
+     permissions:
+       contents: write
+       pull-requests: write
+       actions: write
+     uses: DcBexter/rust-bausteine/.github/workflows/rust-aufraeumen.yml@<Commit> # vX.Y.Z
+     with:
+       tag: ${{ needs.version.outputs.tag }}
+   ```
+
+4. Einstellungen des Repos auf GitHub: Beim Squash gilt der Titel des PRs. Ist `main` geschützt, darf Actions PRs anlegen, und `ci.yml` lässt sich von Hand starten.
 
 ## Was nur ein Programm hat
 
@@ -46,12 +91,12 @@ Sie erscheinen im Update-Fenster und werden von Menschen gelesen, die das Progra
 - Gut: **Updates:** Bricht das Laden ab, geht es beim nächsten Versuch weiter.
 - Nicht: `Updater::install` gibt jetzt `Result` zurück.
 
-Technisches gehört im Release von `rust-bausteine` unter eine andere Überschrift, etwa `## Für Entwickler`. Von selbst kommen nur Punkte unter „Neu in“ und „New in“ in die Programme, und `neuerungen.py` lässt weg, was trotzdem technisch klingt. Bleibt nichts übrig, steht dort „Kleine Verbesserungen im Hintergrund“.
+Technisches gehört im Release von `rust-bausteine` unter eine andere Überschrift, etwa `## Für Entwickler`. Von selbst kommen nur Punkte unter „Neu“ und „New“ in die Programme, und `neuerungen.py` lässt weg, was trotzdem technisch klingt. Bleibt nichts übrig, steht dort „Kleine Verbesserungen im Hintergrund“.
 
 ## Eine neue Version kommt in die Programme
 
-1. Hier einen Tag setzen und ein GitHub-Release anlegen, mit den Neuerungen unter `## Neu in 0.2.1` und `## New in 0.2.1`.
-2. Renovate öffnet in jedem Programm einen PR, in Pixel Panel sofort, in den übrigen einen Tag später. Bindet das Programm das Crate ein, erhöht der PR auch die Version des Programms.
+1. Hier einen PR mit `fix:` oder `feat:` mergen. Tag und GitHub-Release entstehen von selbst.
+2. Renovate öffnet in jedem Programm einen PR, in Pixel Panel sofort, in den übrigen einen Tag später. Sein Titel beginnt mit `fix:`, daraus wird eine neue Version des Programms.
 3. Sind die Pflichtprüfungen grün, merged Renovate. Auf `main` entsteht daraus ein Release mit den Neuerungen von hier.
 
-Ein Fehler in Pixel Panel hält die übrigen nicht von selbst auf: Innerhalb des Tages eine berichtigte Version taggen. `0.3.0` nach `0.2.x` heißt, dass sich etwas ändert, worauf Programme sich einstellen müssen. Dieser PR bleibt für einen Menschen offen.
+Ein Fehler in Pixel Panel hält die übrigen nicht von selbst auf: Innerhalb des Tages eine berichtigte Version mergen. `0.3.0` nach `0.2.x` heißt, dass sich etwas ändert, worauf Programme sich einstellen müssen. Dieser PR bleibt für einen Menschen offen.

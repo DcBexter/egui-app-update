@@ -17,14 +17,14 @@ Unter Linux und Windows laufen dieselben Prüfungen bei jedem PR und Push auf `m
 
 ## Neue Version
 
-Ein Tag gilt für alles in diesem Repo.
+Der Ablauf vergibt die Nummer, taggt und veröffentlicht, sobald ein PR gemergt ist. Was dafür in den PR gehört, steht in [AGENTS.md](AGENTS.md) und gilt für alle.
 
-- **0.2.1:** Nichts an der Schnittstelle ändert sich. Diese Versionen kommen von selbst in alle Programme.
-- **0.3.0:** Programme müssen angepasst werden.
+Ein Tag gilt für alles in diesem Repo:
 
-1. `version` in der `Cargo.toml` anheben, `cargo update --workspace` ausführen, den Tag in den Anleitungen anpassen.
-2. In [NEUERUNGEN.md](NEUERUNGEN.md) oben eintragen, was sich ändert. Unter „Neu in“ und „New in“ steht nur, was jemand beim Benutzen eines Programms merkt, denn der Text landet in dessen Neuerungen. Alles andere kommt unter „Für Entwickler“.
-3. Nach dem Merge den Commit mit `v` und der Version markieren. Sind die Tests unter Windows und Ubuntu grün, entsteht das Release von selbst.
+- **`feat:` und `fix:`** erhöhen die letzte Zahl. Diese Versionen kommen von selbst in alle Programme.
+- **`feat!:` und `fix!:`** erhöhen die mittlere. Programme müssen angepasst werden.
+
+Die Texte unter „Neu“ und „New“ landen in den Neuerungen der Programme. Nach dem Release nimmt der Ablauf sie in [NEUERUNGEN.md](NEUERUNGEN.md) auf und löscht die einzelnen Dateien.
 
 ## Bilder
 
