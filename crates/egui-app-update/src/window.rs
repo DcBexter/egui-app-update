@@ -552,7 +552,9 @@ mod tests {
         let settings = Settings { found: "99.0.0".into(), ..Default::default() };
         let mut updater = Updater::new(PROGRAM);
         let mut bars = Vec::new();
+        let font = egui::FontId::proportional(16.0);
         let mut rig = Harness::new_ui(|ui| {
+            ui.style_mut().text_styles.insert(egui::TextStyle::Button, font.clone());
             for shown in [&Settings::default(), &settings] {
                 let bar = egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("Help", |_| ());
@@ -563,9 +565,8 @@ mod tests {
         });
         rig.run();
         let button = rig.get_by_label_contains("99.0.0");
-        let font = egui::TextStyle::Button.resolve(&rig.ctx.global_style());
         let text = PROGRAM.text("Version {} is here", &["99.0.0"]);
-        let width = rig.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font, egui::Color32::WHITE).size().x);
+        let width = rig.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font.clone(), egui::Color32::WHITE).size().x);
         assert!(button.rect().width() >= width + 16.0, "{} for a text of {width}", button.rect().width());
         button.click();
         rig.run();
