@@ -10,6 +10,7 @@
 ;   #define Exe "Pixel-Panel.exe"    Programmdatei nach dem Installieren, sonst der Name mit .exe
 ;   #define StartFlags "unchecked"   „Programm starten“ am Ende nicht angehakt
 ;   #define NurDeutsch
+;   #define OhneLizenz               das Repo hat keine Datei LICENSE
 ;   #define Datei "Foto-Pruefer"     Anfang der Setup-Datei, sonst der Name mit Bindestrichen
 ; Eigene Abschnitte stehen im Programm davor oder dahinter, auch ein zweites [Setup] oder [Code]. Pfade gelten ab packaging.
 ; Der eigene Code nimmt die Ereignisse unter ihrem Namen (CurPageChanged, CurStepChanged …), die Basis hängt sich mit
@@ -67,7 +68,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"
 
 [Files]
 Source: "..\target\release\{#Programm}.exe"; DestDir: "{app}"; DestName: "{#Exe}"; Flags: ignoreversion
+#ifndef OhneLizenz
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+#endif
 Source: "..\target\LIZENZEN.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
