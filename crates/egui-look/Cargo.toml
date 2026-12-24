@@ -1,0 +1,16 @@
+[package]
+name = "egui-look"
+description = "Colours, fonts, spacing and building blocks shared by programs with egui"
+version.workspace = true
+edition.workspace = true
+license = "MIT AND OFL-1.1"
+repository.workspace = true
+
+[dependencies]
+egui.workspace = true
+egui-phosphor = "0.15"
+
+[dev-dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+egui_kittest.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }

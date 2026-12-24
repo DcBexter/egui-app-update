@@ -1,0 +1,49 @@
+# Gestaltung
+
+Gilt für alle Programme, die [rust-bausteine](https://github.com/DcBexter/rust-bausteine) einbinden.
+
+## Abstände
+
+Es gibt nur diese fünf, in `look::step`:
+
+| Stufe | Pixel | Wofür |
+|---|---|---|
+| `XS` | 4 | was zusammengehört: Knöpfe einer Werkzeugleiste |
+| `S` | 8 | zwischen Feldern und Knöpfen, neben Text in der Menüleiste |
+| `M` | 12 | im Knopf links und rechts |
+| `L` | 16 | in einer Karte, zwischen Gruppen, über der Knopfzeile |
+| `XL` | 24 | in einem Dialog, zwischen Abschnitten |
+
+Die Dichte ändert Schrift, Höhe und Abstände gemeinsam. Ein Programm wählt eine und bleibt dabei:
+
+| Dichte | Schrift | Höhe von Knöpfen und Feldern | Wofür |
+|---|---|---|---|
+| `Compact` | 13 | 26 | viele Zeilen auf einmal |
+| `Normal` | 14 | 28 | alles andere |
+| `Large` | 17 | 38 | Formulare für Menschen, die selten am Computer sitzen |
+
+## Bausteine
+
+| Baustein | Wofür |
+|---|---|
+| `main_button` | das, wofür das Fenster da ist |
+| `danger_button` | statt `main_button`, wenn etwas endgültig verloren geht; die Eingabetaste drückt dann „Abbrechen“ |
+| `button` | alles andere |
+| `icon_button` | bekannte Handlungen in Werkzeugleisten, immer mit Namen |
+| `bar_button` | farbiger Knopf in der Menüleiste, etwa für eine neue Version |
+| `menu_bar` | statt `egui::MenuBar`: dort bleiben neben dem Text nur 2 Pixel |
+| `field`, `row` | Beschriftung links, Feld oder Auswahl rechts |
+| `slider` | statt `ui.add(Slider)`: dessen Schiene ist kaum zu sehen |
+| `card` | was zusammengehört |
+| `dialog`, `buttons` | Frage in der Mitte, darunter die Knopfzeile |
+
+Jeder Baustein bringt seine Abstände selbst mit, egal was in der Umgebung eingestellt ist.
+
+## Regeln
+
+- **Ein Hauptknopf pro Fenster.** Die Eingabetaste drückt ihn, Esc bricht ab.
+- **Reihenfolge der Knöpfe:** Hauptknopf, weitere, „Abbrechen“ zuletzt, linksbündig.
+- **Knöpfe sagen, was passiert:** „Löschen“ statt „OK“.
+- **Farben** kommen aus `pal(ui)`. Rot, Gelb und Grün nur für Fehler, Warnung und Erfolg, immer mit Symbol oder Text.
+- **Fett** nur für Überschriften: `ui.heading` oder `bold`.
+- **Ausnahmen** sind Bildinhalte, Diagrammfarben und Raster wie Miniaturen. Sie bekommen `// look: Grund`.

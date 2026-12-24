@@ -1,13 +1,11 @@
 //! The windows: a newer version with what is new in it, all versions, and the one about the program.
 use crate::core::{self, Found, Progress, Release};
 use crate::{Program, Settings};
-use egui::{Color32, RichText, vec2};
+use egui::{RichText, vec2};
+use egui_look::step;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-
-/// The blue of the button that does what the window is for.
-const BLUE: Color32 = Color32::from_rgb(0, 103, 192);
 
 /// What the program has to do.
 #[derive(Debug, PartialEq)]
@@ -71,13 +69,8 @@ impl Updater {
     /// with what is new in it.
     pub fn button(&mut self, ui: &mut egui::Ui, settings: &Settings) {
         let Some(version) = self.newer(settings) else { return };
-        let text = RichText::new(self.program.text("Version {} is here", &[version])).color(Color32::WHITE);
-        let clicked = ui.scope(|ui| {
-            // a menu bar leaves the text no room at the sides; more height would make the bar grow
-            ui.spacing_mut().button_padding = vec2(10.0, 0.0);
-            ui.add(egui::Button::new(text).fill(BLUE).stroke(egui::Stroke::NONE)).clicked()
-        });
-        if clicked.inner {
+        let text = self.program.text("Version {} is here", &[version]);
+        if egui_look::bar_button(ui, &text).clicked() {
             self.open_newer();
         }
     }
@@ -201,8 +194,7 @@ impl Updater {
         }
         let Some(window) = self.window.take() else { return event };
         let (program, mut stay) = (self.program, true);
-        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(20);
-        let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(frame);
+        let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(egui_look::dialog_frame(ctx));
         let response = modal.show(ctx, |ui| {
             let space = ctx.content_rect().size() - vec2(80.0, 80.0);
             // room for the same text where the program writes larger than egui does by itself
@@ -218,7 +210,7 @@ impl Updater {
                 Window::Message(title, text) => {
                     ui.heading(title);
                     ui.label(text);
-                    ui.add_space(8.0);
+                    ui.add_space(step::S);
                     stay = !main_button(ui, &program.text("OK", &[])) && !enter(ui);
                 }
                 Window::Busy(title) => {
@@ -253,17 +245,17 @@ impl Updater {
         let Program { name, version, repo, .. } = program;
         ui.horizontal(|ui| {
             ui.add(egui::Image::new((logo, vec2(64.0, 64.0))).alt_text(name));
-            ui.add_space(6.0);
+            ui.add_space(step::S);
             ui.vertical(|ui| {
-                ui.add_space(8.0);
+                ui.add_space(step::S);
                 ui.label(RichText::new(name).size(25.0).strong());
                 ui.label(program.text("Version {}", &[version]));
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(step::S);
         ui.label((program.translate)(program.about));
-        ui.add_space(4.0);
-        egui::Grid::new("about").num_columns(2).spacing([20.0, 6.0]).show(ui, |ui| {
+        ui.add_space(step::XS);
+        egui::Grid::new("about").num_columns(2).spacing([step::L, step::S]).show(ui, |ui| {
             for (what, text, url) in [
                 (program.text("Made by", &[]), "DcBexter".into(), "https://github.com/DcBexter".into()),
                 (program.text("Source code", &[]), repo.into(), repo.into()),
@@ -282,7 +274,7 @@ impl Updater {
             ui.label("MIT, Open Source");
             ui.end_row();
         });
-        ui.add_space(4.0);
+        ui.add_space(step::XS);
         ui.label(
             program.text("Everyone may use, change and pass on the program free of charge. There is no warranty.", &[]),
         );
@@ -295,7 +287,7 @@ impl Updater {
             settings.off = !looks;
             *event = Some(Event::Save);
         }
-        ui.add_space(8.0);
+        ui.add_space(step::S);
         let mut stay = !enter(ui);
         ui.horizontal(|ui| {
             stay &= !main_button(ui, &program.text("Close", &[]));
@@ -317,15 +309,15 @@ fn newer(program: &Program, ui: &mut egui::Ui, settings: &Settings, event: &mut 
         program.text("The program loads the new version and then starts again by itself. All settings are kept.", &[]),
     );
     if !settings.notes.is_empty() {
-        ui.add_space(8.0);
-        egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(6).inner_margin(12).show(ui, |ui| {
+        ui.add_space(step::S);
+        egui::Frame::new().fill(egui_look::pal(ui).back).corner_radius(6).inner_margin(step::M).show(ui, |ui| {
             // in a small window the buttons below have to stay in sight
             let height = (ui.ctx().content_rect().height() - 340.0).clamp(80.0, 300.0);
             let area = egui::ScrollArea::vertical().id_salt("news").max_height(height).auto_shrink([false, true]);
             area.show(ui, |ui| show_notes(ui, &settings.notes));
         });
     }
-    ui.add_space(10.0);
+    ui.add_space(step::S);
     let mut stay = true;
     ui.horizontal(|ui| {
         if main_button(ui, &program.text("Install now", &[])) {
@@ -361,9 +353,9 @@ fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut 
         program
             .text("If a new version causes trouble, an earlier one can be installed here. All settings are kept.", &[]),
     );
-    ui.add_space(6.0);
+    ui.add_space(step::S);
     egui::ScrollArea::vertical().id_salt("versions").max_height(320.0).show(ui, |ui| {
-        egui::Grid::new("versions").num_columns(3).striped(true).spacing([32.0, 8.0]).show(ui, |ui| {
+        egui::Grid::new("versions").num_columns(3).striped(true).spacing([step::XL, step::S]).show(ui, |ui| {
             for release in versions {
                 ui.strong(&release.version);
                 ui.label(&release.date);
@@ -377,7 +369,7 @@ fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut 
             }
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(step::S);
     stay && !main_button(ui, &program.text("Cancel", &[]))
 }
 
@@ -397,7 +389,7 @@ fn show_notes(ui: &mut egui::Ui, text: &str) {
     };
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if line.starts_with('#') {
-            ui.add_space(4.0);
+            ui.add_space(step::XS);
             ui.label(RichText::new(line.trim_start_matches('#').trim()).strong().size(16.0));
         } else if let Some(point) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.horizontal_top(|ui| {
@@ -416,19 +408,21 @@ fn enter(ui: &egui::Ui) -> bool {
 }
 
 fn main_button(ui: &mut egui::Ui, text: &str) -> bool {
-    let text = RichText::new(text).color(Color32::WHITE);
-    let button = egui::Button::new(text).fill(BLUE).min_size(vec2(96.0, 28.0));
-    // in a row of its own the text stays in the middle
-    ui.horizontal(|ui| ui.add(button).clicked()).inner
+    egui_look::main_button(ui, text).clicked()
 }
 
 fn button(ui: &mut egui::Ui, text: &str) -> bool {
-    ui.add(egui::Button::new(text).min_size(vec2(80.0, 28.0))).clicked()
+    egui_look::button(ui, text).clicked()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distances_and_colours_are_shared() {
+        egui_look::check::sources(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+    }
     use crate::tests::PROGRAM;
     use egui_kittest::{Harness, kittest::Queryable};
 
@@ -573,7 +567,7 @@ mod tests {
         rig.run();
         let button = rig.get_by_label_contains("99.0.0");
         let text = PROGRAM.text("Version {} is here", &["99.0.0"]);
-        let width = rig.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font.clone(), Color32::WHITE).size().x);
+        let width = rig.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font.clone(), egui::Color32::WHITE).size().x);
         assert!(button.rect().width() >= width + 16.0, "{} for a text of {width}", button.rect().width());
         button.click();
         rig.run();
