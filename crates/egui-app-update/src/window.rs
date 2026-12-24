@@ -73,8 +73,8 @@ impl Updater {
         let Some(version) = self.newer(settings) else { return };
         let text = RichText::new(self.program.text("Version {} is here", &[version])).color(Color32::WHITE);
         let clicked = ui.scope(|ui| {
-            // a menu bar leaves the text no room at the sides
-            ui.spacing_mut().button_padding = vec2(10.0, 2.0);
+            // a menu bar leaves the text no room at the sides; more height would make the bar grow
+            ui.spacing_mut().button_padding = vec2(10.0, 0.0);
             ui.add(egui::Button::new(text).fill(BLUE).stroke(egui::Stroke::NONE)).clicked()
         });
         if clicked.inner {
@@ -558,7 +558,9 @@ mod tests {
         let settings = Settings { found: "99.0.0".into(), ..Default::default() };
         let mut updater = Updater::new(PROGRAM);
         let mut bars = Vec::new();
+        let font = egui::FontId::proportional(16.0);
         let mut rig = Harness::new_ui(|ui| {
+            ui.style_mut().text_styles.insert(egui::TextStyle::Button, font.clone());
             for shown in [&Settings::default(), &settings] {
                 let bar = egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("Help", |_| ());
@@ -569,9 +571,8 @@ mod tests {
         });
         rig.run();
         let button = rig.get_by_label_contains("99.0.0");
-        let font = egui::TextStyle::Button.resolve(&rig.ctx.global_style());
         let text = PROGRAM.text("Version {} is here", &["99.0.0"]);
-        let width = rig.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font, Color32::WHITE).size().x);
+        let width = rig.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font.clone(), Color32::WHITE).size().x);
         assert!(button.rect().width() >= width + 16.0, "{} for a text of {width}", button.rect().width());
         button.click();
         rig.run();
