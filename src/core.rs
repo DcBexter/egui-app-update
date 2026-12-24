@@ -77,14 +77,15 @@ pub fn is_due(last: i64, now: i64) -> bool {
     !(0..CHECK_INTERVAL).contains(&(now - last))
 }
 
-/// Only versions of three numbers count, so never one such as 2.0.0-beta.1.
+/// Only versions of three numbers are on offer, so never one such as 2.0.0-beta.1. Who runs that one gets 2.0.0.
 pub fn is_newer(version: &str, than: &str) -> bool {
+    let (than, early) = than.split_once('-').map_or((than, false), |(numbers, _)| (numbers, true));
     let parts = |text: &str| -> Option<Vec<u32>> {
         let numbers: Vec<u32> =
             text.trim_start_matches('v').split('.').map(|part| part.parse().ok()).collect::<Option<_>>()?;
         (numbers.len() == 3).then_some(numbers)
     };
-    matches!((parts(version), parts(than)), (Some(a), Some(b)) if a > b)
+    matches!((parts(version), parts(than)), (Some(a), Some(b)) if a > b || early && a == b)
 }
 
 fn text_of<'a>(json: &'a Value, key: &str) -> &'a str {
@@ -472,6 +473,7 @@ mod tests {
         for old in ["v1.0.0", "1.0.1", "v1.0", "abc", "", "v2.0.0-beta.1"] {
             assert!(!is_newer(old, "1.0.1"), "{old}");
         }
+        assert!(is_newer("0.3.0", "0.3.0-rc1") && !is_newer("0.2.9", "0.3.0-rc1"));
         assert!(is_due(0, now()) && is_due(2000, 1000));
         assert!(!is_due(1000, 1000 + CHECK_INTERVAL - 1) && is_due(1000, 1000 + CHECK_INTERVAL));
     }

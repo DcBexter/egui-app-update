@@ -12,7 +12,7 @@ Updates, Zurückrollen und Über-Fenster für Programme mit egui, für alle Prog
 Mit festem Tag, damit ein Fehler hier nicht alle Programme zugleich trifft:
 
 ```toml
-egui-app-update = { git = "https://github.com/DcBexter/egui-app-update", tag = "v0.1.0" }
+egui-app-update = { git = "https://github.com/DcBexter/egui-app-update", tag = "v0.1.1" }
 ```
 
 ```rust
@@ -47,6 +47,6 @@ TEXTS.iter().find(|text| text.0 == english).map_or(english, |text| text.1)
 
 ## Regeln für Releases
 
-- Die Tags heißen `v1.2.3`. Andere, etwa `v1.2.3-beta`, werden nicht als neu angeboten.
+- Die Tags heißen `v1.2.3`. Andere, etwa `v1.2.3-beta`, werden nicht als neu angeboten. Wer eine davon benutzt, bekommt danach die fertige `v1.2.3`.
 - **Dateinamen nie ändern:** Veröffentlichte Versionen suchen genau danach. `{version}` im Namen steht für die Version.
 - Neuerungen stehen unter `## Neu in 1.2.3` und `## New in 1.2.3`. Ohne diese Überschriften erscheint der ganze Text bis „Herunterladen“ oder „What's Changed“.
