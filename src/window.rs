@@ -1,7 +1,9 @@
 //! The windows: a newer version with what is new in it, all versions, and the one about the program.
-use crate::core::{self, Found, Release};
+use crate::core::{self, Found, Progress, Release};
 use crate::{Program, Settings};
 use egui::{Color32, RichText, vec2};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// The blue of the button that does what the window is for.
@@ -37,6 +39,7 @@ pub struct Updater {
     /// the look at start, which nobody sees
     unseen: Option<Receiver<Answer>>,
     job: Option<Receiver<Answer>>,
+    progress: Arc<Progress>,
 }
 
 /// Works beside the window.
@@ -51,7 +54,7 @@ fn background(ctx: &egui::Context, work: impl FnOnce() -> Answer + Send + 'stati
 
 impl Updater {
     pub fn new(program: Program) -> Self {
-        Self { program, window: None, unseen: None, job: None }
+        Self { program, window: None, unseen: None, job: None, progress: Arc::default() }
     }
 
     /// Once after the start: removes what an update left and looks for a newer version when it is time.
@@ -87,10 +90,16 @@ impl Updater {
         self.window.is_some()
     }
 
-    fn run(&mut self, ctx: &egui::Context, title: String, work: impl FnOnce(&Program) -> Answer + Send + 'static) {
+    fn run(
+        &mut self,
+        ctx: &egui::Context,
+        title: String,
+        work: impl FnOnce(&Program, &Progress) -> Answer + Send + 'static,
+    ) {
         if self.job.is_none() {
-            let program = self.program;
-            self.job = background(ctx, move || work(&program));
+            let (program, progress) = (self.program, Arc::<Progress>::default());
+            self.progress = progress.clone();
+            self.job = background(ctx, move || work(&program, &progress));
             self.window = Some(Window::Busy(title));
         }
     }
@@ -98,18 +107,21 @@ impl Updater {
     /// Looks for a newer version now and tells what it found.
     pub fn look(&mut self, ctx: &egui::Context) {
         let title = self.program.text("Looking for updates", &[]);
-        self.run(ctx, title, |program| Answer::Looked(core::find_newer_version(program)));
+        self.run(ctx, title, |program, _| Answer::Looked(core::find_newer_version(program)));
     }
 
     fn list_versions(&mut self, ctx: &egui::Context) {
         let title = self.program.text("Loading the versions", &[]);
-        self.run(ctx, title, |program| Answer::Versions(core::all_versions(program)));
+        self.run(ctx, title, |program, _| Answer::Versions(core::all_versions(program)));
     }
 
     /// Installs this version, starts it and closes the window of this one.
     pub fn install(&mut self, ctx: &egui::Context, version: String) {
         let title = self.program.text("Installing version {}", &[&version]);
-        self.run(ctx, title, move |program| Answer::Installed(core::install(program, &version)));
+        let work = move |program: &Program, progress: &Progress| {
+            Answer::Installed(core::install_with(program, &version, progress))
+        };
+        self.run(ctx, title, work);
     }
 
     fn take_answer(&mut self, ctx: &egui::Context, settings: &mut Settings) -> Option<Event> {
@@ -145,6 +157,8 @@ impl Updater {
             Answer::Versions(Ok(versions)) => self.window = Some(Window::Versions(versions)),
             // the window stays as it is until it is gone
             Answer::Installed(Ok(())) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            // cancelled
+            Answer::Installed(Err(error)) if error.is_empty() => self.window = None,
             Answer::Looked(Err(error)) | Answer::Versions(Err(error)) | Answer::Installed(Err(error)) => {
                 self.window = Some(Window::Message(self.program.text("That did not work", &[]), error));
             }
@@ -181,6 +195,7 @@ impl Updater {
                         ui.spinner();
                         ui.label(title);
                     });
+                    downloading(&program, ui, &self.progress);
                 }
             });
         });
@@ -293,6 +308,18 @@ fn newer(program: &Program, ui: &mut egui::Ui, settings: &Settings, event: &mut 
         }
     });
     stay
+}
+
+/// How far the download is. After it there is no way back until the new version runs.
+fn downloading(program: &Program, ui: &mut egui::Ui, progress: &Progress) {
+    let (loaded, size) = (progress.loaded.load(Relaxed), progress.size.load(Relaxed));
+    if loaded < size {
+        let text = format!("{} / {} MB", loaded >> 20, size >> 20);
+        ui.add(egui::ProgressBar::new(loaded as f32 / size as f32).text(text));
+        if button(ui, &program.text("Cancel", &[])) {
+            progress.stop.store(true, Relaxed);
+        }
+    }
 }
 
 /// All versions, to go back to an older one.
@@ -471,7 +498,7 @@ mod tests {
 
     #[test]
     fn nothing_closes_the_window_while_it_works() {
-        let (_tx, rx) = channel();
+        let (tx, rx) = channel();
         let open = |updater: &mut Updater| {
             updater.window = Some(Window::Busy("…".into()));
             updater.job = Some(rx);
@@ -481,5 +508,15 @@ mod tests {
         rig.key_press(egui::Key::Escape);
         rig.run_steps(2);
         assert!(matches!(rig.state().updater.as_ref().unwrap().window, Some(Window::Busy(_))));
+        // only a download can be cancelled
+        assert!(rig.query_by_label("Abbrechen").is_none());
+        let progress = rig.state().updater.as_ref().unwrap().progress.clone();
+        progress.size.store(9 << 20, Relaxed);
+        rig.run_steps(3);
+        click(&mut rig, "Abbrechen");
+        assert!(progress.stop.load(Relaxed) && is_open(&rig));
+        tx.send(Answer::Installed(Err(String::new()))).unwrap();
+        rig.run_steps(1);
+        assert!(!is_open(&rig));
     }
 }

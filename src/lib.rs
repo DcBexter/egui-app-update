@@ -18,7 +18,8 @@ pub struct Program {
     /// `env!("CARGO_PKG_VERSION")`
     pub version: &'static str,
     pub licence: &'static str,
-    // The files of a release. Published versions look for these names, so they must never change.
+    // The files of a release; `{version}` in a name stands for the version, also in `in_archive`. Published versions look
+    // for these names, so they must never change.
     pub exe: &'static str,
     pub tar_gz: &'static str,
     pub deb: &'static str,
@@ -37,8 +38,21 @@ pub struct Program {
     pub start_args: &'static [&'static str],
     /// runs in a terminal: the password for a package is asked there
     pub terminal: bool,
+    /// For an installation that is more than a program file. None where the usual way fits.
+    pub special: fn() -> Option<Special>,
     /// The text in the language of the person. It gets the English ones of [`TEXTS`], and `about`.
     pub translate: fn(&'static str) -> &'static str,
+}
+
+/// An installation only this one program has, such as an MSI or a whole folder. Looking for it, loading and checking stay
+/// the same.
+pub struct Special {
+    /// the file of the release
+    pub file: &'static str,
+    /// older versions are not on offer
+    pub oldest: &'static str,
+    /// Puts the checked content of `file` in place and starts the new version. Until that runs, nothing may be lost.
+    pub install: fn(Vec<u8>) -> Result<(), String>,
 }
 
 /// What the program keeps with its own settings.
@@ -156,6 +170,7 @@ mod tests {
         companions: &[("my-tool-cli.exe", "bin/my-tool-cli")],
         start_args: &[],
         terminal: false,
+        special: || None,
         translate: german,
     };
 

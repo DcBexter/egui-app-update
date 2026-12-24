@@ -43,8 +43,10 @@ TEXTS.iter().find(|text| text.0 == english).map_or(english, |text| text.1)
 
 **Zweites Programm:** Liegt eines aus `companions` neben dem Programm, werden beide zusammen getauscht, und beide kommen zurück, wenn es nicht klappt. Ein Programm für das Terminal setzt `terminal` und ruft `find_newer_version`, `install` und `clean_up` selbst auf.
 
+**Mehr als eine Programmdatei:** Ein MSI oder ein ganzer Ordner geht über `special`. Suchen, Laden und Prüfen bleiben gleich, das Einsetzen und Starten übernimmt das Programm.
+
 ## Regeln für Releases
 
 - Die Tags heißen `v1.2.3`. Andere, etwa `v1.2.3-beta`, werden nicht als neu angeboten.
-- **Dateinamen nie ändern:** Veröffentlichte Versionen suchen genau danach.
+- **Dateinamen nie ändern:** Veröffentlichte Versionen suchen genau danach. `{version}` im Namen steht für die Version.
 - Neuerungen stehen unter `## Neu in 1.2.3` und `## New in 1.2.3`. Ohne diese Überschriften erscheint der ganze Text bis „Herunterladen“ oder „What's Changed“.

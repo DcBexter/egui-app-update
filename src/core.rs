@@ -1,11 +1,12 @@
 //! Looks for a version, checks it, swaps the program file and starts the new one. If that does not start, the one before
 //! comes back.
-use crate::Program;
+use crate::{Program, Special};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// The program looks by itself every six hours at most.
@@ -20,6 +21,14 @@ pub struct Release {
 
 /// The newer version and what is new since this one, when there is one.
 pub type Found = Option<(String, String)>;
+
+/// How far a download is, and whether the person still wants it.
+#[derive(Default)]
+pub struct Progress {
+    pub loaded: AtomicU64,
+    pub size: AtomicU64,
+    pub stop: AtomicBool,
+}
 
 /// How this program got here.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -80,11 +89,16 @@ fn version_of(release: &Value) -> &str {
 }
 
 fn asset<'a>(release: &'a Value, name: &str) -> Option<&'a Value> {
+    let name = name.replace("{version}", version_of(release));
     release["assets"].as_array()?.iter().find(|asset| asset["name"] == name)
 }
 
 /// Loads a file over HTTPS.
 pub fn download(program: &Program, url: &str, minutes: u64) -> Result<Vec<u8>, String> {
+    download_with(program, url, minutes, &Progress::default())
+}
+
+fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress) -> Result<Vec<u8>, String> {
     use ureq::tls::{RootCerts, TlsConfig};
     // the system's certificates, or it fails behind virus scanners that read HTTPS
     let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
@@ -105,8 +119,16 @@ pub fn download(program: &Program, url: &str, minutes: u64) -> Result<Vec<u8>, S
             format!("{text} ({error})")
         }
     })?;
-    let data = answer.body_mut().with_config().limit(200 << 20).read_to_vec();
-    data.map_err(|error| format!("{} {error}", program.text("The download broke off:", &[])))
+    let mut body = answer.body_mut().with_config().limit(500 << 20).reader();
+    let mut data = Vec::new();
+    while !progress.stop.load(Relaxed) {
+        let read = body.by_ref().take(1 << 16).read_to_end(&mut data);
+        if read.map_err(|error| format!("{} {error}", program.text("The download broke off:", &[])))? == 0 {
+            return Ok(data);
+        }
+        progress.loaded.store(data.len() as u64, Relaxed);
+    }
+    Err(String::new())
 }
 
 fn github_api(program: &Program, what: &str) -> Result<Value, String> {
@@ -172,10 +194,13 @@ fn parse_release(release: &Value, name: &str) -> Option<Release> {
 
 /// All versions for this system, the newest first.
 pub fn all_versions(program: &Program) -> Result<Vec<Release>, String> {
-    let kind = std::env::current_exe().map_or(Kind::Own, |exe| Kind::of(program, &exe));
+    let (name, oldest) = match (program.special)() {
+        Some(special) => (special.file, special.oldest),
+        None => (std::env::current_exe().map_or(Kind::Own, |exe| Kind::of(program, &exe)).file_name(program), ""),
+    };
     let releases = github_api(program, "releases?per_page=100")?;
-    let releases = releases.as_array().into_iter().flatten();
-    Ok(releases.filter_map(|release| parse_release(release, kind.file_name(program))).collect())
+    let releases = releases.as_array().into_iter().flatten().filter_map(|release| parse_release(release, name));
+    Ok(releases.filter(|release| !is_newer(oldest, &release.version)).collect())
 }
 
 /// Compares with "sha256:…", as GitHub gives it for every file of a release.
@@ -184,8 +209,10 @@ pub fn checksum_matches(data: &[u8], digest: &str) -> bool {
     digest.strip_prefix("sha256:").is_some_and(|want| want.eq_ignore_ascii_case(&actual))
 }
 
-fn load(program: &Program, asset: &Value) -> Result<Vec<u8>, String> {
-    let data = download(program, text_of(asset, "browser_download_url"), 15)?;
+fn load(program: &Program, asset: &Value, progress: &Progress) -> Result<Vec<u8>, String> {
+    progress.loaded.store(0, Relaxed);
+    progress.size.store(asset["size"].as_u64().unwrap_or(0), Relaxed);
+    let data = download_with(program, text_of(asset, "browser_download_url"), 30, progress)?;
     if checksum_matches(&data, text_of(asset, "digest")) {
         return Ok(data);
     }
@@ -195,34 +222,43 @@ fn load(program: &Program, asset: &Value) -> Result<Vec<u8>, String> {
 /// Loads the version, checks it, puts it in the place of this program and starts it. After Ok this program has to end.
 /// The windows do this by themselves; a program for the terminal calls it.
 pub fn install(program: &Program, version: &str) -> Result<(), String> {
+    install_with(program, version, &Progress::default())
+}
+
+pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Result<(), String> {
     // asked before the swap: Linux names a replaced program "… (deleted)"
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let kind = Kind::of(program, &exe);
+    let special = (program.special)();
+    let name = special.as_ref().map_or(kind.file_name(program), |special| special.file);
     let release = github_api(program, &format!("releases/tags/v{version}"))?;
-    let asset_for = |name: &str| asset(&release, name);
-    let main = asset_for(kind.file_name(program))
-        .ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
-    let data = load(program, main)?;
+    let main =
+        asset(&release, name).ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
+    let data = load(program, main, progress)?;
+    if let Some(Special { install, .. }) = special {
+        return install(data);
+    }
     let failed = |error: io::Error| {
         format!("{} {error}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
     };
     let mut swapped = Vec::new();
     if kind == Kind::Own {
         let mut files = Vec::new();
+        let unpack = |data: &[u8], in_archive: &str| program_in(data, &in_archive.replace("{version}", version));
         for (path, name, in_archive) in companions_beside(program, &exe) {
             // an older version can be without it; then the one there stays
             if cfg!(windows) {
-                if let Some(asset) = asset_for(name) {
-                    files.push((path, program_in(&load(program, asset)?, in_archive).map_err(failed)?));
+                if let Some(asset) = asset(&release, name) {
+                    files.push((path, unpack(&load(program, asset, progress)?, in_archive).map_err(failed)?));
                 }
             } else {
-                match program_in(&data, in_archive) {
+                match unpack(&data, in_archive) {
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
                     unpacked => files.push((path, unpacked.map_err(failed)?)),
                 }
             }
         }
-        files.push((exe.clone(), program_in(&data, program.in_archive).map_err(failed)?));
+        files.push((exe.clone(), unpack(&data, program.in_archive).map_err(failed)?));
         replace_all(&files).map_err(failed)?;
         swapped.extend(files.into_iter().map(|file| file.0));
     } else {
@@ -436,10 +472,12 @@ mod tests {
     #[test]
     fn a_release_needs_the_file_for_this_system() {
         let release = json!({ "tag_name": "v0.3.0", "published_at": "2027-01-02T10:00:00Z", "assets": [
-            { "name": "My-Tool.exe", "browser_download_url": "https://x/y", "digest": "sha256:ab" },
+            { "name": "My-Tool.exe", "browser_download_url": "https://x/y", "digest": "sha256:ab" }, { "name": "My-Tool-0.3.0.zip" },
         ] });
         let want = Release { version: "0.3.0".into(), date: "02.01.2027".into() };
-        assert_eq!(parse_release(&release, "My-Tool.exe"), Some(want));
+        for name in ["My-Tool.exe", "My-Tool-{version}.zip"] {
+            assert_eq!(parse_release(&release, name).as_ref(), Some(&want));
+        }
         assert_eq!(parse_release(&release, "My-Tool-Linux-amd64.deb"), None);
         assert_eq!(parse_release(&json!({ "message": "Not Found" }), "My-Tool.exe"), None);
         assert_eq!(Kind::of(&PROGRAM, Path::new("/home/a/my-tool")), Kind::Own);
