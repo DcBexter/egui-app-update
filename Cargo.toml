@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 
-# Platzhalter: Eine Version gilt für alles in diesem Repo, die Nummer vergibt der Ablauf nach dem Merge.
+# Platzhalter: Eine Version gilt für alles in diesem Repo, die Nummer vergibt der Ablauf beim Release.
 [workspace.package]
 version = "0.0.0"
 edition = "2024"

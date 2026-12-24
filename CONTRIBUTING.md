@@ -17,7 +17,13 @@ Unter Linux und Windows laufen dieselben Prüfungen bei jedem PR und Push auf `m
 
 ## Neue Version
 
-Der Ablauf vergibt die Nummer, taggt und veröffentlicht, sobald ein PR gemergt ist. Was dafür in den PR gehört, steht in [AGENTS.md](AGENTS.md) und gilt für alle.
+Änderungen sammeln sich auf `main`. Ein Release entsteht nur auf Zuruf, dabei vergibt der Ablauf die Nummer und den Tag:
+
+```
+gh workflow run release.yml -f veroeffentlichen=true
+```
+
+Was für die Nummer und die Neuerungen in den PR gehört, steht in [AGENTS.md](AGENTS.md) und gilt für alle.
 
 Ein Tag gilt für alles in diesem Repo:
 

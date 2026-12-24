@@ -17,9 +17,9 @@ Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. 
 
 ## Nummer und Neuerungen
 
-Kein PR trägt eine Nummer ein, so nehmen sich zwei keine weg. Nach dem Merge zählt der Ablauf vom letzten Tag weiter: `feat:` erhöht die mittlere Zahl, `fix:` und `perf:` die letzte, `!` vor dem Doppelpunkt die erste (vor 1.0 die mittlere). Andere Titel geben keine neue Version.
+Kein PR trägt eine Nummer ein, so nehmen sich zwei keine weg. Änderungen sammeln sich auf `main`, bis jemand das Release startet: `gh workflow run release.yml -f veroeffentlichen=true`. Dann zählt der Ablauf vom letzten Tag weiter: `feat:` erhöht die mittlere Zahl, `fix:` und `perf:` die letzte, `!` vor dem Doppelpunkt die erste (vor 1.0 die mittlere). Es gilt die größte Änderung, andere Titel zählen nicht.
 
-Zu jedem PR, der eine neue Version ergibt, gehört eine Datei `neuerungen/<Name des Branches>.md`:
+Zu jedem PR, der für die nächste Version zählt, gehört eine Datei `neuerungen/<Name des Branches>.md`:
 
 ```markdown
 ## Neu
@@ -39,9 +39,21 @@ Die Pflichtprüfung (`ablauf/pruefen`) lehnt einen PR ab, wenn die Art im Titel 
 
 1. In `Cargo.toml` steht `version = "0.0.0"`, danach `cargo update --workspace`.
 2. `packaging/neuerungen.md` wird zu `NEUERUNGEN.md` im Hauptordner. `AGENTS.md` und `CLAUDE.md` aus der [Vorlage](https://github.com/DcBexter/vorlage) übernehmen.
-3. `release.yml` läuft bei jedem Push auf `main` und bekommt zwei Ergänzungen:
+3. `release.yml` läuft nur noch von Hand und bekommt diese Ergänzungen:
 
    ```yaml
+   on:
+     workflow_dispatch:
+       inputs:
+         veroeffentlichen:
+           description: Neue Version veröffentlichen
+           type: boolean
+           default: false
+
+   version:
+     with:
+       veroeffentlichen: ${{ inputs.veroeffentlichen }}
+
    pakete:
      with:
        version: ${{ needs.version.outputs.version }}
@@ -95,8 +107,8 @@ Technisches gehört im Release von `rust-bausteine` unter eine andere Überschri
 
 ## Eine neue Version kommt in die Programme
 
-1. Hier einen PR mit `fix:` oder `feat:` mergen. Tag und GitHub-Release entstehen von selbst.
-2. Renovate öffnet in jedem Programm einen PR, in Pixel Panel sofort, in den übrigen einen Tag später. Sein Titel beginnt mit `fix:`, daraus wird eine neue Version des Programms.
-3. Sind die Pflichtprüfungen grün, merged Renovate. Auf `main` entsteht daraus ein Release mit den Neuerungen von hier.
+1. Hier das Release starten.
+2. Renovate öffnet in jedem Programm einen PR, in Pixel Panel sofort, in den übrigen einen Tag später. Sein Titel beginnt mit `fix:`, er zählt also für die nächste Version des Programms.
+3. Sind die Pflichtprüfungen grün, merged Renovate. Die Neuerungen von hier stehen dann im nächsten Release des Programms.
 
-Ein Fehler in Pixel Panel hält die übrigen nicht von selbst auf: Innerhalb des Tages eine berichtigte Version mergen. `0.3.0` nach `0.2.x` heißt, dass sich etwas ändert, worauf Programme sich einstellen müssen. Dieser PR bleibt für einen Menschen offen.
+Ein Fehler in Pixel Panel hält die übrigen nicht von selbst auf: Innerhalb des Tages eine berichtigte Version veröffentlichen. `0.3.0` nach `0.2.x` heißt, dass sich etwas ändert, worauf Programme sich einstellen müssen. Dieser PR bleibt für einen Menschen offen.

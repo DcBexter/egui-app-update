@@ -1,11 +1,15 @@
-# Kam seit der letzten Version ein feat, fix, perf oder „!“ auf main dazu: dieselben Prüfungen wie für jeden PR, danach Tag
-# und GitHub-Release. Nummer und Text ergeben sich aus den PRs, siehe CONTRIBUTING.md.
+# Nur auf Zuruf: gh workflow run release.yml -f veroeffentlichen=true
+# Prüft wie bei jedem PR und veröffentlicht alles, was sich seit der letzten Version auf main gesammelt hat. Nummer und Text
+# ergeben sich aus den PRs, siehe CONTRIBUTING.md. Ohne „veroeffentlichen“ zeigt der Lauf nur, was herauskäme.
 name: Release
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      veroeffentlichen:
+        description: Neue Version veröffentlichen
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,6 +22,7 @@ jobs:
   version:
     uses: ./.github/workflows/rust-vorbereiten.yml
     with:
+      veroeffentlichen: ${{ inputs.veroeffentlichen }}
       bibliothek: true
 
   test:

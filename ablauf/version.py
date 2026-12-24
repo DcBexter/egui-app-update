@@ -81,7 +81,7 @@ def complaint(title, texts, bot=False):
         if people[0] != people[1] or not (people[0] or section(text, "Für Entwickler")):
             return f"{name} braucht „## Neu“ und „## New“ mit Punkten („- …“) oder, wenn beim Benutzen nichts zu merken ist, „## Für Entwickler“"
     if (found[0] in RELEASED or found[1]) and not texts and not bot:
-        return f"Daraus wird eine neue Version. Was ist neu? Bitte als {FOLDER}/<Name des Branches>.md dazulegen"
+        return f"Das kommt in die nächste Version. Was ist neu? Bitte als {FOLDER}/<Name des Branches>.md dazulegen"
     return None
 
 
@@ -90,7 +90,7 @@ def by_hand(base):
     if not placeholder(git("show", f"{base}:Cargo.toml")):
         return None  # der PR, der umstellt
     if not placeholder(pathlib.Path("Cargo.toml").read_text("utf-8")):
-        return "Die Version in Cargo.toml bleibt 0.0.0, die Nummer vergibt der Ablauf nach dem Merge"
+        return "Die Version in Cargo.toml bleibt 0.0.0, die Nummer vergibt der Ablauf beim Release"
     if git("diff", "--name-only", base, "HEAD", "--", CHANGELOG.as_posix()):
         return f"{CHANGELOG} schreibt der Ablauf nach dem Release. Neues bitte als {FOLDER}/<Name des Branches>.md"
     return None

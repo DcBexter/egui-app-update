@@ -1,7 +1,8 @@
 # Stellt fest, ob zu bauen und zu veröffentlichen ist, und legt die Neuerungen als Artefakt „neuerungen“ bereit.
-# Steht in Cargo.toml version = "0.0.0", ergibt sich die Nummer aus den PR-Titeln seit dem letzten Tag:
-#   Push auf main:     bauen und veröffentlichen, wenn seitdem ein feat, fix, perf oder „!“ dazukam
-#   von Hand:          nur bauen
+# Steht in Cargo.toml version = "0.0.0", ergibt sich die Nummer aus den PR-Titeln seit dem letzten Tag. Änderungen sammeln
+# sich auf main, bis jemand den Ablauf startet:
+#   mit veroeffentlichen:   bauen und veröffentlichen
+#   ohne:                   nur bauen
 # Sonst gilt die Nummer in Cargo.toml:
 #   Tag v*:            bauen und veröffentlichen, der Tag muss zur Version in Cargo.toml passen
 #   Push auf main:     bauen und veröffentlichen, wenn die Version in Cargo.toml noch keinen Tag hat
@@ -11,6 +12,10 @@ name: Rust-Vorbereiten
 on:
   workflow_call:
     inputs:
+      veroeffentlichen:
+        description: Alles seit dem letzten Tag als neue Version veröffentlichen
+        type: boolean
+        default: false
       bibliothek:
         description: Vor 1.0 erhöht „feat“ nur die letzte Zahl, die mittlere heißt hier „Programme müssen sich anpassen“
         type: boolean
@@ -54,16 +59,19 @@ jobs:
         id: version
         env:
           BIBLIOTHEK: ${{ inputs.bibliothek && '--bibliothek' || '' }}
+          VEROEFFENTLICHEN: ${{ inputs.veroeffentlichen }}
+          MAIN: ${{ github.event.repository.default_branch }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           bauen=true tag="" art=$GITHUB_EVENT_NAME/$GITHUB_REF_TYPE
           case $version in 0.0.*)
             # shellcheck disable=SC2086 # leer oder ein Schalter
             version=$(python3 .gemeinsam/ablauf/version.py naechste $BIBLIOTHEK)
-            case $art in
-              push/tag) echo "::error::Den Tag setzt hier der Ablauf, sobald ein PR gemergt ist"; exit 1 ;;
-              push/branch) if [ -n "$version" ]; then tag=v$version; else bauen=false; fi ;;
-            esac
+            if [ "$VEROEFFENTLICHEN" = true ]; then
+              if [ "$GITHUB_REF_NAME" != "$MAIN" ]; then echo "::error::Veröffentlicht wird nur $MAIN"; exit 1; fi
+              if [ -z "$version" ]; then echo "::error::Seit der letzten Version kam kein feat, fix oder perf dazu"; exit 1; fi
+              tag=v$version
+            fi
             # zum Probieren ohne neue Version
             version=${version:-$(git tag --merged HEAD --sort=-v:refname --list 'v[0-9]*' | grep -vm1 -- - | cut -c2-)}
             art="" ;;

@@ -27,7 +27,7 @@ good = "## Neu\n\n- a\n\n## New\n\n- b\n"
 assert complaint("fix: x", {"n.md": good}) is None and complaint("chore: x", {}) is None
 assert complaint("feat: x", {"n.md": "## Für Entwickler\n\n- c\n"}) is None
 assert "Titel" in complaint("Neues Feld", {"n.md": good}) and "Titel" in complaint("feat:x", {})
-assert "neue Version" in complaint("fix: x", {}) and "neue Version" in complaint("refactor!: x", {})
+assert "nächste Version" in complaint("fix: x", {}) and "nächste Version" in complaint("refactor!: x", {})
 assert complaint("fix: x", {}, bot=True) is None
 for bad in ["", "## Neu\n\n- a\n", "## Neu\n\nohne Punkt\n\n## New\n\n- b\n"]:
     assert "n.md" in complaint("fix: x", {"n.md": bad})
