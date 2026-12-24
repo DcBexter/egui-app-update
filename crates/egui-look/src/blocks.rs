@@ -125,6 +125,11 @@ pub(crate) fn rail(pal: &Pal) -> Color32 {
     pal.card.lerp_to_gamma(pal.weak, 0.8)
 }
 
+/// Around empty checkboxes and fields. They stand on every background, so it lets that shine through; 3 here too.
+pub(crate) fn border(pal: &Pal) -> Color32 {
+    pal.weak.gamma_multiply(0.7)
+}
+
 /// A label and what it is for beside it. All rows of a window have the same column for the labels.
 pub fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> Response) -> Response {
     let sizes = sizes(ui.ctx());

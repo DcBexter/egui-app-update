@@ -316,7 +316,7 @@ fn set_style(style: &mut egui::Style, pal: &Pal, sizes: &Sizes) {
     let widgets = &mut visuals.widgets;
     for (widget, fill, line) in [
         (&mut widgets.noninteractive, pal.back, pal.line),
-        (&mut widgets.inactive, pal.card, pal.weak.gamma_multiply(0.55)),
+        (&mut widgets.inactive, pal.card, blocks::border(pal)),
         (&mut widgets.hovered, pal.hover, pal.accent),
         (&mut widgets.active, pal.selected, pal.accent),
         (&mut widgets.open, pal.hover, pal.line),
@@ -391,6 +391,10 @@ mod tests {
             for back in [pal.back, pal.card] {
                 let (a, b) = (light(blocks::rail(pal)), light(back));
                 assert!(a.max(b) / a.min(b) >= 3.0, "{name}, slider");
+            }
+            for back in [pal.back, pal.card, pal.field] {
+                let (a, b) = (light(back.blend(blocks::border(pal))), light(back));
+                assert!(a.max(b) / a.min(b) >= 3.0, "{name}, border of a checkbox or field");
             }
             for beside in [pal.card, pal.text] {
                 let (a, b) = (light(blocks::menu_box(pal)), light(beside));
