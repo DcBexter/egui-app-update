@@ -222,9 +222,9 @@ pub fn fonts() -> FontDefinitions {
     }
     // for file names in letters the fonts above do not have
     #[cfg(target_os = "linux")]
-    for path in ["dejavu/DejaVuSans.ttf", "noto/NotoSans-Regular.ttf"] {
-        if let Ok(bytes) = std::fs::read(format!("/usr/share/fonts/truetype/{path}")) {
-            add(path, FontData::from_owned(bytes), &[FontFamily::Proportional], false);
+    for (name, places) in MORE_LETTERS {
+        if let Some(bytes) = places.iter().find_map(|path| std::fs::read(format!("/usr/share/fonts/{path}")).ok()) {
+            add(name, FontData::from_owned(bytes), &[FontFamily::Proportional], false);
         }
     }
     let semibold = own_font(true);
@@ -237,6 +237,30 @@ pub fn fonts() -> FontDefinitions {
     fonts.families.insert(bold, list);
     fonts
 }
+
+/// Where Debian, openSUSE, Fedora and Arch have them.
+#[cfg(target_os = "linux")]
+const MORE_LETTERS: [(&str, &[&str]); 2] = [
+    (
+        "DejaVu Sans",
+        &[
+            "truetype/dejavu/DejaVuSans.ttf",
+            "truetype/DejaVuSans.ttf",
+            "dejavu-sans-fonts/DejaVuSans.ttf",
+            "TTF/DejaVuSans.ttf",
+        ],
+    ),
+    (
+        "Noto Sans",
+        &[
+            "truetype/noto/NotoSans-Regular.ttf",
+            "truetype/NotoSans-Regular.ttf",
+            "google-noto/NotoSans-Regular.ttf",
+            "google-noto-vf/NotoSans[wght].ttf",
+            "noto/NotoSans-Regular.ttf",
+        ],
+    ),
+];
 
 /// The font of Windows itself; it has the letters of all languages the programs speak.
 #[cfg(windows)]
