@@ -280,7 +280,7 @@ fn own_font(bold: bool) -> Option<FontData> {
 }
 
 fn set_style(style: &mut egui::Style, pal: &Pal, sizes: &Sizes) {
-    use egui::TextStyle::*;
+    use egui::TextStyle::{Body, Button, Heading, Monospace, Small};
     for (text_style, size) in [(Body, sizes.text), (Button, sizes.text), (Small, sizes.small), (Heading, sizes.title)] {
         style.text_styles.insert(text_style, FontId::proportional(size));
     }
