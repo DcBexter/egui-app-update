@@ -242,7 +242,7 @@ pub fn install(program: &Program, version: &str) -> Result<(), String> {
 }
 
 pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Result<(), String> {
-    // asked before the swap: Linux names a replaced program "… (deleted)"
+    // asked before the swap: Linux names a replaced program "….alt" or "… (deleted)"
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let kind = Kind::of(program, &exe);
     let special = (program.special)();
@@ -264,7 +264,7 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     }
     start_or_restore(program, &exe, &swapped, 15, Duration::from_secs(1))?;
     if program.terminal {
-        clean_up(program);
+        clean_up_beside(program, &exe);
     }
     Ok(())
 }
@@ -463,10 +463,16 @@ fn start(exe: &Path, args: &[&str], tries: u32, pause: Duration) -> Result<(), S
 
 /// Once at the start: removes the files before that an update left.
 pub fn clean_up(program: &Program) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let companions = companions_beside(program, &exe).into_iter().map(|companion| companion.0);
+    if let Ok(exe) = std::env::current_exe() {
+        clean_up_beside(program, &exe);
+    }
+}
+
+/// After a swap Linux names this program "….alt", so `exe` is the path from before it.
+fn clean_up_beside(program: &Program, exe: &Path) {
+    let companions = companions_beside(program, exe).into_iter().map(|companion| companion.0);
     let old: Vec<PathBuf> =
-        companions.chain([exe.clone()]).map(|path| with_ending(&path, ".alt")).filter(|old| old.exists()).collect();
+        companions.chain([exe.into()]).map(|path| with_ending(&path, ".alt")).filter(|old| old.exists()).collect();
     if old.is_empty() {
         return;
     }
@@ -618,6 +624,16 @@ mod tests {
         assert!(replace_all(&[(other.clone(), NEW.to_vec()), (gone, NEW.to_vec())]).is_err());
         assert_eq!(now(), [b"old", b"old"]);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn nothing_is_left_of_an_update_in_a_terminal() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "old").unwrap();
+        replace(&exe, NEW).unwrap();
+        clean_up_beside(&Program { terminal: true, ..PROGRAM }, &exe);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     }
 
     #[test]
