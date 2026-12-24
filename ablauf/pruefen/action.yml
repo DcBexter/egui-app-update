@@ -1,0 +1,39 @@
+# Als Action statt als Workflow: so heißt die Prüfung im Programm weiter nur nach dem System, main verlangt sie unter diesem Namen.
+name: Rust prüfen
+description: Holt den Quellcode, prüft Format und Clippy und führt die Tests aus
+inputs:
+  apt:
+    description: Pakete, die die Tests unter Ubuntu brauchen
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - shell: bash
+      run: |
+        {
+          echo CARGO_TERM_COLOR=always
+          echo CARGO_INCREMENTAL=0
+          # ohne Debug-Infos: schneller gebaut, kleinerer Cache
+          echo CARGO_PROFILE_DEV_DEBUG=0
+        } >> "$GITHUB_ENV"
+    - run: cargo fmt --all --check
+      if: runner.os == 'Linux'
+      shell: bash
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      shell: bash
+    - if: runner.os == 'Linux' && inputs.apt != ''
+      shell: bash
+      env:
+        APT: ${{ inputs.apt }}
+      run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends $APT
+    - shell: bash
+      run: |
+        # TEMP ist unter Windows sonst ein Kurzpfad (RUNNER~1), den Vergleiche von Pfaden nicht wiederfinden
+        export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+        cargo test --workspace --locked

@@ -1,0 +1,70 @@
+# Stellt fest, ob zu bauen und zu veröffentlichen ist, und legt die Neuerungen als Artefakt „neuerungen“ bereit.
+#   Tag v*:            bauen und veröffentlichen, der Tag muss zur Version in Cargo.toml passen
+#   Push auf main:     bauen und veröffentlichen, wenn die Version in Cargo.toml noch keinen Tag hat
+#   von Hand:          nur bauen
+name: Rust-Vorbereiten
+
+on:
+  workflow_call:
+    outputs:
+      bauen:
+        description: „true“, wenn Pakete zu bauen sind
+        value: ${{ jobs.version.outputs.bauen }}
+      tag:
+        description: Tag der neuen Version, leer heißt nicht veröffentlichen
+        value: ${{ jobs.version.outputs.tag }}
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      bauen: ${{ steps.version.outputs.bauen }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # die Skripte aus demselben Commit wie dieser Workflow
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .gemeinsam
+          persist-credentials: false
+      - name: Version prüfen
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          bauen=true tag=
+          case $GITHUB_EVENT_NAME/$GITHUB_REF_TYPE in
+            push/tag)
+              tag=v$version
+              if [ "$GITHUB_REF_NAME" != "$tag" ]; then
+                echo "::error::Tag $GITHUB_REF_NAME passt nicht zu Version $version in Cargo.toml"; exit 1
+              fi ;;
+            push/branch)
+              there=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/v$version")
+              if [ -n "$there" ]; then bauen=false; else tag=v$version; fi ;;
+          esac
+          echo "Version $version, bauen: $bauen, veröffentlichen: ${tag:-nein}" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf 'version=%s\nbauen=%s\ntag=%s\n' "$version" "$bauen" "$tag" >> "$GITHUB_OUTPUT"
+      - name: Neuerungen
+        if: steps.version.outputs.bauen == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 .gemeinsam/ablauf/neuerungen.py "$VERSION" "$RUNNER_TEMP/neuerungen.md"
+          cat "$RUNNER_TEMP/neuerungen.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.version.outputs.bauen == 'true'
+        with:
+          name: neuerungen
+          path: ${{ runner.temp }}/neuerungen.md
+          if-no-files-found: error
+          retention-days: 7
