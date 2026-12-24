@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  pruefen:
     name: ${{ matrix.os }}
     strategy:
       fail-fast: false
