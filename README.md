@@ -11,12 +11,15 @@
 <p align="center"><b>Gemeinsame Bausteine für Rust-Programme mit egui</b><br>
 Für Windows und Linux, ein Repo und eine Version für alles</p>
 
+<p align="center"><img src="crates/egui-look/bildschirm.png" alt="Alle Bausteine für das Aussehen in hell und dunkel" width="800"></p>
+
 Hier steht einmal, was sonst in jedem Programm von [DcBexter](https://dcbexter.github.io) einzeln gepflegt werden müsste. Ein Programm bindet nur dieses Repo ein und wählt, was es braucht.
 
 ## Bausteine
 
 | Feature | Im Code | Was es macht |
 | --- | --- | --- |
+| `look` | `rust_bausteine::look` | [Aussehen: Farben, Schriften, Abstände und Bausteine](crates/egui-look/README.md) |
 | `update` | `rust_bausteine::update` | [Updates, Zurückrollen und Über-Fenster](crates/egui-app-update/README.md) |
 
 Auch das Windows-Setup, die Linux-Pakete und der [Ablauf vom Prüfen bis zum Release](ablauf/README.md) kommen von hier.
@@ -26,7 +29,7 @@ Auch das Windows-Setup, die Linux-Pakete und der [Ablauf vom Prüfen bis zum Rel
 1. In der `Cargo.toml` des Programms eintragen, mit festem Tag und den gewünschten Features:
 
    ```toml
-   rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.2.0", features = ["update"] }
+   rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.3.0", features = ["look", "update"] }
    ```
 
 2. Den Baustein verwenden, zum Beispiel `use rust_bausteine::update::Updater;`. Wie das geht, steht in der verlinkten Anleitung.
@@ -35,7 +38,7 @@ Ein neues Programm startet am einfachsten aus der [Vorlage](https://github.com/D
 
 ## Gut zu wissen
 
-- **Neue Versionen:** Was sich geändert hat, steht in den [Neuerungen](NEUERUNGEN.md). Bei `0.2.1` nach `0.2.0` muss ein Programm nichts anpassen, bei `0.3.0` schon.
+- **Neue Versionen:** Was sich geändert hat, steht in den [Neuerungen](NEUERUNGEN.md). Bei `0.3.1` nach `0.3.0` muss ein Programm nichts anpassen, bei `0.4.0` schon.
 - **Fester Tag:** Eine neue Version hier ändert ein Programm erst, wenn es den Tag anhebt. So trifft ein Fehler nicht alle zugleich.
 - **Für andere Projekte:** Die Lizenz erlaubt es. Aufbau und Texte richten sich aber nach den Programmen von DcBexter.
 
