@@ -1,3 +1,17 @@
+## Neu in 0.4.4
+
+- **Kästchen in Menüs:** Leere Kästchen und Auswahlpunkte sind in Menüs wieder zu sehen.
+
+## New in 0.4.4
+
+- **Checkboxes in menus:** Empty checkboxes and option buttons can be seen in menus again.
+
+## Für Entwickler
+
+- Kästchen in Menüs: Kommt mit `look::menu_bar` von selbst. Programme mit `egui::MenuBar` steigen darauf um.
+- Ablauf: Mit `version = "0.0.0"` in `Cargo.toml` ergibt sich die Nummer aus den PR-Titeln, die Neuerungen kommen aus einzelnen Dateien im Ordner `neuerungen`. Umstellen: [Anleitung](https://github.com/DcBexter/rust-bausteine/blob/main/ablauf/README.md#nummer-und-neuerungen). Ein Release entsteht damit nur noch auf Zuruf. Programme mit einer Nummer von Hand laufen weiter wie bisher.
+- Selbst gebaute Programme mit der Version `0.0.0` suchen beim Start nicht nach Updates.
+
 ## Neu in 0.4.3
 
 - Kleine Verbesserungen im Hintergrund
