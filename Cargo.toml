@@ -1,0 +1,19 @@
+[package]
+name = "egui-app-update"
+version = "0.1.0"
+edition = "2024"
+description = "Updates from GitHub releases, going back to older versions and the About window for programs with egui"
+license = "MIT"
+repository = "https://github.com/DcBexter/egui-app-update"
+
+[dependencies]
+egui = "0.38.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[dev-dependencies]
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui_kittest = "0.38.1"

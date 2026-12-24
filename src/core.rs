@@ -1,0 +1,580 @@
+//! Looks for a version, checks it, swaps the program file and starts the new one. If that does not start, the one before
+//! comes back.
+use crate::Program;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The program looks by itself every six hours at most.
+const CHECK_INTERVAL: i64 = 6 * 60 * 60;
+
+/// A version that can be installed on this system.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub version: String,
+    pub date: String,
+}
+
+/// The newer version and what is new since this one, when there is one.
+pub type Found = Option<(String, String)>;
+
+/// How this program got here.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// a file of the person, which the program replaces itself
+    Own,
+    Deb,
+    Rpm,
+}
+
+impl Kind {
+    fn of(program: &Program, exe: &Path) -> Kind {
+        if cfg!(windows) || exe != Path::new(program.packaged) {
+            return Kind::Own;
+        }
+        // Debian can have `rpm` too, but there it knows of no package
+        match Command::new("rpm").arg("-qf").arg(exe).output() {
+            Ok(output) if output.status.success() => Kind::Rpm,
+            _ => Kind::Deb,
+        }
+    }
+
+    fn file_name(self, program: &Program) -> &'static str {
+        match self {
+            Kind::Own if cfg!(windows) => program.exe,
+            Kind::Own => program.tar_gz,
+            Kind::Deb => program.deb,
+            Kind::Rpm => program.rpm,
+        }
+    }
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs() as i64)
+}
+
+pub fn is_due(last: i64, now: i64) -> bool {
+    // a last look in the future means the clock was wrong once
+    !(0..CHECK_INTERVAL).contains(&(now - last))
+}
+
+/// Only versions of three numbers count, so never one such as 2.0.0-beta.1.
+pub fn is_newer(version: &str, than: &str) -> bool {
+    let parts = |text: &str| -> Option<Vec<u32>> {
+        let numbers: Vec<u32> =
+            text.trim_start_matches('v').split('.').map(|part| part.parse().ok()).collect::<Option<_>>()?;
+        (numbers.len() == 3).then_some(numbers)
+    };
+    matches!((parts(version), parts(than)), (Some(a), Some(b)) if a > b)
+}
+
+fn text_of<'a>(json: &'a Value, key: &str) -> &'a str {
+    json[key].as_str().unwrap_or_default()
+}
+
+fn version_of(release: &Value) -> &str {
+    text_of(release, "tag_name").trim_start_matches('v')
+}
+
+fn asset<'a>(release: &'a Value, name: &str) -> Option<&'a Value> {
+    release["assets"].as_array()?.iter().find(|asset| asset["name"] == name)
+}
+
+/// Loads a file over HTTPS.
+pub fn download(program: &Program, url: &str, minutes: u64) -> Result<Vec<u8>, String> {
+    use ureq::tls::{RootCerts, TlsConfig};
+    // the system's certificates, or it fails behind virus scanners that read HTTPS
+    let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_global(Some(Duration::from_secs(minutes * 60)))
+        .user_agent(format!("{}/{}", program.name.replace(' ', ""), program.version))
+        .tls_config(tls)
+        .build()
+        .into();
+    let mut answer = agent.get(url).call().map_err(|error| match error {
+        ureq::Error::StatusCode(404) => program.text("No version has been published yet.", &[]),
+        ureq::Error::StatusCode(403 | 429) => {
+            program.text("GitHub takes no requests at the moment. Please try again later.", &[])
+        }
+        error => {
+            let text = program.text("No connection to GitHub. Is the computer connected to the internet?", &[]);
+            format!("{text} ({error})")
+        }
+    })?;
+    let data = answer.body_mut().with_config().limit(200 << 20).read_to_vec();
+    data.map_err(|error| format!("{} {error}", program.text("The download broke off:", &[])))
+}
+
+fn github_api(program: &Program, what: &str) -> Result<Value, String> {
+    let url = format!("{}/{what}", program.repo.replace("https://github.com/", "https://api.github.com/repos/"));
+    serde_json::from_slice(&download(program, &url, 1)?)
+        .map_err(|error| format!("{} {error}", program.text("Unexpected answer from GitHub:", &[])))
+}
+
+pub fn find_newer_version(program: &Program) -> Result<Found, String> {
+    let latest = github_api(program, "releases/latest")?;
+    let version = version_of(&latest).to_string();
+    if !is_newer(&version, program.version) {
+        return Ok(None);
+    }
+    // the versions left out in between too; if that fails, the newest is enough
+    let all = github_api(program, "releases?per_page=100").unwrap_or_else(|_| vec![latest].into());
+    let notes = whats_new(program, &all, &version);
+    Ok(Some((version, notes)))
+}
+
+/// The news of all versions after this one up to `to`, each under a heading.
+fn whats_new(program: &Program, releases: &Value, to: &str) -> String {
+    let mut text = String::new();
+    for release in releases.as_array().into_iter().flatten() {
+        let version = version_of(release);
+        if is_newer(version, program.version) && !is_newer(version, to) {
+            let heading = program.text("New in {}", &[version]);
+            let notes = notes(text_of(release, "body"), version, &heading);
+            if !notes.is_empty() {
+                text += &format!("## {heading}\n{notes}\n");
+            }
+        }
+    }
+    text
+}
+
+/// The part of a release text for the person: what stands under the heading in their language, or in English. Without
+/// such headings it is everything up to the notes on downloading and the list for developers GitHub adds.
+fn notes(body: &str, version: &str, heading: &str) -> String {
+    let lines = || body.lines().map(str::trim_end);
+    let section = |heading: &str| {
+        let mut rest = lines().skip_while(|line| line.strip_prefix("## ") != Some(heading));
+        rest.next().map(|_| rest.take_while(|line| !line.starts_with("## ")).collect::<Vec<_>>())
+    };
+    let for_all = || {
+        let end = |line: &str| {
+            line.starts_with("## What's Changed")
+                || line.starts_with("**Full Changelog**")
+                || line.trim_matches(['#', '*', ':', ' ']) == "Herunterladen"
+        };
+        lines().take_while(|line| !end(line)).collect()
+    };
+    let found = section(heading).or_else(|| section(&format!("New in {version}"))).unwrap_or_else(for_all);
+    found.join("\n").trim().to_string()
+}
+
+/// The version a release stands for; None when it has no file `name`.
+fn parse_release(release: &Value, name: &str) -> Option<Release> {
+    asset(release, name)?;
+    let date: Vec<&str> = text_of(release, "published_at").split('T').next()?.rsplit('-').collect();
+    Some(Release { version: version_of(release).to_string(), date: date.join(".") })
+}
+
+/// All versions for this system, the newest first.
+pub fn all_versions(program: &Program) -> Result<Vec<Release>, String> {
+    let kind = std::env::current_exe().map_or(Kind::Own, |exe| Kind::of(program, &exe));
+    let releases = github_api(program, "releases?per_page=100")?;
+    let releases = releases.as_array().into_iter().flatten();
+    Ok(releases.filter_map(|release| parse_release(release, kind.file_name(program))).collect())
+}
+
+/// Compares with "sha256:…", as GitHub gives it for every file of a release.
+pub fn checksum_matches(data: &[u8], digest: &str) -> bool {
+    let actual: String = Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect();
+    digest.strip_prefix("sha256:").is_some_and(|want| want.eq_ignore_ascii_case(&actual))
+}
+
+fn load(program: &Program, asset: &Value) -> Result<Vec<u8>, String> {
+    let data = download(program, text_of(asset, "browser_download_url"), 15)?;
+    if checksum_matches(&data, text_of(asset, "digest")) {
+        return Ok(data);
+    }
+    Err(program.text("The file loaded is damaged. Nothing was changed.", &[]))
+}
+
+/// Loads the version, checks it, puts it in the place of this program and starts it. After Ok this program has to end.
+/// The windows do this by themselves; a program for the terminal calls it.
+pub fn install(program: &Program, version: &str) -> Result<(), String> {
+    // asked before the swap: Linux names a replaced program "… (deleted)"
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let kind = Kind::of(program, &exe);
+    let release = github_api(program, &format!("releases/tags/v{version}"))?;
+    let asset_for = |name: &str| asset(&release, name);
+    let main = asset_for(kind.file_name(program))
+        .ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
+    let data = load(program, main)?;
+    let failed = |error: io::Error| {
+        format!("{} {error}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
+    };
+    let mut swapped = Vec::new();
+    if kind == Kind::Own {
+        let mut files = Vec::new();
+        for (path, name, in_archive) in companions_beside(program, &exe) {
+            // an older version can be without it; then the one there stays
+            if cfg!(windows) {
+                if let Some(asset) = asset_for(name) {
+                    files.push((path, program_in(&load(program, asset)?, in_archive).map_err(failed)?));
+                }
+            } else {
+                match program_in(&data, in_archive) {
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                    unpacked => files.push((path, unpacked.map_err(failed)?)),
+                }
+            }
+        }
+        files.push((exe.clone(), program_in(&data, program.in_archive).map_err(failed)?));
+        replace_all(&files).map_err(failed)?;
+        swapped.extend(files.into_iter().map(|file| file.0));
+    } else {
+        install_package(program, kind, &data).map_err(failed)?;
+    }
+    start_or_restore(program, &exe, &swapped, 15, Duration::from_secs(1))?;
+    if program.terminal {
+        clean_up(program);
+    }
+    Ok(())
+}
+
+/// The other programs that lie beside this one: path, file of the release, place in the archive.
+fn companions_beside(program: &Program, exe: &Path) -> Vec<(PathBuf, &'static str, &'static str)> {
+    let place = |&(name, in_archive): &(&'static str, &'static str)| {
+        let here = if cfg!(windows) { name } else { in_archive.rsplit('/').next().unwrap_or(in_archive) };
+        (exe.with_file_name(here), name, in_archive)
+    };
+    program.companions.iter().map(place).filter(|companion| companion.0.is_file()).collect()
+}
+
+/// A package belongs to the system: its package manager installs it once the person gave the password.
+fn install_package(program: &Program, kind: Kind, data: &[u8]) -> io::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join(kind.file_name(program));
+    std::fs::write(&file, data)?;
+    let command: &[&str] = match kind {
+        // Fedora refuses packages without a signature; the checksum from GitHub was compared before
+        Kind::Rpm => &["rpm", "-U", "--oldpackage", "--replacepkgs", "--nosignature"],
+        _ => &["apt-get", "install", "-y", "--allow-downgrades"],
+    };
+    // a terminal can ask for the password itself, also where there is no desktop
+    let mut command_line = match program.terminal {
+        false => Command::new("pkexec"),
+        true if is_root() => Command::new("env"),
+        true => Command::new("sudo"),
+    };
+    command_line.args(command).arg(&file);
+    if program.terminal {
+        command_line.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+    }
+    let out = command_line.output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    Err(io::Error::other(text.trim().lines().last().unwrap_or(command[0]).to_string()))
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").is_ok_and(|process| process.uid() == 0)
+}
+
+#[cfg(windows)]
+fn is_root() -> bool {
+    false
+}
+
+/// The program in a file of a release: on Windows the file itself, on Linux it is in the archive.
+fn program_in(data: &[u8], in_archive: &str) -> io::Result<Vec<u8>> {
+    let none = |why| Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    if cfg!(windows) {
+        return if data.starts_with(b"MZ") { Ok(data.to_vec()) } else { none("not a Windows program") };
+    }
+    let folder = tempfile::tempdir()?;
+    let archive = folder.path().join("archive.tar.gz");
+    std::fs::write(&archive, data)?;
+    let out = Command::new("tar").arg("-xzOf").arg(&archive).arg(in_archive).output()?;
+    let good = out.status.success() && out.stdout.starts_with(b"\x7fELF");
+    if good { Ok(out.stdout) } else { none("no program in the archive") }
+}
+
+fn with_ending(path: &Path, ending: &str) -> PathBuf {
+    let mut combined = path.as_os_str().to_owned();
+    combined.push(ending);
+    combined.into()
+}
+
+/// Either all files are new afterwards or none is.
+fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
+    for (index, (path, data)) in files.iter().enumerate() {
+        replace(path, data).inspect_err(|_| {
+            for (done, _) in &files[..index] {
+                let _ = restore(done);
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
+    let (new, old) = (with_ending(exe, ".neu"), with_ending(exe, ".alt"));
+    let done = std::fs::write(&new, data).and_then(|()| {
+        // the same rights as before; on Linux running it is one of them
+        #[cfg(unix)]
+        std::fs::set_permissions(&new, std::fs::metadata(exe)?.permissions())?;
+        // Windows lets a running file be renamed, but not overwritten
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(exe, &old)?;
+        std::fs::rename(&new, exe).inspect_err(|_| _ = std::fs::rename(&old, exe))
+    });
+    done.inspect_err(|_| _ = std::fs::remove_file(&new))
+}
+
+/// Brings the file before back.
+fn restore(exe: &Path) -> io::Result<()> {
+    let old = with_ending(exe, ".alt");
+    // without the file before nothing is deleted; the scanner may have taken the new one away already
+    std::fs::metadata(&old)?;
+    // moved away and not deleted: if the one before cannot come back, there is still a program
+    let bad = with_ending(exe, ".neu");
+    let _ = std::fs::rename(exe, &bad);
+    std::fs::rename(old, exe).inspect_err(|_| _ = std::fs::rename(&bad, exe))?;
+    let _ = std::fs::remove_file(bad);
+    Ok(())
+}
+
+/// Starts the new version. Virus scanners often hold a fresh file for some seconds. If it does not start at all, the
+/// `swapped` files before come back, or there would be no program left.
+fn start_or_restore(
+    program: &Program,
+    exe: &Path,
+    swapped: &[PathBuf],
+    tries: u32,
+    pause: Duration,
+) -> Result<(), String> {
+    start(exe, program.start_args, tries, pause).map_err(|error| {
+        // every file on its own: one that fails does not stop the others
+        let failed: Vec<String> =
+            swapped.iter().filter_map(|file| restore(file).err()).map(|error| error.to_string()).collect();
+        // a package has no file before
+        if failed.is_empty() && !swapped.is_empty() {
+            return format!("{} ({error})", program.text("The version before stays.", &[]));
+        }
+        let why = [vec![error], failed].concat().join("; ");
+        format!("{} ({why})", program.text("Please download the program again.", &[]))
+    })
+}
+
+fn start(exe: &Path, args: &[&str], tries: u32, pause: Duration) -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..tries {
+        // what it writes is not for the terminal this one may run in
+        match Command::new(exe).args(args).stdout(Stdio::null()).spawn() {
+            Ok(mut child) => {
+                // if it ends at once with an error, the old window stays open
+                let until = Instant::now() + pause * 3;
+                while Instant::now() < until {
+                    match child.try_wait() {
+                        Ok(Some(end)) if !end.success() => return Err(end.to_string()),
+                        Ok(Some(_)) => break,
+                        _ => std::thread::sleep(Duration::from_millis(20)),
+                    }
+                }
+                return Ok(());
+            }
+            Err(error) => last = error.to_string(),
+        }
+        std::thread::sleep(pause);
+    }
+    Err(last)
+}
+
+/// Once at the start: removes the files before that an update left.
+pub fn clean_up(program: &Program) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let companions = companions_beside(program, &exe).into_iter().map(|companion| companion.0);
+    let old: Vec<PathBuf> =
+        companions.chain([exe.clone()]).map(|path| with_ending(&path, ".alt")).filter(|old| old.exists()).collect();
+    if old.is_empty() {
+        return;
+    }
+    let remove = move || old.iter().filter(|file| std::fs::remove_file(file).is_err() && file.exists()).count() == 0;
+    if program.terminal {
+        // Windows keeps the one that is running until the next start
+        remove();
+        return;
+    }
+    std::thread::spawn(move || {
+        // so long the version before may still bring them back, see `start`; after it they can be held for a moment
+        std::thread::sleep(Duration::from_secs(5));
+        for _ in 0..20 {
+            if remove() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::PROGRAM;
+    use serde_json::json;
+
+    const NEW: &[u8] = if cfg!(windows) { b"MZ new" } else { b"\x7fELF new" };
+
+    #[test]
+    fn versions_and_pause() {
+        assert!(is_newer("v1.10.0", "1.9.9") && is_newer("2.0.0", "1.9.9"));
+        for old in ["v1.0.0", "1.0.1", "v1.0", "abc", "", "v2.0.0-beta.1"] {
+            assert!(!is_newer(old, "1.0.1"), "{old}");
+        }
+        assert!(is_due(0, now()) && is_due(2000, 1000));
+        assert!(!is_due(1000, 1000 + CHECK_INTERVAL - 1) && is_due(1000, 1000 + CHECK_INTERVAL));
+    }
+
+    #[test]
+    fn a_release_needs_the_file_for_this_system() {
+        let release = json!({ "tag_name": "v0.3.0", "published_at": "2027-01-02T10:00:00Z", "assets": [
+            { "name": "My-Tool.exe", "browser_download_url": "https://x/y", "digest": "sha256:ab" },
+        ] });
+        let want = Release { version: "0.3.0".into(), date: "02.01.2027".into() };
+        assert_eq!(parse_release(&release, "My-Tool.exe"), Some(want));
+        assert_eq!(parse_release(&release, "My-Tool-Linux-amd64.deb"), None);
+        assert_eq!(parse_release(&json!({ "message": "Not Found" }), "My-Tool.exe"), None);
+        assert_eq!(Kind::of(&PROGRAM, Path::new("/home/a/my-tool")), Kind::Own);
+    }
+
+    #[test]
+    fn the_news_of_all_versions_since() {
+        let release = |version: &str| {
+            let body = format!(
+                "## Neu in {version}\r\n\r\n- **A:** de{version}\r\n\r\n## New in {version}\r\n\r\n- en{version}\r\n\r\n## What's Changed\r\n* x"
+            );
+            json!({ "tag_name": format!("v{version}"), "body": body })
+        };
+        let mut all = json!([release("1.4.0"), release("1.3.0"), release("1.2.0"), release("1.1.0")]);
+        all[2]["body"] = Value::Null;
+        assert_eq!(whats_new(&PROGRAM, &all, "1.3.0"), "## Neu in 1.3.0\n- **A:** de1.3.0\n");
+        // a language without a text of its own gets the English one
+        let french =
+            Program { translate: |text| if text == "New in {}" { "Nouveau dans {}" } else { text }, ..PROGRAM };
+        assert_eq!(
+            whats_new(&french, &all, "1.4.0"),
+            "## Nouveau dans 1.4.0\n- en1.4.0\n## Nouveau dans 1.3.0\n- en1.3.0\n"
+        );
+        assert_eq!(whats_new(&PROGRAM, &Value::Null, "1.4.0"), "");
+    }
+
+    #[test]
+    fn a_text_without_headings_for_languages() {
+        for end in ["**Herunterladen**\n\n- Windows", "## What's Changed\n* x", "**Full Changelog**: x", ""] {
+            assert_eq!(notes(&format!("- **A:** b\r\n\r\n{end}"), "1.2.0", "Neu in 1.2.0"), "- **A:** b", "{end}");
+        }
+    }
+
+    #[test]
+    fn only_with_the_right_sum() {
+        let want = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(checksum_matches(b"abc", want));
+        assert!(["", "sha256:", &want[7..]].iter().all(|digest| !checksum_matches(b"abc", digest)));
+        assert!(!checksum_matches(b"abd", want));
+    }
+
+    #[test]
+    fn swapping_and_going_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "old").unwrap();
+        assert!(restore(&exe).is_err() && exe.exists());
+        for new_there in [true, false] {
+            replace(&exe, NEW).unwrap();
+            assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+            if !new_there {
+                std::fs::remove_file(&exe).unwrap();
+            }
+            restore(&exe).unwrap();
+            assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn all_programs_or_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        assert!(companions_beside(&PROGRAM, &exe).is_empty());
+        let other = folder.path().join(if cfg!(windows) { "my-tool-cli.exe" } else { "my-tool-cli" });
+        for path in [&exe, &other] {
+            std::fs::write(path, "old").unwrap();
+        }
+        let now = || [&exe, &other].map(|path| std::fs::read(path).unwrap());
+        assert_eq!(companions_beside(&PROGRAM, &exe)[0].0, other);
+        let both = [(other.clone(), NEW.to_vec()), (exe.clone(), NEW.to_vec())];
+        replace_all(&both).unwrap();
+        assert_eq!(now(), [NEW, NEW]);
+        // the new one is no program: both are the old ones again
+        let paths = both.map(|file| file.0);
+        let error = start_or_restore(&PROGRAM, &exe, &paths, 1, Duration::ZERO).unwrap_err();
+        assert!(error.starts_with("Die bisherige Version bleibt installiert."), "{error}");
+        assert_eq!(now(), [b"old", b"old"]);
+        // the second one cannot be replaced
+        let gone = folder.path().join("gone/my-tool");
+        assert!(replace_all(&[(other.clone(), NEW.to_vec()), (gone, NEW.to_vec())]).is_err());
+        assert_eq!(now(), [b"old", b"old"]);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_failed_start_is_told() {
+        assert!(start(Path::new("no-such-my-tool"), &[], 2, Duration::ZERO).is_err());
+        // starts, but ends at once with an error
+        let bad = if cfg!(windows) { "where.exe" } else { "false" };
+        assert!(start(Path::new(bad), &[], 1, Duration::from_secs(10)).is_err());
+        // after a package there is nothing to bring back
+        let error = start_or_restore(&PROGRAM, Path::new("no-such-my-tool"), &[], 1, Duration::ZERO).unwrap_err();
+        assert!(error.starts_with("Bitte das Programm neu herunterladen."), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_start_waits_for_the_virus_scanner() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("held.exe");
+        std::fs::copy(Path::new(&std::env::var_os("WINDIR").unwrap()).join("System32/hostname.exe"), &exe).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&exe).unwrap();
+        assert!(start(&exe, &[], 1, Duration::ZERO).is_err());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert_eq!(start(&exe, &[], 50, Duration::from_millis(100)), Ok(()));
+    }
+
+    #[test]
+    fn only_a_program_is_taken_from_a_file() {
+        for data in [b"<html>".as_slice(), b""] {
+            assert_eq!(program_in(data, "bin/my-tool").unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        if cfg!(windows) {
+            assert_eq!(program_in(NEW, "bin/my-tool").unwrap(), NEW);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_archive_and_the_rights() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir(folder.path().join("bin")).unwrap();
+        let exe = folder.path().join("bin/my-tool");
+        std::fs::write(&exe, NEW).unwrap();
+        let archive = Command::new("tar").arg("-czC").arg(folder.path()).arg("bin").output().unwrap().stdout;
+        assert_eq!(program_in(&archive, "bin/my-tool").unwrap(), NEW);
+        assert_eq!(program_in(&archive, "bin/my-tool-cli").unwrap_err().kind(), io::ErrorKind::InvalidData);
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        replace(&exe, b"newer").unwrap();
+        assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+}
