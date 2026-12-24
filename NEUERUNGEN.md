@@ -1,3 +1,16 @@
+## Neu in 0.3.1
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.3.1
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Ablauf: `packaging/pakete.sh` legt weitere Dateien für das Release bereit, `packaging/pruefen.sh` prüft Eigenes unter Linux.
+- Ablauf und Installer: `datei` und `Datei` für Namen mit Umlauten. Lizenzen eingebetteter Schriften kommen aus `packaging/<Name>-LICENSE.txt`.
+
 ## Neu in 0.3.0
 
 - **Einheitliches Aussehen:** Die Fenster für Updates und über das Programm haben jetzt dieselben Farben, Knöpfe und Abstände wie der Rest des Programms, auch in der dunklen Ansicht.

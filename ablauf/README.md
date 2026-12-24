@@ -13,6 +13,18 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 
 Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. Programme nennen den vollen Commit und dahinter die Version: `uses: DcBexter/rust-bausteine/ablauf/pruefen@<Commit> # v0.2.0`. So findet Renovate die nächste.
 
+## Was nur ein Programm hat
+
+Dafür ruft `rust-pakete.yml` diese Dateien auf, wenn es sie gibt:
+
+| Datei | Wann | Wofür zum Beispiel |
+| --- | --- | --- |
+| `packaging/pakete.sh Windows` oder `Linux` | nach dem Bauen | weitere Dateien für das Release nach `dist` legen |
+| `packaging/pruefen.ps1 installiert <Ordner>` und `entfernt <Ordner>` | nach dem Installieren und nach dem Entfernen des Setups | Plugins, Dateitypen, PATH |
+| `packaging/pruefen.sh installiert` und `entfernt` | dasselbe unter Linux, als root im Container | zweites Programm im Paket |
+
+Eigene Schriften und Symbole: Ihre Lizenz liegt als `packaging/<Name>-LICENSE.txt` im Programm und kommt von selbst in `LIZENZEN.txt`.
+
 ## Neuerungen schreiben
 
 Sie erscheinen im Update-Fenster und werden von Menschen gelesen, die das Programm nur benutzen. Also sagen, was sie davon haben, ohne Namen von Bibliotheken, Dateien oder Funktionen:
