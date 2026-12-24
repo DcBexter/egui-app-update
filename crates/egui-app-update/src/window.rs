@@ -262,7 +262,7 @@ impl Updater {
             ui.add_space(step::S);
             ui.vertical(|ui| {
                 ui.add_space(step::S);
-                ui.label(RichText::new(name).size(25.0).strong());
+                ui.label(RichText::new(name).font(bold(ui, 25.0)).strong());
                 ui.label(program.text("Version {}", &[version]));
             });
         });
@@ -392,11 +392,13 @@ fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut 
 fn show_notes(ui: &mut egui::Ui, text: &str) {
     // or every line of a list is as high as a button
     ui.spacing_mut().interact_size.y = 0.0;
+    let body = egui::TextStyle::Body.resolve(ui.style()).size;
     let paragraph = |ui: &mut egui::Ui, line: &str| {
         let mut job = egui::text::LayoutJob::default();
         // every other part stands between two **
         for (index, part) in line.replace('`', "").split("**").enumerate() {
-            let part = if index % 2 == 1 { RichText::new(part).strong() } else { RichText::new(part) };
+            let text = RichText::new(part);
+            let part = if index % 2 == 1 { text.font(bold(ui, body)).strong() } else { text };
             part.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::BOTTOM);
         }
         ui.add(egui::Label::new(job).wrap());
@@ -404,7 +406,7 @@ fn show_notes(ui: &mut egui::Ui, text: &str) {
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if line.starts_with('#') {
             ui.add_space(step::XS);
-            ui.label(RichText::new(line.trim_start_matches('#').trim()).strong().size(16.0));
+            ui.label(RichText::new(line.trim_start_matches('#').trim()).font(bold(ui, 16.0)).strong());
         } else if let Some(point) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.horizontal_top(|ui| {
                 ui.label("•");
@@ -414,6 +416,11 @@ fn show_notes(ui: &mut egui::Ui, text: &str) {
             paragraph(ui, line);
         }
     }
+}
+
+/// The font of the headings, which is only bold after [`egui_look::set_up`]. `strong` alone changes no more than the colour.
+fn bold(ui: &egui::Ui, size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::TextStyle::Heading.resolve(ui.style()).family)
 }
 
 /// Enter, unless it presses the button that has the focus.
@@ -493,6 +500,25 @@ mod tests {
         without.get_by_label("Was ist neu?");
         click(&mut without, "Später");
         assert!(!is_open(&without) && without.state().events.is_empty());
+    }
+
+    #[test]
+    fn what_is_new_stands_out_in_bold() {
+        let mut rig = Harness::builder()
+            .with_context_setup(|ctx| egui_look::set_up(ctx, Default::default()))
+            .build_ui(|ui| show_notes(ui, "## Neu in 1.2.0\n- **Schneller:** viel"));
+        rig.run_steps(2);
+        let mut bold = Vec::new();
+        for shape in &rig.output().shapes {
+            let egui::Shape::Text(text) = &shape.shape else { continue };
+            for section in &text.galley.job.sections {
+                if section.format.font_id.family == egui_look::bold(1.0).family {
+                    let range = &section.byte_range;
+                    bold.push(text.galley.job.text[range.start.0..range.end.0].to_string());
+                }
+            }
+        }
+        assert_eq!(bold, ["Neu in 1.2.0", "Schneller:"]);
     }
 
     #[test]
