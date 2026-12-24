@@ -1,4 +1,4 @@
-# Format, Clippy und Tests auf beiden Systemen. Ein Tag v* ist die Version, die Programme einbinden.
+# Format, Clippy und Tests auf beiden Systemen. Das Release zu einem Tag v* macht release.yml.
 name: CI
 
 on:
@@ -6,6 +6,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # release.yml lässt vor jeder Version dieselben Prüfungen laufen
+  workflow_call:
 
 permissions:
   contents: read
@@ -32,10 +34,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
         if: runner.os == 'Linux'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features
