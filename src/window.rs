@@ -156,12 +156,16 @@ impl Updater {
     /// the window about the program.
     pub fn show(&mut self, ctx: &egui::Context, logo: egui::TextureId, settings: &mut Settings) -> Option<Event> {
         let mut event = self.take_answer(ctx, settings);
-        let window = self.window.take()?;
+        let Some(window) = self.window.take() else { return event };
         let (program, mut stay) = (self.program, true);
-        let response = egui::Modal::new(egui::Id::unique("egui-app-update")).show(ctx, |ui| {
-            ui.set_width(460.0_f32.min(ctx.content_rect().width() - 40.0));
-            // in a small window everything can still be reached
-            let height = ctx.content_rect().height() - 60.0;
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(20);
+        let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(frame);
+        let response = modal.show(ctx, |ui| {
+            let space = ctx.content_rect().size() - vec2(80.0, 80.0);
+            ui.set_width(space.x.min(460.0));
+            // in a small window everything can still be reached; by itself egui takes 400 at most
+            let height = space.y.max(100.0);
+            ui.set_max_height(height);
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| match &window {
                 Window::About => stay = self.about(ui, logo, settings, &mut event),
                 Window::Newer => stay = newer(&program, ui, settings, &mut event),
@@ -180,6 +184,10 @@ impl Updater {
                 }
             });
         });
+        if let Some(Event::Install(_)) = event {
+            // the version started next looks at once: what was found counts from this one
+            settings.last = 0;
+        }
         let busy = matches!(window, Window::Busy(_));
         // a button may have opened the next one
         if self.window.is_none() && (busy || (stay && !response.should_close())) {
@@ -394,7 +402,8 @@ mod tests {
 
     #[test]
     fn a_newer_version_shows_its_news() {
-        let found = |notes: &str| Settings { found: "1.2.0".into(), notes: notes.into(), ..Default::default() };
+        let found =
+            |notes: &str| Settings { last: 5, found: "1.2.0".into(), notes: notes.into(), ..Default::default() };
         let mut with_news = rig(Updater::open_newer, found("## Neu in 1.2.0\n- **Schneller:** viel"));
         assert_eq!(with_news.state().updater.as_ref().unwrap().newer(&found("")), Some("1.2.0"));
         for text in ["Version 1.2.0 ist da", "Neu in 1.2.0", "Schneller: viel"] {
@@ -403,6 +412,7 @@ mod tests {
         assert!(with_news.query_by_label("Was ist neu?").is_none());
         click(&mut with_news, "Jetzt installieren");
         assert_eq!(with_news.state().events, [Event::Install("1.2.0".into())]);
+        assert_eq!(with_news.state().settings.last, 0);
         assert!(!is_open(&with_news));
         let mut without = rig(Updater::open_newer, found(""));
         without.get_by_label("Was ist neu?");
@@ -449,6 +459,11 @@ mod tests {
         let Settings { last, found: version, notes, .. } = &found.state().settings;
         assert!(*last > 0 && version == "1.2.0" && notes == "- x" && found.state().events == [Event::Save]);
         answer(Answer::Looked(Ok(None))).get_by_label("Version 1.1.0 ist die neueste.");
+        // the look at start opens no window, but what it found is kept
+        let (tx, rx) = channel();
+        tx.send(Answer::Looked(Ok(None))).unwrap();
+        let unseen = rig(|updater| updater.unseen = Some(rx), Settings::default());
+        assert!(!is_open(&unseen) && unseen.state().events == [Event::Save]);
         let failed = answer(Answer::Installed(Err("kaputt".into())));
         failed.get_by_label("kaputt");
         assert!(failed.state().events.is_empty());
