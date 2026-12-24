@@ -375,9 +375,16 @@ fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut 
                 ui.label(&release.date);
                 if release.version == program.version {
                     ui.label(program.text("is installed", &[]));
-                } else if button(ui, &program.text("Install", &[])) {
-                    *event = Some(Event::Install(release.version.clone()));
-                    stay = false;
+                } else {
+                    let text = program.text("Install", &[]);
+                    let install = egui_look::button(ui, &text);
+                    // read aloud, all these buttons would sound the same
+                    let name = format!("{text}: {}", release.version);
+                    install.ctx.accesskit_node_builder(install.id, |node| node.set_label(name));
+                    if install.clicked() {
+                        *event = Some(Event::Install(release.version.clone()));
+                        stay = false;
+                    }
                 }
                 ui.end_row();
             }
@@ -527,7 +534,7 @@ mod tests {
         let versions = vec![release("1.1.0"), release("1.0.0")];
         let mut rig = rig(|updater| updater.window = Some(Window::Versions(versions)), Settings::default());
         rig.get_by_label("ist installiert");
-        click(&mut rig, "Installieren");
+        click(&mut rig, "Installieren: 1.0.0");
         assert_eq!(rig.state().events, [Event::Install("1.0.0".into())]);
     }
 
