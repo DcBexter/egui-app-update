@@ -24,7 +24,7 @@ show() { # $1 Programm, $2 Bild
 own() { if [ -f /packaging/pruefen.sh ]; then sh -eux /packaging/pruefen.sh "$1"; fi; }
 own installiert
 show "$PROGRAMM" /start/start.png
-# so aktualisieren sich die Programme selbst (src/update.rs)
+# so aktualisieren sich die Programme selbst (crates/egui-app-update)
 if command -v rpm; then rpm -U --oldpackage --replacepkgs --nosignature /p/*.rpm; fi
 $remove "$PROGRAMM"
 test -z "$(find /usr -name "$PROGRAMM*")"

@@ -38,7 +38,7 @@ try {
     $null = Send-Sonar 'users/change_password' @{ login = 'admin'; previousPassword = 'admin'; password = $pw } 'admin'
     $null = Send-Sonar 'qualityprofiles/set_default' @{ language = 'rust'; qualityProfile = 'Sonar way comprehensive' } $pw
     $env:SONAR_TOKEN = (Send-Sonar 'user_tokens/generate' @{ name = 'scan'; type = 'USER_TOKEN' } $pw).token
-    npx -y '@sonar/scan' "-Dsonar.host.url=$url" @settings > target/sonar.log
+    npx -y '@sonar/scan@5.1.0' "-Dsonar.host.url=$url" @settings > target/sonar.log
     $failed = $LASTEXITCODE
     $issues = (Send-Sonar 'issues/search' @{ components = $key; ps = 500 } $pw 'Get').issues
     $spots = (Send-Sonar 'hotspots/search' @{ project = $key; ps = 500 } $pw 'Get').hotspots
