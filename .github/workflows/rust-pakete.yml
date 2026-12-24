@@ -1,0 +1,237 @@
+# Baut die Pakete eines Rust-Programms und probiert jedes aus: installieren, starten, entfernen.
+# Sie hängen danach als Artefakte paket-* am Lauf, rust-release.yml veröffentlicht sie.
+#
+# Erwartet im Programm: packaging/windows.iss (bindet installer/basis.iss ein), icon.ico, icon.png, icon.svg, <programm>.desktop, LICENSE.
+# packaging/pruefen.ps1 darf es geben: läuft als „pruefen.ps1 installiert <Ordner>“ und „pruefen.ps1 entfernt <Ordner>“.
+name: Rust-Pakete
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: Name, wie ihn Menschen lesen, etwa „Pixel Panel“. Mit Bindestrichen beginnen so die Dateinamen der Pakete.
+        type: string
+        required: true
+      programm:
+        description: Programmdatei aus target/release ohne Endung, zugleich der Paketname unter Linux
+        type: string
+        required: true
+      einstellungen:
+        description: Datei unter %APPDATA%, die nach dem ersten Start da sein muss
+        type: string
+        default: ''
+      startargumente:
+        description: Argumente beim Probestart unter Linux, packaging liegt dort unter /packaging
+        type: string
+        default: ''
+      section:
+        description: Abschnitt im .deb
+        type: string
+        default: utils
+      deb-recommends:
+        type: string
+        required: true
+      rpm-recommends:
+        type: string
+        required: true
+      dateien:
+        description: Weitere Dateien der Linux-Pakete, je Zeile „Quelle Zielordner“
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  NAME: ${{ inputs.name }}
+  PROGRAMM: ${{ inputs.programm }}
+
+jobs:
+  build:
+    name: Bauen (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # das älteste System legt die Mindestversion von glibc fest (2.35: Ubuntu 22.04, Debian 12)
+        os: [windows-2025, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # die Skripte aus demselben Commit wie dieser Workflow
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .gemeinsam
+          persist-credentials: false
+      - name: Version lesen
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=${version:?}" >> "$GITHUB_ENV"
+          echo "DATEI=${NAME// /-}" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # sonst kämen C-Bibliotheken von einem neueren Ubuntu herein, die hier nicht passen
+          key: ${{ matrix.os }}
+          # Caches von Tags kann kein anderer Lauf lesen
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --workspace --release --locked
+      - name: Lizenztexte der Bibliotheken sammeln
+        run: python .gemeinsam/ablauf/lizenzen.py target/LIZENZEN.txt "$NAME"
+
+      - name: Installer bauen (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" packaging\windows.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # ohne Installation zu starten, und das, was die Update-Funktion lädt
+          Copy-Item "target\release\$env:PROGRAMM.exe" "dist\$env:DATEI.exe"
+      - name: Installieren, starten, entfernen (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          EINSTELLUNGEN: ${{ inputs.einstellungen }}
+        run: |
+          $own = if (Test-Path packaging\pruefen.ps1) { (Resolve-Path packaging\pruefen.ps1).Path } else { { } }
+          $setup = Start-Process "dist\$env:DATEI-Setup.exe" '/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER' -Wait -PassThru
+          if ($setup.ExitCode) { throw "Setup: $($setup.ExitCode)" }
+          $dir = "$env:LOCALAPPDATA\Programs\$env:NAME"
+          $links = 'Desktop', 'Programs' | ForEach-Object { Join-Path ([Environment]::GetFolderPath($_)) "$env:NAME.lnk" }
+          foreach ($file in $links) {
+            if (!(Test-Path $file)) { throw "Fehlt: $file" }
+          }
+          & $own installiert $dir
+          $before = (Get-ChildItem $dir -Recurse).FullName
+          $exe = (New-Object -ComObject WScript.Shell).CreateShortcut($links[0]).TargetPath
+          # ohne --screenshot: der Runner zeichnet dafür zu wenige Bilder in 40 s
+          $app = Start-Process $exe -PassThru
+          $null = $app.Handle # sonst bleibt ExitCode leer
+          for ($i = 0; $i -lt 60 -and !$app.HasExited -and $app.MainWindowHandle -eq 0; $i++) { Start-Sleep 1; $app.Refresh() }
+          if ($app.HasExited -or $app.MainWindowHandle -eq 0) { throw "Kein Fenster, Exit: $($app.ExitCode)" }
+          Start-Sleep 15
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $pic = [Drawing.Bitmap]::new($b.Width, $b.Height)
+          [Drawing.Graphics]::FromImage($pic).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+          $pic.Save("$env:RUNNER_TEMP\start.png")
+          $null = $app.CloseMainWindow()
+          if (!$app.WaitForExit(30000)) { $app.Kill(); throw 'Fenster schließt nicht' }
+          if ($app.ExitCode) { throw "Exit: $($app.ExitCode)" }
+          # Einstellungen gehören in einen eigenen Ordner, nicht neben das Programm
+          if ($env:EINSTELLUNGEN -and !(Test-Path "$env:APPDATA\$env:EINSTELLUNGEN")) { throw 'Einstellungen nicht gespeichert' }
+          $new = (Get-ChildItem $dir -Recurse).FullName | Where-Object { $_ -notin $before }
+          if ($new) { throw "Neben dem Programm entstanden: $new" }
+          Start-Process "$dir\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -Wait
+          # sich selbst löscht das Deinstallationsprogramm erst nach seinem Ende
+          for ($i = 0; $i -lt 20 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
+          foreach ($file in $links + $dir) {
+            if (Test-Path $file) { throw "Nicht entfernt: $file" }
+          }
+          & $own entfernt $dir
+
+      # So kommt die neue Version bei allen an, die das Programm schon haben.
+      - name: Über die letzte Version installieren, entfernen (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $own = if (Test-Path packaging\pruefen.ps1) { (Resolve-Path packaging\pruefen.ps1).Path } else { { } }
+          $old = "$env:RUNNER_TEMP\alt-Setup.exe"
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/latest/download/$env:DATEI-Setup.exe"
+          $got = Invoke-WebRequest $url -OutFile $old -PassThru -SkipHttpErrorCheck -MaximumRetryCount 3 -RetryIntervalSec 5
+          if ($got.StatusCode -eq 404) { Write-Host '::notice::Noch keine frühere Version'; exit }
+          if ($got.StatusCode -ne 200) { throw "Letzte Version: HTTP $($got.StatusCode)" }
+          foreach ($file in $old, "dist\$env:DATEI-Setup.exe") {
+            $setup = Start-Process $file '/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER' -Wait -PassThru
+            if ($setup.ExitCode) { throw "${file}: $($setup.ExitCode)" }
+          }
+          $dir = "$env:LOCALAPPDATA\Programs\$env:NAME"
+          $entries = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object InstallLocation -eq "$dir\")
+          $entries | Format-List PSChildName, DisplayName, DisplayVersion, InstallLocation, UninstallString
+          if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $env:VERSION) { throw 'Nicht genau ein Eintrag mit der neuen Version' }
+          $exe = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) "$env:NAME.lnk")).TargetPath
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash "dist\$env:DATEI.exe").Hash) { throw 'Noch das alte Programm' }
+          & $own installiert $dir
+          Start-Process $entries[0].UninstallString.Trim('"') '/VERYSILENT /SUPPRESSMSGBOXES' -Wait
+          for ($i = 0; $i -lt 20 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
+          if (Test-Path $dir) { throw "Nicht entfernt: $((Get-ChildItem $dir -Recurse).FullName)" }
+          & $own entfernt $dir
+
+      - name: Pakete bauen (Linux)
+        if: runner.os == 'Linux'
+        env:
+          SECTION: ${{ inputs.section }}
+          DEB_RECOMMENDS: ${{ inputs.deb-recommends }}
+          RPM_RECOMMENDS: ${{ inputs.rpm-recommends }}
+          DATEIEN: ${{ inputs.dateien }}
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends rpm
+          sh .gemeinsam/ablauf/linux.sh
+          cp target/LIZENZEN.txt dist/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: start-Windows
+          path: ${{ runner.temp }}/start.png
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paket-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0 # schon gepackt
+
+  # Laufen die Linux-Pakete auf dem System, auf dem sie gebaut sind, auf dem ältesten Debian, auf Fedora und openSUSE?
+  install:
+    name: Installieren und starten (${{ matrix.image }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {image: 'ubuntu:22.04', name: ubuntu}
+          - {image: 'debian:12', name: debian}
+          - {image: 'fedora:latest', name: fedora}
+          - {image: 'opensuse/tumbleweed', name: opensuse}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .gemeinsam
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: paket-Linux
+          path: dist
+      - name: Installieren, starten, entfernen
+        env:
+          IMAGE: ${{ matrix.image }}
+          ARGUMENTE: ${{ inputs.startargumente }}
+        run: |
+          mkdir start
+          docker run --rm -e PROGRAMM -e ARGUMENTE -v "$PWD/dist:/p:ro" -v "$PWD/packaging:/packaging:ro" \
+            -v "$PWD/.gemeinsam/ablauf:/ablauf:ro" -v "$PWD/start:/start" "$IMAGE" sh /ablauf/linux-probe.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: start-${{ matrix.name }}
+          path: start/start.png
+          retention-days: 7

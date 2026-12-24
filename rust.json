@@ -1,0 +1,50 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Für alle Rust-Programme: \"extends\": [\"github>DcBexter/rust-bausteine:rust\"]",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests", "schedule:monthly", ":semanticCommitsDisabled"],
+  "timezone": "Europe/Berlin",
+  "dependencyDashboard": false,
+  "minimumReleaseAge": "7 days",
+  "prConcurrentLimit": 2,
+  "rebaseWhen": "conflicted",
+  "automergeType": "pr",
+  "automergeStrategy": "squash",
+  "platformAutomerge": false,
+  "vulnerabilityAlerts": { "enabled": true, "automerge": true, "schedule": ["at any time"], "minimumReleaseAge": null },
+  "lockFileMaintenance": { "enabled": true, "automerge": true },
+  "packageRules": [
+    {
+      "description": "Kleine Updates gesammelt in einem PR, spart CI-Minuten",
+      "matchUpdateTypes": ["minor", "patch", "digest", "pinDigest"],
+      "groupName": "kleine Updates",
+      "automerge": true
+    },
+    {
+      "description": "0.x-Sprünge ändern Schnittstellen, die prüft ein Mensch",
+      "matchManagers": ["cargo"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "groupName": null,
+      "automerge": false
+    },
+    {
+      "description": "Die eigenen Bausteine sofort. Einen Tag nach Pixel Panel, das in seiner renovate.json nicht wartet. Crate und Abläufe tragen denselben Tag und kommen zusammen",
+      "matchPackageNames": ["DcBexter/rust-bausteine"],
+      "schedule": ["at any time"],
+      "minimumReleaseAge": "1 day",
+      "prConcurrentLimit": 0,
+      "branchConcurrentLimit": 0,
+      "prHourlyLimit": 0,
+      "separateMinorPatch": true,
+      "groupName": "rust-bausteine",
+      "automerge": false
+    },
+    {
+      "description": "0.1.1 nach 0.1.0: Die Schnittstelle passt noch, daraus geht von selbst eine neue Version des Programms hervor",
+      "matchPackageNames": ["DcBexter/rust-bausteine"],
+      "matchUpdateTypes": ["patch"],
+      "automerge": true,
+      "bumpVersion": "patch"
+    }
+  ]
+}
