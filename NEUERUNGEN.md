@@ -1,3 +1,15 @@
+## Neu in 0.4.1
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.1
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Installer: `#define OhneLizenz` für Repos ohne `LICENSE`, `#define Modus32` für Programme, deren früheres Setup nicht im 64-Bit-Modus lief, `#define Repo`, wenn das Repo anders heißt als die Programmdatei.
+
 ## Neu in 0.4.0
 
 - An den Fenstern der Programme ändert sich nichts.

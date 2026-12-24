@@ -8,8 +8,12 @@
 ;   #include "..\.gemeinsam\installer\basis.iss"
 ; Wahlweise davor:
 ;   #define Exe "Pixel-Panel.exe"    Programmdatei nach dem Installieren, sonst der Name mit .exe
+;   #define Repo "MeinProgramm"      Repo auf GitHub, sonst wie die Programmdatei
 ;   #define StartFlags "unchecked"   „Programm starten“ am Ende nicht angehakt
 ;   #define NurDeutsch
+;   #define Modus32                  für Programme, deren früheres Setup ohne ArchitecturesInstallIn64BitMode war.
+;                                    Sonst entsteht beim Aktualisieren ein zweites Deinstallationsprogramm.
+;   #define OhneLizenz               das Repo hat keine Datei LICENSE
 ;   #define Datei "Foto-Pruefer"     Anfang der Setup-Datei, sonst der Name mit Bindestrichen
 ; Eigene Abschnitte stehen im Programm davor oder dahinter, auch ein zweites [Setup] oder [Code]. Pfade gelten ab packaging.
 ; Der eigene Code nimmt die Ereignisse unter ihrem Namen (CurPageChanged, CurStepChanged …), die Basis hängt sich mit
@@ -23,6 +27,9 @@
 #ifndef Datei
   #define Datei StringChange(Name, " ", "-")
 #endif
+#ifndef Repo
+  #define Repo Programm
+#endif
 #ifndef StartFlags
   #define StartFlags ""
 #endif
@@ -32,7 +39,7 @@ AppId={{{#Id}}
 AppName={#Name}
 AppVersion={#Version}
 AppPublisher=DcBexter
-AppPublisherURL=https://github.com/DcBexter/{#Programm}
+AppPublisherURL=https://github.com/DcBexter/{#Repo}
 DefaultDirName={autopf}\{#Name}
 ; nur beim ersten Mal nach dem Ordner fragen, danach bleibt der gewählte
 DisableDirPage=auto
@@ -42,7 +49,9 @@ DisableReadyPage=yes
 ; ohne Administratorrechte in das eigene Konto, dort kann sich das Programm selbst aktualisieren
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
+#ifndef Modus32
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 SetupIconFile=icon.ico
 UninstallDisplayName={#Name}
 UninstallDisplayIcon={app}\{#Exe}
@@ -67,7 +76,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"
 
 [Files]
 Source: "..\target\release\{#Programm}.exe"; DestDir: "{app}"; DestName: "{#Exe}"; Flags: ignoreversion
+#ifndef OhneLizenz
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+#endif
 Source: "..\target\LIZENZEN.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
