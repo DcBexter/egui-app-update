@@ -554,7 +554,6 @@ mod tests {
         let mut bars = Vec::new();
         let font = egui::FontId::proportional(16.0);
         let mut rig = Harness::new_ui(|ui| {
-            ui.style_mut().text_styles.insert(egui::TextStyle::Button, font.clone());
             for shown in [&Settings::default(), &settings] {
                 let bar = egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("Help", |_| ());
@@ -563,6 +562,8 @@ mod tests {
                 bars.push(bar.response.rect.height());
             }
         });
+        // larger than egui's own, as in the programs; the bar must not grow with it
+        rig.ctx.all_styles_mut(|style| _ = style.text_styles.insert(egui::TextStyle::Body, font.clone()));
         rig.run();
         let button = rig.get_by_label_contains("99.0.0");
         let text = PROGRAM.text("Version {} is here", &["99.0.0"]);
