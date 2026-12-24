@@ -190,7 +190,9 @@ impl Updater {
         let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(frame);
         let response = modal.show(ctx, |ui| {
             let space = ctx.content_rect().size() - vec2(80.0, 80.0);
-            ui.set_width(space.x.min(460.0));
+            // room for the same text where the program writes larger than egui does by itself
+            let larger = (egui::TextStyle::Body.resolve(ui.style()).size / 13.0).max(1.0);
+            ui.set_width(space.x.min(460.0 * larger));
             // in a small window everything can still be reached; by itself egui takes 400 at most
             let height = space.y.max(100.0);
             ui.set_max_height(height);
