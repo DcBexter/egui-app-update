@@ -1,0 +1,12 @@
+[package]
+name = "app-settings"
+description = "Finds, reads and writes the settings file of a program without ever losing what the person had set"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+tempfile = "3"

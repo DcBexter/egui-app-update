@@ -8,8 +8,10 @@ repository.workspace = true
 
 [features]
 look = ["dep:egui-look"]
+settings = ["dep:app-settings"]
 update = ["dep:egui-app-update"]
 
 [dependencies]
+app-settings = { workspace = true, optional = true }
 egui-app-update = { workspace = true, optional = true }
 egui-look = { workspace = true, optional = true }

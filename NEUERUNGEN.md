@@ -10,6 +10,19 @@
 
 - Kommt mit `look::menu_bar` von selbst. Programme mit `egui::MenuBar` steigen darauf um.
 
+## Neu in 0.4.3
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.3
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Neues Feature `settings`, im Code `rust_bausteine::settings`: Einstellungen laden und speichern, ohne eine beschädigte oder gesperrte Datei zu überschreiben. Beschreibung in der [Anleitung](https://github.com/DcBexter/rust-bausteine/blob/main/crates/app-settings/README.md).
+- Ablauf: `ablauf/sonar.ps1` prüft ein Programm mit SonarQube auf dem eigenen Rechner. Im Programm bleibt nur der Aufruf.
+
 ## Neu in 0.4.2
 
 - **Hinweis auf neue Versionen:** Gibt es eine neue Version, öffnet sich nach dem Start einmal ein Fenster dazu. Mit „Später“ schließt es sich, der blaue Knopf bleibt.
