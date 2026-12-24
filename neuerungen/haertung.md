@@ -3,14 +3,14 @@
 - **Updates:** Reißt die Verbindung ab, meldet das Programm es nach 15 Sekunden, statt bis zu einer halben Stunde zu warten.
 - **Neuerungen:** Die Stichworte im Update-Fenster sind fett und so schneller zu finden.
 - **Vorlesen:** Wird das Fenster mit allen Versionen vorgelesen, nennt jeder Knopf seine Version.
-- **Fedora, openSUSE und Arch:** Dateinamen in weiteren Schriften, etwa Georgisch, erscheinen auch dort, wenn DejaVu oder Noto installiert ist.
+- **Fedora, openSUSE und Arch:** Dateinamen in weiteren Schriften, etwa Georgisch, erscheinen auch dort, wenn DejaVu installiert ist.
 
 ## New
 
 - **Updates:** When the connection breaks off, the program says so after 15 seconds instead of waiting for up to half an hour.
 - **What is new:** The key words in the update window are bold and quicker to find.
 - **Screen readers:** In the window with all versions, every button says which version it installs.
-- **Fedora, openSUSE and Arch:** File names in further scripts such as Georgian show there too when DejaVu or Noto is installed.
+- **Fedora, openSUSE and Arch:** File names in further scripts such as Georgian show there too when DejaVu is installed.
 
 ## Für Entwickler
 
