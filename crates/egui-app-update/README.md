@@ -2,7 +2,7 @@
 
 Updates, Zurückrollen und Über-Fenster für Programme mit egui, für alle Programme von [DcBexter](https://github.com/DcBexter) gleich.
 
-- **Suchen:** beim Start höchstens alle sechs Stunden und von Hand, mit den Neuerungen aller übersprungenen Versionen
+- **Suchen:** beim Start höchstens alle sechs Stunden und von Hand, mit den Neuerungen aller übersprungenen Versionen. Findet die Suche beim Start etwas Neues, geht das Fenster einmal je Version von selbst auf.
 - **Installieren:** Datei aus dem GitHub-Release laden, SHA-256 vergleichen, Programmdatei austauschen oder deb/rpm installieren, neu starten
 - **Zurück:** Startet die neue Version nicht, kommt die vorige von selbst wieder. Jede frühere lässt sich im Fenster „Andere Version installieren“ wählen.
 - **Über-Fenster:** Logo, Version, Links, Lizenz und der Schalter für die Suche beim Start
@@ -35,7 +35,7 @@ match updater.show(&ctx, logo, &mut conf.update) {
 }
 ```
 
-`button` zeichnet den blauen Knopf „Version … ist da“, sobald es eine neue Version gibt. `open_about`, `look` und `list_versions` gehören an Menüpunkte. Solange `is_open` gilt, sind Tasten nicht für das Programm. Schließt sich das Fenster nach einem Update, gilt `replaced`: Dann nicht mehr nachfragen. Alle Felder von `Program` sind in [src/lib.rs](src/lib.rs) beschrieben.
+`button` zeichnet den blauen Knopf „Version … ist da“, sobald es eine neue Version gibt. Das Fenster dazu kann nach `start` auch von selbst aufgehen. Darf das Programm gerade nicht ersetzt werden, muss es deshalb `Event::Install` ablehnen, nicht nur den Knopf sperren. `open_about`, `look` und `list_versions` gehören an Menüpunkte. Solange `is_open` gilt, sind Tasten nicht für das Programm. Schließt sich das Fenster nach einem Update, gilt `replaced`: Dann nicht mehr nachfragen. Alle Felder von `Program` sind in [src/lib.rs](src/lib.rs) beschrieben.
 
 **Texte:** `translate` bekommt die englischen Texte aus `TEXTS`. Dort steht auch die deutsche Fassung:
 

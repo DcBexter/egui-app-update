@@ -34,7 +34,7 @@ enum Answer {
 pub struct Updater {
     program: Program,
     window: Option<Window>,
-    /// the look at start, which nobody sees
+    /// the look at start, which nobody sees until it finds something new
     unseen: Option<Receiver<Answer>>,
     job: Option<Receiver<Answer>>,
     progress: Arc<Progress>,
@@ -141,15 +141,23 @@ impl Updater {
 
     fn take_answer(&mut self, ctx: &egui::Context, settings: &mut Settings) -> Option<Event> {
         let mut event = None;
+        let known = settings.found.clone();
         let mut note = |found: Found| {
             settings.last = core::now();
             (settings.found, settings.notes) = found.unwrap_or_default();
             event = Some(Event::Save);
         };
-        if let Some(answer) = self.unseen.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        // an open window stays; what was found waits until it is closed
+        if self.window.is_none()
+            && let Some(answer) = self.unseen.as_ref().and_then(|rx| rx.try_recv().ok())
+        {
             self.unseen = None;
             // without the internet the start must not begin with an error
             if let Answer::Looked(Ok(found)) = answer {
+                // once for each version; after that the button in the menu bar is enough
+                if found.as_ref().is_some_and(|(version, _)| *version != known) {
+                    self.window = Some(Window::Newer);
+                }
                 note(found);
             }
         }
@@ -513,14 +521,42 @@ mod tests {
         let Settings { last, found: version, notes, .. } = &found.state().settings;
         assert!(*last > 0 && version == "1.2.0" && notes == "- x" && found.state().events == [Event::Save]);
         answer(Answer::Looked(Ok(None))).get_by_label("Version 1.1.0 ist die neueste.");
-        // the look at start opens no window, but what it found is kept
-        let (tx, rx) = channel();
-        tx.send(Answer::Looked(Ok(None))).unwrap();
-        let unseen = rig(|updater| updater.unseen = Some(rx), Settings::default());
-        assert!(!is_open(&unseen) && unseen.state().events == [Event::Save]);
         let failed = answer(Answer::Installed(Err("kaputt".into())));
         failed.get_by_label("kaputt");
         assert!(failed.state().events.is_empty());
+    }
+
+    #[test]
+    fn the_look_at_start_tells_of_each_version_once() {
+        let start = |found: Found, known: &str, about: bool| {
+            let (tx, rx) = channel();
+            tx.send(Answer::Looked(Ok(found))).unwrap();
+            let open = |updater: &mut Updater| {
+                updater.unseen = Some(rx);
+                if about {
+                    updater.open_about();
+                }
+            };
+            rig(open, Settings { found: known.into(), ..Default::default() })
+        };
+        let new = || Some(("1.2.0".into(), "- x".into()));
+        // in front of a window of the program Enter may still be on its way there: it installs nothing
+        let mut first = start(new(), "", false);
+        first.get_by_label("Version 1.2.0 ist da");
+        first.key_press(egui::Key::Enter);
+        first.run_steps(2);
+        assert_eq!(first.state().events, [Event::Save]);
+        click(&mut first, "Später");
+        assert!(!is_open(&first) && first.state().settings.found == "1.2.0");
+        for (found, known) in [(new(), "1.2.0"), (None, "")] {
+            let quiet = start(found, known, false);
+            assert!(!is_open(&quiet) && quiet.state().events == [Event::Save]);
+        }
+        // not in place of what someone reads
+        let mut reads = start(new(), "1.1.5", true);
+        assert!(reads.query_by_label("Version 1.2.0 ist da").is_none());
+        click(&mut reads, "Schließen");
+        reads.get_by_label("Version 1.2.0 ist da");
     }
 
     #[test]
