@@ -136,7 +136,7 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
     let mut body = answer.body_mut().with_config().limit(500 << 20).reader();
     let mut data = Vec::new();
     while !progress.stop.load(Relaxed) {
-        let read = body.by_ref().take(1 << 16).read_to_end(&mut data);
+        let read = body.by_ref().take(8 << 10).read_to_end(&mut data);
         if read.map_err(|error| format!("{} {error}", program.text("The download broke off:", &[])))? == 0 {
             return Ok(data);
         }
