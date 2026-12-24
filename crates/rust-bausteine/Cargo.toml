@@ -1,0 +1,13 @@
+[package]
+name = "rust-bausteine"
+description = "The shared crates of DcBexter's programs behind one dependency, each as a feature"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+update = ["dep:egui-app-update"]
+
+[dependencies]
+egui-app-update = { workspace = true, optional = true }

@@ -1,0 +1,36 @@
+# Tag v*: dieselben Prüfungen wie für jeden PR, danach das GitHub-Release mit dem Text aus NEUERUNGEN.md.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::Tag $GITHUB_REF_NAME passt nicht zu Version $version"; exit 1; }
+          for titel in "Neu in" "New in"; do
+            grep -qxF "## $titel $version" NEUERUNGEN.md || { echo "::error::„## $titel $version“ fehlt in NEUERUNGEN.md"; exit 1; }
+          done
+          # bis zur nächsten älteren Version
+          awk -v kopf="## Neu in $version" '$0 == kopf { an = 1; print; next } an && /^## Neu in / { exit } an' NEUERUNGEN.md > "$RUNNER_TEMP/text.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/text.md"

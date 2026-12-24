@@ -1,52 +1,27 @@
-# egui-app-update
+# rust-bausteine
 
-Updates, Zurückrollen und Über-Fenster für Programme mit egui, für alle Programme von [DcBexter](https://github.com/DcBexter) gleich.
-
-- **Suchen:** beim Start höchstens alle sechs Stunden und von Hand, mit den Neuerungen aller übersprungenen Versionen
-- **Installieren:** Datei aus dem GitHub-Release laden, SHA-256 vergleichen, Programmdatei austauschen oder deb/rpm installieren, neu starten
-- **Zurück:** Startet die neue Version nicht, kommt die vorige von selbst wieder. Jede frühere lässt sich im Fenster „Andere Version installieren“ wählen.
-- **Über-Fenster:** Logo, Version, Links, Lizenz und der Schalter für die Suche beim Start
-
-## Einbinden
-
-Mit festem Tag, damit ein Fehler hier nicht alle Programme zugleich trifft:
+Gemeinsame Bausteine für die Rust-Programme von [DcBexter](https://github.com/DcBexter). Ein Programm bindet dieses eine Repo ein und wählt über `features`, was es braucht:
 
 ```toml
-egui-app-update = { git = "https://github.com/DcBexter/egui-app-update", tag = "v0.1.1" }
+rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.2.0", features = ["update"] }
 ```
 
-```rust
-const PROGRAM: Program = Program { name: "Mein Tool", /* … */ translate: tr };
+| Feature | Im Code | Was es macht |
+| --- | --- | --- |
+| `update` | `rust_bausteine::update` | [Updates, Zurückrollen und Über-Fenster](crates/egui-app-update/README.md) |
 
-let mut updater = Updater::new(PROGRAM);
-updater.start(&ctx, &conf.update); // einmal nach dem Start
+## Neuer Baustein
 
-// in jedem Bild, nach allem anderen
-match updater.show(&ctx, logo, &mut conf.update) {
-    Some(Event::Save) => conf.store(),
-    Some(Event::Install(version)) => {
-        // erst Änderungen sichern, dann:
-        conf.store();
-        updater.install(&ctx, version);
-    }
-    None => {}
-}
-```
+1. Crate unter `crates/<name>` anlegen, Version und Lizenz aus dem Workspace (`version.workspace = true`).
+2. In `crates/rust-bausteine` als Feature aufnehmen und in der Tabelle oben eintragen.
 
-`open_about`, `look`, `list_versions` und `open_newer` gehören an Menüpunkte und Knöpfe. Solange `is_open` gilt, sind Tasten nicht für das Programm. Schließt sich das Fenster nach einem Update, gilt `replaced`: Dann nicht mehr nachfragen. Alle Felder von `Program` sind in [src/lib.rs](src/lib.rs) beschrieben.
+## Neue Version
 
-**Texte:** `translate` bekommt die englischen Texte aus `TEXTS`. Dort steht auch die deutsche Fassung:
+Ein Tag gilt für alles in diesem Repo.
 
-```rust
-TEXTS.iter().find(|text| text.0 == english).map_or(english, |text| text.1)
-```
+- **0.2.1:** Nichts an der Schnittstelle ändert sich. Diese Versionen kommen von selbst in alle Programme.
+- **0.3.0:** Programme müssen angepasst werden.
 
-**Zweites Programm:** Liegt eines aus `companions` neben dem Programm, werden beide zusammen getauscht, und beide kommen zurück, wenn es nicht klappt. Ein Programm für das Terminal setzt `terminal` und ruft `find_newer_version`, `install` und `clean_up` selbst auf.
-
-**Mehr als eine Programmdatei:** Ein MSI oder ein ganzer Ordner geht über `special`. Suchen, Laden und Prüfen bleiben gleich, das Einsetzen und Starten übernimmt das Programm.
-
-## Regeln für Releases
-
-- Die Tags heißen `v1.2.3`. Andere, etwa `v1.2.3-beta`, werden nicht als neu angeboten. Wer eine davon benutzt, bekommt danach die fertige `v1.2.3`.
-- **Dateinamen nie ändern:** Veröffentlichte Versionen suchen genau danach. `{version}` im Namen steht für die Version.
-- Neuerungen stehen unter `## Neu in 1.2.3` und `## New in 1.2.3`. Ohne diese Überschriften erscheint der ganze Text bis „Herunterladen“ oder „What's Changed“.
+1. `version` in der `Cargo.toml` anheben, `cargo update --workspace` ausführen.
+2. In [NEUERUNGEN.md](NEUERUNGEN.md) oben eintragen, was sich ändert. Unter „Neu in“ und „New in“ steht nur, was jemand beim Benutzen eines Programms merkt, denn der Text landet in dessen Neuerungen. Alles andere kommt unter „Für Entwickler“.
+3. Nach dem Merge den Commit mit `v` und der Version markieren. Sind die Tests unter Windows und Ubuntu grün, entsteht das Release von selbst.
