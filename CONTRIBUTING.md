@@ -8,7 +8,7 @@ cargo fmt
 cargo clippy --all-targets -- -D warnings
 ```
 
-Unter Linux und Windows laufen dieselben Prüfungen bei jedem PR und Push auf `main` (`.github/workflows/ci.yml`).
+Unter Linux und Windows laufen dieselben Prüfungen bei jedem PR und Push auf `main`, bei reinen Textänderungen nur im PR (`.github/workflows/ci.yml`).
 
 ## Neuer Baustein
 
