@@ -1,3 +1,16 @@
+## Neu in 0.3.0
+
+- **Einheitliches Aussehen:** Die Fenster für Updates und über das Programm haben jetzt dieselben Farben, Knöpfe und Abstände wie der Rest des Programms, auch in der dunklen Ansicht.
+
+## New in 0.3.0
+
+- **Consistent look:** The windows for updates and about the program now have the same colours, buttons and spacing as the rest of the program, in dark mode too.
+
+## Für Entwickler
+
+- Neues Feature `look`, im Code `rust_bausteine::look`: Farben hell und dunkel, Schriften, feste Abstände, Bausteine und eine Prüfung für den eigenen Quelltext. Beschreibung in [DESIGN.md](https://github.com/DcBexter/rust-bausteine/blob/main/crates/egui-look/DESIGN.md).
+- `egui-app-update` nimmt Farben, Knöpfe und Abstände von dort. An seiner Schnittstelle ändert sich nichts.
+
 ## Neu in 0.2.0
 
 - **Hinweis auf neue Versionen:** Der blaue Knopf „Version … ist da“ hat links und rechts mehr Platz und sieht in allen Programmen gleich aus.

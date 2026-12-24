@@ -3,11 +3,12 @@
 Gemeinsame Bausteine für die Rust-Programme von [DcBexter](https://github.com/DcBexter). Ein Programm bindet dieses eine Repo ein und wählt über `features`, was es braucht:
 
 ```toml
-rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.2.0", features = ["update"] }
+rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.3.0", features = ["look", "update"] }
 ```
 
 | Feature | Im Code | Was es macht |
 | --- | --- | --- |
+| `look` | `rust_bausteine::look` | [Aussehen: Farben, Schriften, Abstände und Bausteine](crates/egui-look/README.md) |
 | `update` | `rust_bausteine::update` | [Updates, Zurückrollen und Über-Fenster](crates/egui-app-update/README.md) |
 
 ## Neuer Baustein

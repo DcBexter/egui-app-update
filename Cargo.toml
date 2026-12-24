@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 # Eine Version für alles in diesem Repo, sie entspricht dem Tag.
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/DcBexter/rust-bausteine"
@@ -12,4 +12,5 @@ repository = "https://github.com/DcBexter/rust-bausteine"
 [workspace.dependencies]
 egui = "0.38.1"
 egui_kittest = "0.38.1"
+egui-look = { path = "crates/egui-look" }
 egui-app-update = { path = "crates/egui-app-update" }
