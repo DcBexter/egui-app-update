@@ -262,7 +262,7 @@ impl Updater {
             ui.add_space(step::S);
             ui.vertical(|ui| {
                 ui.add_space(step::S);
-                ui.label(RichText::new(name).font(bold(ui, 25.0)).strong());
+                ui.label(RichText::new(name).font(heading_font(ui, 25.0)).strong());
                 ui.label(program.text("Version {}", &[version]));
             });
         });
@@ -405,7 +405,7 @@ fn show_notes(ui: &mut egui::Ui, text: &str) {
         // every other part stands between two **
         for (index, part) in line.replace('`', "").split("**").enumerate() {
             let text = RichText::new(part);
-            let part = if index % 2 == 1 { text.font(bold(ui, body)).strong() } else { text };
+            let part = if index % 2 == 1 { text.font(heading_font(ui, body)).strong() } else { text };
             part.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::BOTTOM);
         }
         ui.add(egui::Label::new(job).wrap());
@@ -413,7 +413,10 @@ fn show_notes(ui: &mut egui::Ui, text: &str) {
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if line.starts_with('#') {
             ui.add_space(step::XS);
-            ui.label(RichText::new(line.trim_start_matches('#').trim()).font(bold(ui, 16.0)).strong());
+            // 16 at the normal text size of 13, so the headings grow with the text
+            ui.label(
+                RichText::new(line.trim_start_matches('#').trim()).font(heading_font(ui, body * 16.0 / 13.0)).strong(),
+            );
         } else if let Some(point) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.horizontal_top(|ui| {
                 ui.label("•");
@@ -426,7 +429,7 @@ fn show_notes(ui: &mut egui::Ui, text: &str) {
 }
 
 /// The font of the headings, which is only bold after [`egui_look::set_up`]. `strong` alone changes no more than the colour.
-fn bold(ui: &egui::Ui, size: f32) -> egui::FontId {
+fn heading_font(ui: &egui::Ui, size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::TextStyle::Heading.resolve(ui.style()).family)
 }
 
