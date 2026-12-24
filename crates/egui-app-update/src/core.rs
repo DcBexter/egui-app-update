@@ -3,7 +3,7 @@
 use crate::{Program, Special};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 
 /// The program looks by itself every six hours at most.
 const CHECK_INTERVAL: i64 = 6 * 60 * 60;
+
+/// So long GitHub may be silent. Without it a lost connection holds an installation for half an hour, and [`Progress::stop`]
+/// only counts between two reads.
+const SILENCE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(15) };
 
 /// A version that can be installed on this system.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,10 +114,14 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
     use ureq::tls::{RootCerts, TlsConfig};
     // the system's certificates, or it fails behind virus scanners that read HTTPS
     let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
+    // ureq panics when other letters are in it, such as an umlaut
+    let name: String = program.name.chars().filter(char::is_ascii_alphanumeric).collect();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(Duration::from_secs(minutes * 60)))
-        .user_agent(format!("{}/{}", program.name.replace(' ', ""), program.version))
+        .timeout_connect(Some(SILENCE))
+        .timeout_per_read(Some(SILENCE))
+        .user_agent(format!("{name}/{}", program.version))
         .tls_config(tls)
         .build()
         .into();
@@ -130,7 +138,7 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
     let mut body = answer.body_mut().with_config().limit(500 << 20).reader();
     let mut data = Vec::new();
     while !progress.stop.load(Relaxed) {
-        let read = body.by_ref().take(1 << 16).read_to_end(&mut data);
+        let read = body.by_ref().take(8 << 10).read_to_end(&mut data);
         if read.map_err(|error| format!("{} {error}", program.text("The download broke off:", &[])))? == 0 {
             return Ok(data);
         }
@@ -234,7 +242,7 @@ pub fn install(program: &Program, version: &str) -> Result<(), String> {
 }
 
 pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Result<(), String> {
-    // asked before the swap: Linux names a replaced program "… (deleted)"
+    // asked before the swap: Linux names a replaced program "….alt" or "… (deleted)"
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let kind = Kind::of(program, &exe);
     let special = (program.special)();
@@ -246,37 +254,52 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     if let Some(Special { install, .. }) = special {
         return install(data);
     }
-    let failed = |error: io::Error| {
-        format!("{} {error}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
-    };
     let mut swapped = Vec::new();
     if kind == Kind::Own {
-        let mut files = Vec::new();
-        let unpack = |data: &[u8], in_archive: &str| program_in(data, &in_archive.replace("{version}", version));
-        for (path, name, in_archive) in companions_beside(program, &exe) {
-            // an older version can be without it; then the one there stays
-            if cfg!(windows) {
-                if let Some(asset) = asset(&release, name) {
-                    files.push((path, unpack(&load(program, asset, progress)?, in_archive).map_err(failed)?));
-                }
-            } else {
-                match unpack(&data, in_archive) {
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
-                    unpacked => files.push((path, unpacked.map_err(failed)?)),
-                }
-            }
-        }
-        files.push((exe.clone(), unpack(&data, program.in_archive).map_err(failed)?));
-        replace_all(&files).map_err(failed)?;
+        let files = new_files(program, &exe, version, &release, &data, progress)?;
+        replace_all(&files).map_err(|error| not_replaced(program, &exe, &error))?;
         swapped.extend(files.into_iter().map(|file| file.0));
     } else {
-        install_package(program, kind, &data).map_err(failed)?;
+        install_package(program, kind, &data).map_err(|error| not_replaced(program, &exe, &error))?;
     }
     start_or_restore(program, &exe, &swapped, 15, Duration::from_secs(1))?;
     if program.terminal {
-        clean_up(program);
+        clean_up_beside(program, &exe);
     }
     Ok(())
+}
+
+fn not_replaced(program: &Program, exe: &Path, error: &io::Error) -> String {
+    format!("{} {error}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
+}
+
+/// This program and those beside it as they are in the release: where each belongs and its content.
+fn new_files(
+    program: &Program,
+    exe: &Path,
+    version: &str,
+    release: &Value,
+    data: &[u8],
+    progress: &Progress,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    let unpack = |data: &[u8], in_archive: &str| program_in(data, &in_archive.replace("{version}", version));
+    let failed = |error: io::Error| not_replaced(program, exe, &error);
+    let mut files = Vec::new();
+    for (path, name, in_archive) in companions_beside(program, exe) {
+        // an older version can be without it; then the one there stays
+        let unpacked = if cfg!(windows) {
+            let Some(asset) = asset(release, name) else { continue };
+            unpack(&load(program, asset, progress)?, in_archive)
+        } else {
+            match unpack(data, in_archive) {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+                unpacked => unpacked,
+            }
+        };
+        files.push((path, unpacked.map_err(failed)?));
+    }
+    files.push((exe.into(), unpack(data, program.in_archive).map_err(failed)?));
+    Ok(files)
 }
 
 /// The other programs that lie beside this one: path, file of the release, place in the archive.
@@ -361,7 +384,13 @@ fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
 
 fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
     let (new, old) = (with_ending(exe, ".neu"), with_ending(exe, ".alt"));
-    let done = std::fs::write(&new, data).and_then(|()| {
+    let write = || {
+        let mut file = std::fs::File::create(&new)?;
+        file.write_all(data)?;
+        // without it a power cut can leave an empty file under the right name
+        file.sync_all()
+    };
+    let done = write().and_then(|()| {
         // the same rights as before; on Linux running it is one of them
         #[cfg(unix)]
         std::fs::set_permissions(&new, std::fs::metadata(exe)?.permissions())?;
@@ -434,10 +463,16 @@ fn start(exe: &Path, args: &[&str], tries: u32, pause: Duration) -> Result<(), S
 
 /// Once at the start: removes the files before that an update left.
 pub fn clean_up(program: &Program) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let companions = companions_beside(program, &exe).into_iter().map(|companion| companion.0);
+    if let Ok(exe) = std::env::current_exe() {
+        clean_up_beside(program, &exe);
+    }
+}
+
+/// After a swap Linux names this program "….alt", so `exe` is the path from before it.
+fn clean_up_beside(program: &Program, exe: &Path) {
+    let companions = companions_beside(program, exe).into_iter().map(|companion| companion.0);
     let old: Vec<PathBuf> =
-        companions.chain([exe.clone()]).map(|path| with_ending(&path, ".alt")).filter(|old| old.exists()).collect();
+        companions.chain([exe.into()]).map(|path| with_ending(&path, ".alt")).filter(|old| old.exists()).collect();
     if old.is_empty() {
         return;
     }
@@ -521,6 +556,25 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_server_is_not_waited_for() {
+        // takes the connection and never says a word
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = Instant::now();
+        let url = format!("https://{}", server.local_addr().unwrap());
+        let error = download(&PROGRAM, &url, 1).unwrap_err();
+        assert!(error.starts_with("Keine Verbindung zu GitHub."), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_name_can_have_an_umlaut() {
+        let program = Program { name: "Foto Prüfer", ..PROGRAM };
+        // nobody listens there
+        let error = download(&program, "https://127.0.0.1:9", 1).unwrap_err();
+        assert!(error.starts_with("Keine Verbindung zu GitHub."), "{error}");
+    }
+
+    #[test]
     fn only_with_the_right_sum() {
         let want = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert!(checksum_matches(b"abc", want));
@@ -570,6 +624,16 @@ mod tests {
         assert!(replace_all(&[(other.clone(), NEW.to_vec()), (gone, NEW.to_vec())]).is_err());
         assert_eq!(now(), [b"old", b"old"]);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn nothing_is_left_of_an_update_in_a_terminal() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "old").unwrap();
+        replace(&exe, NEW).unwrap();
+        clean_up_beside(&Program { terminal: true, ..PROGRAM }, &exe);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     }
 
     #[test]

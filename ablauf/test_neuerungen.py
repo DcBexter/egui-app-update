@@ -1,5 +1,5 @@
 """python ablauf/test_neuerungen.py"""
-from neuerungen import compose, for_people, from_libraries, libraries, number, section
+from neuerungen import compose, for_people, libraries, number, section
 
 
 def lock(**tags):
@@ -17,16 +17,16 @@ assert number("v0.1.9") < number("0.1.11")
 assert section(None, "Neu in") == section("Text", "Neu in") == ""
 # alle übersprungenen Versionen, weder die alte noch eine jüngere
 releases = [news("0.1.12"), news("0.1.11"), {"tag_name": "v0.1.11-beta", "body": ""}, news("0.1.10"), news("0.1.9")]
-assert from_libraries("2.0.1", old, new, lambda name: releases) == (
+assert compose("2.0.1", [], old, new, lambda name: releases) == (
     "## Neu in 2.0.1\n\n- **A:** de0.1.11\n- **A:** de0.1.10\n\n## New in 2.0.1\n\n- en0.1.11\n- en0.1.10\n\n")
 # nichts für Menschen dabei: ein schlichter Satz statt Namen von Bibliotheken
 plain = "## Neu in 2.0.1\n\n- Kleine Verbesserungen im Hintergrund\n\n## New in 2.0.1\n\n- Small improvements behind the scenes\n\n"
-assert from_libraries("2.0.1", old, new, lambda name: []) == plain
+assert compose("2.0.1", [], old, new, lambda name: []) == plain
 technical = {"tag_name": "v0.1.11", "body": "## Neu in 0.1.11\n- Neues Feld `special` in `Program`\n- CI schneller\n## New in 0.1.11\n- Crate split\n"}
-assert from_libraries("2.0.1", old, new, lambda name: [technical]) == plain
+assert compose("2.0.1", [], old, new, lambda name: [technical]) == plain
 assert for_people("Text\n- **Updates:** laden\n  in Ruhe\n- egui 0.39\n- Spezielle Ordner") == ["- **Updates:** laden\n  in Ruhe", "- Spezielle Ordner"]
-assert from_libraries("2.0.1", old, old, lambda name: releases) is None
-assert from_libraries("2.0.1", new, old, lambda name: releases) is None
+# keine neuere Bibliothek
+assert compose("2.0.1", [], old, old, None) == compose("2.0.1", [], new, old, None) == plain
 # Texte der PRs zuerst, dann die Bibliothek, Doppeltes einmal, Technisches für sich
 own = ["## Neu\n\n- **B:** eigen\n- **A:** de0.1.11\n\n## New\n\n- own\n", "## Für Entwickler\n\n- `x` ist weg\n"]
 assert compose("2.1.0", own[:1], {}, {}, None) == "## Neu in 2.1.0\n\n- **B:** eigen\n- **A:** de0.1.11\n\n## New in 2.1.0\n\n- own\n\n"

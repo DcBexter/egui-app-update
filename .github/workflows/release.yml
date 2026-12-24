@@ -27,7 +27,6 @@ jobs:
 
   test:
     needs: version
-    if: needs.version.outputs.bauen == 'true'
     uses: ./.github/workflows/ci.yml
 
   release:

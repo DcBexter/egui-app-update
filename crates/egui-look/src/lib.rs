@@ -60,7 +60,7 @@ pub struct Sizes {
 
 impl Density {
     pub const fn sizes(self) -> Sizes {
-        use step::*;
+        use step::{L, M, S, XL, XS};
         match self {
             Density::Compact => Sizes {
                 text: 13.0,
@@ -222,9 +222,9 @@ pub fn fonts() -> FontDefinitions {
     }
     // for file names in letters the fonts above do not have
     #[cfg(target_os = "linux")]
-    for path in ["dejavu/DejaVuSans.ttf", "noto/NotoSans-Regular.ttf"] {
-        if let Ok(bytes) = std::fs::read(format!("/usr/share/fonts/truetype/{path}")) {
-            add(path, FontData::from_owned(bytes), &[FontFamily::Proportional], false);
+    for (name, places) in MORE_LETTERS {
+        if let Some(bytes) = places.iter().find_map(|path| std::fs::read(format!("/usr/share/fonts/{path}")).ok()) {
+            add(name, FontData::from_owned(bytes), &[FontFamily::Proportional], false);
         }
     }
     let semibold = own_font(true);
@@ -237,6 +237,30 @@ pub fn fonts() -> FontDefinitions {
     fonts.families.insert(bold, list);
     fonts
 }
+
+/// Where Debian, openSUSE, Fedora and Arch have them.
+#[cfg(target_os = "linux")]
+const MORE_LETTERS: [(&str, &[&str]); 2] = [
+    (
+        "DejaVu Sans",
+        &[
+            "truetype/dejavu/DejaVuSans.ttf",
+            "truetype/DejaVuSans.ttf",
+            "dejavu-sans-fonts/DejaVuSans.ttf",
+            "TTF/DejaVuSans.ttf",
+        ],
+    ),
+    (
+        "Noto Sans",
+        &[
+            "truetype/noto/NotoSans-Regular.ttf",
+            "truetype/NotoSans-Regular.ttf",
+            "google-noto/NotoSans-Regular.ttf",
+            "google-noto-vf/NotoSans[wght].ttf",
+            "noto/NotoSans-Regular.ttf",
+        ],
+    ),
+];
 
 /// The font of Windows itself; it has the letters of all languages the programs speak.
 #[cfg(windows)]
@@ -256,7 +280,7 @@ fn own_font(bold: bool) -> Option<FontData> {
 }
 
 fn set_style(style: &mut egui::Style, pal: &Pal, sizes: &Sizes) {
-    use egui::TextStyle::*;
+    use egui::TextStyle::{Body, Button, Heading, Monospace, Small};
     for (text_style, size) in [(Body, sizes.text), (Button, sizes.text), (Small, sizes.small), (Heading, sizes.title)] {
         style.text_styles.insert(text_style, FontId::proportional(size));
     }
@@ -292,7 +316,7 @@ fn set_style(style: &mut egui::Style, pal: &Pal, sizes: &Sizes) {
     let widgets = &mut visuals.widgets;
     for (widget, fill, line) in [
         (&mut widgets.noninteractive, pal.back, pal.line),
-        (&mut widgets.inactive, pal.card, pal.weak.gamma_multiply(0.55)),
+        (&mut widgets.inactive, pal.card, blocks::border(pal)),
         (&mut widgets.hovered, pal.hover, pal.accent),
         (&mut widgets.active, pal.selected, pal.accent),
         (&mut widgets.open, pal.hover, pal.line),
@@ -367,6 +391,10 @@ mod tests {
             for back in [pal.back, pal.card] {
                 let (a, b) = (light(blocks::rail(pal)), light(back));
                 assert!(a.max(b) / a.min(b) >= 3.0, "{name}, slider");
+            }
+            for back in [pal.back, pal.card, pal.field] {
+                let (a, b) = (light(back.blend(blocks::border(pal))), light(back));
+                assert!(a.max(b) / a.min(b) >= 3.0, "{name}, border of a checkbox or field");
             }
             for beside in [pal.card, pal.text] {
                 let (a, b) = (light(blocks::menu_box(pal)), light(beside));

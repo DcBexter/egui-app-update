@@ -8,7 +8,7 @@ cargo fmt
 cargo clippy --all-targets -- -D warnings
 ```
 
-Unter Linux und Windows laufen dieselben Prüfungen bei jedem PR und Push auf `main` (`.github/workflows/ci.yml`).
+Unter Linux und Windows laufen dieselben Prüfungen bei jedem PR und Push auf `main`, bei reinen Textänderungen nur im PR (`.github/workflows/ci.yml`).
 
 ## Neuer Baustein
 
@@ -27,7 +27,7 @@ Was für die Nummer und die Neuerungen in den PR gehört, steht in [AGENTS.md](A
 
 Ein Tag gilt für alles in diesem Repo:
 
-- **`feat:` und `fix:`** erhöhen die letzte Zahl. Diese Versionen kommen von selbst in alle Programme.
+- **`feat:`, `fix:` und `perf:`** erhöhen die letzte Zahl. Diese Versionen kommen von selbst in alle Programme.
 - **`feat!:` und `fix!:`** erhöhen die mittlere. Programme müssen angepasst werden.
 
 Die Texte unter „Neu“ und „New“ landen in den Neuerungen der Programme. Nach dem Release nimmt der Ablauf sie in [NEUERUNGEN.md](NEUERUNGEN.md) auf und löscht die einzelnen Dateien.

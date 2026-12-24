@@ -53,6 +53,7 @@ with tempfile.TemporaryDirectory() as folder:
     git("init", "-q")
     commit("feat: Anfang", erste=good)
     assert (last_tag(), upcoming(), list(new_texts(None))) == (None, "0.1.0", ["neuerungen/erste.md"])
+    main("aktuell")
     git("tag", "v0.9.0")
     commit("docs: x")
     assert (upcoming(), new_texts("v0.9.0")) == (None, {})
@@ -62,6 +63,15 @@ with tempfile.TemporaryDirectory() as folder:
     # nach dem Release kam schon Neues, und jemand hat an einem alten Text weitergeschrieben
     commit("feat: später", neu=good, größe=good)
     assert (last_tag(), upcoming(), sorted(new_texts("v0.10.0"))) == ("v0.10.0", "0.11.0", ["neuerungen/größe.md", "neuerungen/neu.md"])
+    main("aktuell")
+    # ein alter Lauf, wiederholt nach der neueren Version
+    git("checkout", "-q", "v0.9.0")
+    try:
+        main("aktuell")
+        raise AssertionError("v0.9.0 gilt als aktuell")
+    except SystemExit as problem:
+        assert "v0.10.0" in problem.code
+    git("checkout", "-q", "-")
     pathlib.Path("NEUERUNGEN.md").write_text("## Neu in 0.9.0\n\n- alt\n", "utf-8", newline="\n")
     for _ in range(2):  # ein wiederholter Job schreibt nichts doppelt
         tidy("0.10.0", "## Neu in 0.10.0\n\n- c\n\n")
@@ -82,5 +92,14 @@ with tempfile.TemporaryDirectory() as folder:
     main("eintragen", "0.11.0")
     assert "Cargo.toml" in by_hand("umgestellt")
     assert 'version = "0.11.0"' in pathlib.Path("Cargo.lock").read_text("utf-8")
+    # ein Programm stellt um und macht dabei seine vorhandene Datei zu NEUERUNGEN.md
+    git("rm", "-q", "NEUERUNGEN.md")
+    pathlib.Path("Cargo.toml").write_text(with_version(toml, "0.2.4"), "utf-8")
+    commit("chore: noch von Hand")
+    git("tag", "v0.2.4")
+    pathlib.Path("Cargo.toml").write_text(toml, "utf-8")
+    log.write_text("## Neu in 0.2.4\n\n- alt\n", "utf-8")
+    commit("chore: stellt um")
+    assert by_hand("v0.2.4") is None
     os.chdir(back)
 print("ok")

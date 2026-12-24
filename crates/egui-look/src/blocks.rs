@@ -13,6 +13,10 @@ fn own(ui: &mut Ui, change: impl FnOnce(&mut Style), widget: impl Widget) -> Res
     change(ui.style_mut());
     let response = ui.add(widget);
     ui.set_style(before);
+    // egui does not scroll to what Tab reaches; a click and `request_focus` have no direction
+    if response.gained_focus() && response.focused_via() != Some(egui::FocusDirection::None) {
+        response.scroll_to_me(None);
+    }
     response
 }
 
@@ -119,6 +123,11 @@ pub(crate) fn menu_box(pal: &Pal) -> Color32 {
 /// WCAG 2.2: 3 for parts one has to see, see the test.
 pub(crate) fn rail(pal: &Pal) -> Color32 {
     pal.card.lerp_to_gamma(pal.weak, 0.8)
+}
+
+/// Around empty checkboxes and fields. They stand on every background, so it lets that shine through; 3 here too.
+pub(crate) fn border(pal: &Pal) -> Color32 {
+    pal.weak.gamma_multiply(0.7)
 }
 
 /// A label and what it is for beside it. All rows of a window have the same column for the labels.
@@ -307,6 +316,39 @@ mod tests {
         rig.run_steps(2);
         drop(rig);
         assert_eq!(pressed, "Save");
+    }
+
+    /// WCAG 2.4.7. A click or a program that sets the focus leaves the content where it is.
+    #[test]
+    fn the_keyboard_brings_a_button_into_sight() {
+        let mut offset = 0.0;
+        let mut scrolled = |act: fn(&mut Harness)| {
+            let mut rig = rig(Density::Normal, |ui| {
+                let area = egui::ScrollArea::vertical().max_height(100.0);
+                let blocks = [button, main_button, danger_button];
+                offset = area
+                    .show(ui, |ui| (0..9).for_each(|i| _ = blocks[i % 3](ui, &i.to_string())))
+                    .state
+                    .clamped_offset()
+                    .y;
+            });
+            act(&mut rig);
+            rig.run_steps(5);
+            drop(rig);
+            offset
+        };
+        let tab = |rig: &mut Harness| {
+            (0..9).for_each(|_| {
+                rig.key_press(egui::Key::Tab);
+                rig.run_steps(1);
+            })
+        };
+        let last = 9.0 * (Density::Normal.sizes().height + step::S) - step::S - 100.0;
+        assert!((scrolled(tab) - last).abs() < 1.0);
+        assert!(scrolled(|rig| rig.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab)) > last - 1.0);
+        // the third one is cut off at the bottom
+        assert_eq!(scrolled(|rig| rig.get_by_label("2").click()), 0.0);
+        assert_eq!(scrolled(|rig| rig.get_by_label("8").focus()), 0.0);
     }
 
     #[test]

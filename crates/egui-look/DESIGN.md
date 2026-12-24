@@ -45,5 +45,5 @@ Jeder Baustein bringt seine Abstände selbst mit, egal was in der Umgebung einge
 - **Reihenfolge der Knöpfe:** Hauptknopf, weitere, „Abbrechen“ zuletzt, linksbündig.
 - **Knöpfe sagen, was passiert:** „Löschen“ statt „OK“.
 - **Farben** kommen aus `pal(ui)`. Rot, Gelb und Grün nur für Fehler, Warnung und Erfolg, immer mit Symbol oder Text.
-- **Fett** nur für Überschriften: `ui.heading` oder `bold`.
+- **Fett** nur für Überschriften und für das Stichwort am Anfang eines Punkts: `ui.heading` oder `bold`.
 - **Ausnahmen** sind Bildinhalte, Diagrammfarben und Raster wie Miniaturen. Sie bekommen `// look: Grund`.

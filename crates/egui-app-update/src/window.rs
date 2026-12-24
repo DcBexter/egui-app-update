@@ -39,6 +39,8 @@ pub struct Updater {
     job: Option<Receiver<Answer>>,
     progress: Arc<Progress>,
     replaced: bool,
+    /// what the keyboard reached last, see [`Updater::scroll_to_reached`]
+    reached: Option<egui::Id>,
 }
 
 /// Works beside the window.
@@ -53,7 +55,15 @@ fn background(ctx: &egui::Context, work: impl FnOnce() -> Answer + Send + 'stati
 
 impl Updater {
     pub fn new(program: Program) -> Self {
-        Self { program, window: None, unseen: None, job: None, progress: Arc::default(), replaced: false }
+        Self {
+            program,
+            window: None,
+            unseen: None,
+            job: None,
+            progress: Arc::default(),
+            replaced: false,
+            reached: None,
+        }
     }
 
     /// Once after the start: removes what an update left and looks for a newer version when it is time.
@@ -217,23 +227,26 @@ impl Updater {
             // in a small window everything can still be reached; by itself egui takes 400 at most
             let height = space.y.max(100.0);
             ui.set_max_height(height);
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| match &window {
-                Window::About => stay = self.about(ui, logo, settings, &mut event),
-                Window::Newer => stay = newer(&program, ui, settings, &mut event),
-                Window::Versions(versions) => stay = list(&program, ui, versions, &mut event),
-                Window::Message(title, text) => {
-                    ui.heading(title);
-                    ui.label(text);
-                    ui.add_space(step::S);
-                    stay = !main_button(ui, &program.text("OK", &[])) && !enter(ui);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                match &window {
+                    Window::About => stay = self.about(ui, logo, settings, &mut event),
+                    Window::Newer => stay = newer(&program, ui, settings, &mut event),
+                    Window::Versions(versions) => stay = list(&program, ui, versions, &mut event),
+                    Window::Message(title, text) => {
+                        ui.heading(title);
+                        ui.label(text);
+                        ui.add_space(step::S);
+                        stay = !main_button(ui, &program.text("OK", &[])) && !enter(ui);
+                    }
+                    Window::Busy(title) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(title);
+                        });
+                        downloading(&program, ui, &self.progress);
+                    }
                 }
-                Window::Busy(title) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(title);
-                    });
-                    downloading(&program, ui, &self.progress);
-                }
+                self.scroll_to_reached(ui);
             });
         });
         if let Some(Event::Install(_)) = event {
@@ -246,6 +259,21 @@ impl Updater {
             self.window = Some(window);
         }
         event
+    }
+
+    /// egui does not scroll to what the keyboard reaches, and the links and the checkbox are its own. A click has no
+    /// direction and leaves the content where it is.
+    fn scroll_to_reached(&mut self, ui: &egui::Ui) {
+        let reached =
+            ui.memory(|memory| memory.focused().filter(|_| memory.focused_via() != Some(egui::FocusDirection::None)));
+        if reached != self.reached
+            && let Some(widget) = reached.and_then(|id| ui.ctx().read_response(id))
+            // right after opening, the focus can still be on a button of the program behind it
+            && widget.layer_id == ui.layer_id()
+        {
+            widget.scroll_to_me(None);
+        }
+        self.reached = reached;
     }
 
     fn about(
@@ -262,7 +290,7 @@ impl Updater {
             ui.add_space(step::S);
             ui.vertical(|ui| {
                 ui.add_space(step::S);
-                ui.label(RichText::new(name).size(25.0).strong());
+                ui.label(RichText::new(name).font(heading_font(ui, 25.0)).strong());
                 ui.label(program.text("Version {}", &[version]));
             });
         });
@@ -303,7 +331,7 @@ impl Updater {
         }
         ui.add_space(step::S);
         let mut stay = !enter(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             stay &= !main_button(ui, &program.text("Close", &[]));
             if button(ui, &program.text("Look for updates", &[])) {
                 self.look(ui.ctx());
@@ -375,9 +403,16 @@ fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut 
                 ui.label(&release.date);
                 if release.version == program.version {
                     ui.label(program.text("is installed", &[]));
-                } else if button(ui, &program.text("Install", &[])) {
-                    *event = Some(Event::Install(release.version.clone()));
-                    stay = false;
+                } else {
+                    let text = program.text("Install", &[]);
+                    let install = egui_look::button(ui, &text);
+                    // read aloud, all these buttons would sound the same
+                    let name = format!("{text}: {}", release.version);
+                    install.ctx.accesskit_node_builder(install.id, |node| node.set_label(name));
+                    if install.clicked() {
+                        *event = Some(Event::Install(release.version.clone()));
+                        stay = false;
+                    }
                 }
                 ui.end_row();
             }
@@ -392,11 +427,13 @@ fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut 
 fn show_notes(ui: &mut egui::Ui, text: &str) {
     // or every line of a list is as high as a button
     ui.spacing_mut().interact_size.y = 0.0;
+    let body = egui::TextStyle::Body.resolve(ui.style()).size;
     let paragraph = |ui: &mut egui::Ui, line: &str| {
         let mut job = egui::text::LayoutJob::default();
         // every other part stands between two **
         for (index, part) in line.replace('`', "").split("**").enumerate() {
-            let part = if index % 2 == 1 { RichText::new(part).strong() } else { RichText::new(part) };
+            let text = RichText::new(part);
+            let part = if index % 2 == 1 { text.font(heading_font(ui, body)).strong() } else { text };
             part.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::BOTTOM);
         }
         ui.add(egui::Label::new(job).wrap());
@@ -404,7 +441,10 @@ fn show_notes(ui: &mut egui::Ui, text: &str) {
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if line.starts_with('#') {
             ui.add_space(step::XS);
-            ui.label(RichText::new(line.trim_start_matches('#').trim()).strong().size(16.0));
+            // 16 at the normal text size of 14, so the headings grow with the text
+            ui.label(
+                RichText::new(line.trim_start_matches('#').trim()).font(heading_font(ui, body * 16.0 / 14.0)).strong(),
+            );
         } else if let Some(point) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.horizontal_top(|ui| {
                 ui.label("•");
@@ -414,6 +454,11 @@ fn show_notes(ui: &mut egui::Ui, text: &str) {
             paragraph(ui, line);
         }
     }
+}
+
+/// The font of the headings, which is only bold after [`egui_look::set_up`]. `strong` alone changes no more than the colour.
+fn heading_font(ui: &egui::Ui, size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::TextStyle::Heading.resolve(ui.style()).family)
 }
 
 /// Enter, unless it presses the button that has the focus.
@@ -439,6 +484,7 @@ mod tests {
     }
     use crate::tests::PROGRAM;
     use egui_kittest::{Harness, kittest::Queryable};
+    use egui_look::Density;
 
     #[derive(Default)]
     struct State {
@@ -496,12 +542,32 @@ mod tests {
     }
 
     #[test]
+    fn what_is_new_stands_out_in_bold() {
+        let mut rig = Harness::builder()
+            .with_context_setup(|ctx| egui_look::set_up(ctx, Default::default()))
+            .build_ui(|ui| show_notes(ui, "## Neu in 1.2.0\n- **Schneller:** viel"));
+        rig.run_steps(2);
+        let mut bold = Vec::new();
+        for shape in &rig.output().shapes {
+            let egui::Shape::Text(text) = &shape.shape else { continue };
+            for section in &text.galley.job.sections {
+                if section.format.font_id.family == egui_look::bold(1.0).family {
+                    let range = &section.byte_range;
+                    let part = text.galley.job.text[range.start.0..range.end.0].to_string();
+                    bold.push((part, section.format.font_id.size));
+                }
+            }
+        }
+        assert_eq!(bold, [("Neu in 1.2.0".into(), 16.0), ("Schneller:".into(), 14.0)]);
+    }
+
+    #[test]
     fn going_back_to_an_older_version() {
         let release = |version: &str| Release { version: version.into(), date: "02.01.2027".into() };
         let versions = vec![release("1.1.0"), release("1.0.0")];
         let mut rig = rig(|updater| updater.window = Some(Window::Versions(versions)), Settings::default());
         rig.get_by_label("ist installiert");
-        click(&mut rig, "Installieren");
+        click(&mut rig, "Installieren: 1.0.0");
         assert_eq!(rig.state().events, [Event::Install("1.0.0".into())]);
     }
 
@@ -516,6 +582,66 @@ mod tests {
         rig.key_press(egui::Key::Escape);
         rig.run_steps(2);
         assert!(!is_open(&rig));
+    }
+
+    #[test]
+    fn a_narrow_window_shows_all_buttons() {
+        let found = Settings { found: "1.2.0".into(), ..Default::default() };
+        for (density, size) in [(Density::Compact, [360.0, 240.0]), (Density::Large, [480.0, 360.0])] {
+            for (open, settings, labels) in [
+                (Updater::open_about as fn(&mut _), Settings::default(), ["Schließen", "Andere Version …"]),
+                (Updater::open_newer, found.clone(), ["Jetzt installieren", "Was ist neu?"]),
+            ] {
+                let mut rig = rig(open, settings);
+                egui_look::set_up(&rig.ctx, density);
+                rig.set_size(size.into());
+                rig.run_steps(3);
+                for label in labels {
+                    let place = rig.get_by_label(label).rect().x_range();
+                    assert!(place.min >= 0.0 && place.max <= size[0], "{density:?}, {label}: {place:?}");
+                }
+            }
+        }
+    }
+
+    /// WCAG 2.4.7: four links, the licence text, the checkbox and three buttons.
+    #[test]
+    fn the_keyboard_brings_everything_into_sight() {
+        let mut rig = rig(Updater::open_about, Settings::default());
+        egui_look::set_up(&rig.ctx, Density::Normal);
+        rig.set_size([720.0, 460.0].into());
+        rig.run_steps(3);
+        for step in 1..=9 {
+            rig.key_press(egui::Key::Tab);
+            rig.run_steps(40);
+            let reached = rig.ctx.memory(|memory| memory.focused()).and_then(|id| rig.ctx.read_response(id)).unwrap();
+            let (seen, whole) = (reached.interact_rect.height(), reached.rect.height());
+            assert!(seen > whole - 1.0, "Tab {step}: {seen} of {whole}");
+        }
+    }
+
+    #[test]
+    fn the_focus_behind_the_window_does_not_scroll_it() {
+        let top = |tab: bool| {
+            let draw = |ui: &mut egui::Ui, state: &mut State| {
+                ui.add_space(300.0);
+                egui_look::button(ui, "Unten");
+                state.updater.as_mut().unwrap().show(ui.ctx(), Default::default(), &mut state.settings);
+            };
+            let state = State { updater: Some(Updater::new(PROGRAM)), ..Default::default() };
+            let mut rig = Harness::builder().with_size([600.0, 360.0]).build_ui_state(draw, state);
+            egui_look::set_up(&rig.ctx, Density::Normal);
+            rig.run_steps(3);
+            if tab {
+                rig.key_press(egui::Key::Tab);
+                rig.run_steps(2);
+            }
+            assert_eq!(rig.ctx.memory(|memory| memory.focused()).is_some(), tab);
+            rig.state_mut().updater.as_mut().unwrap().open_about();
+            rig.run_steps(40);
+            rig.get_by_label("Version 1.1.0").rect().top()
+        };
+        assert_eq!(top(true), top(false));
     }
 
     #[test]

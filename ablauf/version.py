@@ -1,5 +1,6 @@
 """Versionsnummer und Neuerungen aus dem, was seit dem letzten Tag nach main kam. Aufruf im Ordner des Programms:
   version.py naechste [--bibliothek]     die nächste Nummer, keine Ausgabe: es gibt nichts zu veröffentlichen
+  version.py aktuell                     bricht ab, wenn es schon eine neuere Version gibt, die dieser Stand nicht enthält
   version.py eintragen <Version>         setzt sie für das Bauen in Cargo.toml und Cargo.lock ein
   version.py pruefen <Titel> <Basis>     prüft in einem PR den Titel und den Text zu den Neuerungen
   version.py aufraeumen <Version> <Text> nimmt die veröffentlichten Texte in NEUERUNGEN.md auf und löscht ihre Dateien
@@ -21,9 +22,13 @@ def placeholder(toml):
     return re.search(r'^version = "0\.0\.0"$', toml, re.M) is not None
 
 
-def last_tag():
-    tags = git("tag", "--merged", "HEAD", "--sort=-v:refname", "--list", "v[0-9]*").split()
+def highest_tag(*which):
+    tags = git("tag", *which, "--sort=-v:refname", "--list", "v[0-9]*").split()
     return next((tag for tag in tags if re.fullmatch(r"v\d+\.\d+\.\d+", tag)), None)
+
+
+def last_tag():
+    return highest_tag("--merged", "HEAD")
 
 
 def kind(title):
@@ -110,6 +115,10 @@ def tidy(version, text):
 def main(what, *args):
     if what == "naechste":
         print(upcoming("--bibliothek" in args) or "")
+    elif what == "aktuell":
+        # ein alter Lauf, der nach einer neueren Version wiederholt wird, bekäme sonst eine kleinere Nummer als sie
+        if (newest := highest_tag()) != last_tag():
+            sys.exit(f"::error::{newest} ist schon veröffentlicht und neuer als dieser Stand. Bitte den Ablauf neu starten, statt den alten Lauf zu wiederholen")
     elif what == "eintragen":
         for path in map(pathlib.Path, ("Cargo.toml", "Cargo.lock")):
             text = path.read_text("utf-8")
@@ -120,8 +129,6 @@ def main(what, *args):
     elif what == "pruefen":
         title, base = args[:2]
         bot = "--bot" in args
-        if not any(map(placeholder, (git("show", f"{base}:Cargo.toml"), pathlib.Path("Cargo.toml").read_text("utf-8")))):
-            return  # die Nummer wird hier noch von Hand vergeben
         if problem := complaint(title, new_texts(base), bot) or (None if bot else by_hand(base)):
             sys.exit(f"::error::{problem}")
     elif what == "aufraeumen":
