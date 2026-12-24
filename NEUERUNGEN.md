@@ -1,3 +1,15 @@
+## Neu in 0.4.4
+
+- **Kästchen in Menüs:** Leere Kästchen und Auswahlpunkte sind in Menüs wieder zu sehen.
+
+## New in 0.4.4
+
+- **Checkboxes in menus:** Empty checkboxes and option buttons can be seen in menus again.
+
+## Für Entwickler
+
+- Kommt mit `look::menu_bar` von selbst. Programme mit `egui::MenuBar` steigen darauf um.
+
 ## Neu in 0.4.3
 
 - Kleine Verbesserungen im Hintergrund

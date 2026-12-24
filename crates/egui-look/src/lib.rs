@@ -368,6 +368,10 @@ mod tests {
                 let (a, b) = (light(blocks::rail(pal)), light(back));
                 assert!(a.max(b) / a.min(b) >= 3.0, "{name}, slider");
             }
+            for beside in [pal.card, pal.text] {
+                let (a, b) = (light(blocks::menu_box(pal)), light(beside));
+                assert!(a.max(b) / a.min(b) >= 3.0, "{name}, checkbox in a menu");
+            }
         }
     }
 }
