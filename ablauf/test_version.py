@@ -82,5 +82,14 @@ with tempfile.TemporaryDirectory() as folder:
     main("eintragen", "0.11.0")
     assert "Cargo.toml" in by_hand("umgestellt")
     assert 'version = "0.11.0"' in pathlib.Path("Cargo.lock").read_text("utf-8")
+    # ein Programm stellt um und macht dabei seine vorhandene Datei zu NEUERUNGEN.md
+    git("rm", "-q", "NEUERUNGEN.md")
+    pathlib.Path("Cargo.toml").write_text(with_version(toml, "0.2.4"), "utf-8")
+    commit("chore: noch von Hand")
+    git("tag", "v0.2.4")
+    pathlib.Path("Cargo.toml").write_text(toml, "utf-8")
+    log.write_text("## Neu in 0.2.4\n\n- alt\n", "utf-8")
+    commit("chore: stellt um")
+    assert by_hand("v0.2.4") is None
     os.chdir(back)
 print("ok")
