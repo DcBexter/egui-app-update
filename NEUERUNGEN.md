@@ -1,3 +1,15 @@
+## Neu in 0.4.0
+
+- An den Fenstern der Programme ändert sich nichts.
+
+## New in 0.4.0
+
+- Nothing changes in the windows of the programs.
+
+## Für Entwickler
+
+- `look::fonts()` ist öffentlich: Programme mit eigenen Schriften ergänzen diese Liste und rufen danach `ctx.set_fonts` auf. Anzupassen ist nichts.
+
 ## Neu in 0.3.1
 
 - Kleine Verbesserungen im Hintergrund
