@@ -5,6 +5,7 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', LICENSE]
   pull_request:
   workflow_dispatch:
   # release.yml lässt vor jeder Version dieselben Prüfungen laufen
