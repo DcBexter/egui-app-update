@@ -413,9 +413,9 @@ fn show_notes(ui: &mut egui::Ui, text: &str) {
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if line.starts_with('#') {
             ui.add_space(step::XS);
-            // 16 at the normal text size of 13, so the headings grow with the text
+            // 16 at the normal text size of 14, so the headings grow with the text
             ui.label(
-                RichText::new(line.trim_start_matches('#').trim()).font(heading_font(ui, body * 16.0 / 13.0)).strong(),
+                RichText::new(line.trim_start_matches('#').trim()).font(heading_font(ui, body * 16.0 / 14.0)).strong(),
             );
         } else if let Some(point) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.horizontal_top(|ui| {
@@ -524,11 +524,12 @@ mod tests {
             for section in &text.galley.job.sections {
                 if section.format.font_id.family == egui_look::bold(1.0).family {
                     let range = &section.byte_range;
-                    bold.push(text.galley.job.text[range.start.0..range.end.0].to_string());
+                    let part = text.galley.job.text[range.start.0..range.end.0].to_string();
+                    bold.push((part, section.format.font_id.size));
                 }
             }
         }
-        assert_eq!(bold, ["Neu in 1.2.0", "Schneller:"]);
+        assert_eq!(bold, [("Neu in 1.2.0".into(), 16.0), ("Schneller:".into(), 14.0)]);
     }
 
     #[test]
