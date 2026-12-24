@@ -252,37 +252,52 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     if let Some(Special { install, .. }) = special {
         return install(data);
     }
-    let failed = |error: io::Error| {
-        format!("{} {error}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
-    };
     let mut swapped = Vec::new();
     if kind == Kind::Own {
-        let mut files = Vec::new();
-        let unpack = |data: &[u8], in_archive: &str| program_in(data, &in_archive.replace("{version}", version));
-        for (path, name, in_archive) in companions_beside(program, &exe) {
-            // an older version can be without it; then the one there stays
-            if cfg!(windows) {
-                if let Some(asset) = asset(&release, name) {
-                    files.push((path, unpack(&load(program, asset, progress)?, in_archive).map_err(failed)?));
-                }
-            } else {
-                match unpack(&data, in_archive) {
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
-                    unpacked => files.push((path, unpacked.map_err(failed)?)),
-                }
-            }
-        }
-        files.push((exe.clone(), unpack(&data, program.in_archive).map_err(failed)?));
-        replace_all(&files).map_err(failed)?;
+        let files = new_files(program, &exe, version, &release, &data, progress)?;
+        replace_all(&files).map_err(|error| not_replaced(program, &exe, &error))?;
         swapped.extend(files.into_iter().map(|file| file.0));
     } else {
-        install_package(program, kind, &data).map_err(failed)?;
+        install_package(program, kind, &data).map_err(|error| not_replaced(program, &exe, &error))?;
     }
     start_or_restore(program, &exe, &swapped, 15, Duration::from_secs(1))?;
     if program.terminal {
         clean_up(program);
     }
     Ok(())
+}
+
+fn not_replaced(program: &Program, exe: &Path, error: &io::Error) -> String {
+    format!("{} {error}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
+}
+
+/// This program and those beside it as they are in the release: where each belongs and its content.
+fn new_files(
+    program: &Program,
+    exe: &Path,
+    version: &str,
+    release: &Value,
+    data: &[u8],
+    progress: &Progress,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    let unpack = |data: &[u8], in_archive: &str| program_in(data, &in_archive.replace("{version}", version));
+    let failed = |error: io::Error| not_replaced(program, exe, &error);
+    let mut files = Vec::new();
+    for (path, name, in_archive) in companions_beside(program, exe) {
+        // an older version can be without it; then the one there stays
+        let unpacked = if cfg!(windows) {
+            let Some(asset) = asset(release, name) else { continue };
+            unpack(&load(program, asset, progress)?, in_archive)
+        } else {
+            match unpack(data, in_archive) {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+                unpacked => unpacked,
+            }
+        };
+        files.push((path, unpacked.map_err(failed)?));
+    }
+    files.push((exe.into(), unpack(data, program.in_archive).map_err(failed)?));
+    Ok(files)
 }
 
 /// The other programs that lie beside this one: path, file of the release, place in the archive.

@@ -60,7 +60,7 @@ pub struct Sizes {
 
 impl Density {
     pub const fn sizes(self) -> Sizes {
-        use step::*;
+        use step::{L, M, S, XL, XS};
         match self {
             Density::Compact => Sizes {
                 text: 13.0,
