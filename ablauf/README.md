@@ -13,6 +13,15 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 
 Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. Programme nennen den vollen Commit und dahinter die Version: `uses: DcBexter/rust-bausteine/ablauf/pruefen@<Commit> # v0.2.0`. So findet Renovate die nächste.
 
+## Neuerungen schreiben
+
+Sie erscheinen im Update-Fenster und werden von Menschen gelesen, die das Programm nur benutzen. Also sagen, was sie davon haben, ohne Namen von Bibliotheken, Dateien oder Funktionen:
+
+- Gut: **Updates:** Bricht das Laden ab, geht es beim nächsten Versuch weiter.
+- Nicht: `Updater::install` gibt jetzt `Result` zurück.
+
+Technisches gehört im Release von `rust-bausteine` unter eine andere Überschrift, etwa `## Für Entwickler`. Von selbst kommen nur Punkte unter „Neu in“ und „New in“ in die Programme, und `neuerungen.py` lässt weg, was trotzdem technisch klingt. Bleibt nichts übrig, steht dort „Kleine Verbesserungen im Hintergrund“.
+
 ## Eine neue Version kommt in die Programme
 
 1. Hier einen Tag setzen und ein GitHub-Release anlegen, mit den Neuerungen unter `## Neu in 0.2.1` und `## New in 0.2.1`.

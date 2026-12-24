@@ -1,4 +1,4 @@
-; Der gemeinsame Teil aller Setups: ein Konto, ohne Administratorrechte, eine einzige Seite mit „Installieren“.
+; Der gemeinsame Teil aller Setups: ein Konto, ohne Administratorrechte. Beim ersten Mal der Ordner, danach nur eine Seite mit „Installieren“.
 ; Ohne Fragen: /SILENT oder /VERYSILENT, dazu /DIR="…", /LANG=de, /TASKS="desktopicon,…"
 ;
 ; packaging\windows.iss im Programm legt fest und bindet ein:
@@ -30,8 +30,8 @@ AppVersion={#Version}
 AppPublisher=DcBexter
 AppPublisherURL=https://github.com/DcBexter/{#Programm}
 DefaultDirName={autopf}\{#Name}
-; yes: nie nach dem Ordner fragen, auto: nur beim ersten Mal
-DisableDirPage=yes
+; nur beim ersten Mal nach dem Ordner fragen, danach bleibt der gewählte
+DisableDirPage=auto
 DisableProgramGroupPage=yes
 ; die Seite mit den Verknüpfungen bekommt den Knopf „Installieren“, siehe [Code]
 DisableReadyPage=yes
