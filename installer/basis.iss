@@ -10,6 +10,7 @@
 ;   #define Exe "Pixel-Panel.exe"    Programmdatei nach dem Installieren, sonst der Name mit .exe
 ;   #define StartFlags "unchecked"   „Programm starten“ am Ende nicht angehakt
 ;   #define NurDeutsch
+;   #define Datei "Foto-Pruefer"     Anfang der Setup-Datei, sonst der Name mit Bindestrichen
 ; Eigene Abschnitte stehen im Programm davor oder dahinter, auch ein zweites [Setup] oder [Code]. Pfade gelten ab packaging.
 ; Der eigene Code nimmt die Ereignisse unter ihrem Namen (CurPageChanged, CurStepChanged …), die Basis hängt sich mit
 ; <event('…')> daneben.
@@ -18,6 +19,9 @@
 #endif
 #ifndef Exe
   #define Exe Name + ".exe"
+#endif
+#ifndef Datei
+  #define Datei StringChange(Name, " ", "-")
 #endif
 #ifndef StartFlags
   #define StartFlags ""
@@ -43,7 +47,7 @@ SetupIconFile=icon.ico
 UninstallDisplayName={#Name}
 UninstallDisplayIcon={app}\{#Exe}
 OutputDir=..\dist
-OutputBaseFilename={#StringChange(Name, " ", "-")}-Setup
+OutputBaseFilename={#Datei}-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

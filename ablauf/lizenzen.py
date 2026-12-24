@@ -19,6 +19,9 @@ for system in ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"):
     seen |= found - own
 
 texts, bare = {}, []
+# eingebettete Schriften und Symbole, deren Lizenz im Repo des Programms liegt
+for f in sorted([*pathlib.Path("packaging").glob("*-LICENSE.txt"), *pathlib.Path("assets").glob("*-LICENSE.txt")]):
+    texts.setdefault(f.read_text("utf-8").replace("\r\n", "\n").strip(), []).append(f.name.removesuffix("-LICENSE.txt"))
 for p in sorted((crates[i] for i in seen), key=lambda p: (p["name"], p["version"])):
     base = pathlib.Path(p["manifest_path"]).parent
     name = f'{p["name"]} {p["version"]} ({p["license"] or "siehe Text"})'

@@ -21,11 +21,14 @@ show() { # $1 Programm, $2 Bild
   xvfb-run -a -s '-screen 0 1280x1024x24' "$1" $ARGUMENTE --screenshot "$2"
   test -s "$2"
 }
+own() { if [ -f /packaging/pruefen.sh ]; then sh -eux /packaging/pruefen.sh "$1"; fi; }
+own installiert
 show "$PROGRAMM" /start/start.png
 # so aktualisieren sich die Programme selbst (src/update.rs)
 if command -v rpm; then rpm -U --oldpackage --replacepkgs --nosignature /p/*.rpm; fi
 $remove "$PROGRAMM"
 test -z "$(find /usr -name "$PROGRAMM*")"
+own entfernt
 mkdir /tmp/archiv
 tar -xzf /p/*.tar.gz -C /tmp/archiv
 show "/tmp/archiv/bin/$PROGRAMM" /tmp/archiv.png
