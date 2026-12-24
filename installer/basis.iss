@@ -8,6 +8,7 @@
 ;   #include "..\.gemeinsam\installer\basis.iss"
 ; Wahlweise davor:
 ;   #define Exe "Pixel-Panel.exe"    Programmdatei nach dem Installieren, sonst der Name mit .exe
+;   #define Repo "MeinProgramm"      Repo auf GitHub, sonst wie die Programmdatei
 ;   #define StartFlags "unchecked"   „Programm starten“ am Ende nicht angehakt
 ;   #define NurDeutsch
 ;   #define Modus32                  für Programme, deren früheres Setup ohne ArchitecturesInstallIn64BitMode war.
@@ -26,6 +27,9 @@
 #ifndef Datei
   #define Datei StringChange(Name, " ", "-")
 #endif
+#ifndef Repo
+  #define Repo Programm
+#endif
 #ifndef StartFlags
   #define StartFlags ""
 #endif
@@ -35,7 +39,7 @@ AppId={{{#Id}}
 AppName={#Name}
 AppVersion={#Version}
 AppPublisher=DcBexter
-AppPublisherURL=https://github.com/DcBexter/{#Programm}
+AppPublisherURL=https://github.com/DcBexter/{#Repo}
 DefaultDirName={autopf}\{#Name}
 ; nur beim ersten Mal nach dem Ordner fragen, danach bleibt der gewählte
 DisableDirPage=auto
