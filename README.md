@@ -1,27 +1,41 @@
-# rust-bausteine
+<h1 align="center"><img src="packaging/logo.png" alt="Rust-Bausteine" width="800"></h1>
 
-Gemeinsame Bausteine für die Rust-Programme von [DcBexter](https://github.com/DcBexter). Ein Programm bindet dieses eine Repo ein und wählt über `features`, was es braucht:
+<p align="center">
+<a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/DcBexter/rust-bausteine?label=Version" alt="Version"></a>
+<a href="../../actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DcBexter/rust-bausteine/ci.yml?branch=main&amp;label=Build" alt="Build"></a>
+<a href="../../actions/workflows/github-code-scanning/codeql"><img src="https://img.shields.io/github/actions/workflow/status/DcBexter/rust-bausteine/github-code-scanning%2Fcodeql?label=Sicherheit" alt="Sicherheit"></a>
+<a href="https://ko-fi.com/DcBexter"><img src="https://img.shields.io/badge/Ko--fi-unterst%C3%BCtzen-FF5E5B?logo=kofi&amp;logoColor=white" alt="Ko-fi"></a>
+</p>
 
-```toml
-rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.2.0", features = ["update"] }
-```
+<p align="center"><b>Gemeinsame Bausteine für Rust-Programme mit egui</b><br>
+Für Windows und Linux, ein Repo und eine Version für alles</p>
+
+Hier steht einmal, was sonst in jedem Programm von [DcBexter](https://dcbexter.github.io) einzeln gepflegt werden müsste. Ein Programm bindet nur dieses Repo ein und wählt, was es braucht.
+
+## Bausteine
 
 | Feature | Im Code | Was es macht |
 | --- | --- | --- |
 | `update` | `rust_bausteine::update` | [Updates, Zurückrollen und Über-Fenster](crates/egui-app-update/README.md) |
 
-## Neuer Baustein
+## So geht’s
 
-1. Crate unter `crates/<name>` anlegen, Version und Lizenz aus dem Workspace (`version.workspace = true`).
-2. In `crates/rust-bausteine` als Feature aufnehmen und in der Tabelle oben eintragen.
+1. In der `Cargo.toml` des Programms eintragen, mit festem Tag und den gewünschten Features:
 
-## Neue Version
+   ```toml
+   rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.2.0", features = ["update"] }
+   ```
 
-Ein Tag gilt für alles in diesem Repo.
+2. Den Baustein verwenden, zum Beispiel `use rust_bausteine::update::Updater;`. Wie das geht, steht in der verlinkten Anleitung.
 
-- **0.2.1:** Nichts an der Schnittstelle ändert sich. Diese Versionen kommen von selbst in alle Programme.
-- **0.3.0:** Programme müssen angepasst werden.
+Ein neues Programm startet am einfachsten aus der [Vorlage](https://github.com/DcBexter/vorlage).
 
-1. `version` in der `Cargo.toml` anheben, `cargo update --workspace` ausführen.
-2. In [NEUERUNGEN.md](NEUERUNGEN.md) oben eintragen, was sich ändert. Unter „Neu in“ und „New in“ steht nur, was jemand beim Benutzen eines Programms merkt, denn der Text landet in dessen Neuerungen. Alles andere kommt unter „Für Entwickler“.
-3. Nach dem Merge den Commit mit `v` und der Version markieren. Sind die Tests unter Windows und Ubuntu grün, entsteht das Release von selbst.
+## Gut zu wissen
+
+- **Neue Versionen:** Was sich geändert hat, steht in den [Neuerungen](NEUERUNGEN.md). Bei `0.2.1` nach `0.2.0` muss ein Programm nichts anpassen, bei `0.3.0` schon.
+- **Fester Tag:** Eine neue Version hier ändert ein Programm erst, wenn es den Tag anhebt. So trifft ein Fehler nicht alle zugleich.
+- **Für andere Projekte:** Die Lizenz erlaubt es. Aufbau und Texte richten sich aber nach den Programmen von DcBexter.
+
+---
+
+[MIT-Lizenz](LICENSE) · [Fehler melden](../../issues) · [Sicherheitslücke melden](SECURITY.md) · [Mitentwickeln](CONTRIBUTING.md) · [Programme](https://dcbexter.github.io)
