@@ -206,7 +206,8 @@ pub fn set_up(ctx: &egui::Context, density: Density) {
     }
 }
 
-fn fonts() -> FontDefinitions {
+/// The fonts [`set_up`] uses, for programs that add some of their own: extend these and call `ctx.set_fonts` after it.
+pub fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let mut add = |name: &str, data: FontData, families: &[FontFamily], first: bool| {
         fonts.font_data.insert(name.into(), Arc::new(data));
