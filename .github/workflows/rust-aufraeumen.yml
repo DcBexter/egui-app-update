@@ -62,11 +62,13 @@ jobs:
           if git push origin "HEAD:$MAIN"; then exit; fi
 
           echo "$MAIN ist geschützt, also über einen PR"
+          # GitHub hält die Prüfungen eines PRs von GITHUB_TOKEN an, bis ein Mensch sie freigibt, und sperrt so lange den Merge.
+          # Mit [skip ci] entstehen sie gar nicht erst. Von Hand gestartet laufen sie trotzdem und zählen für denselben Commit
+          git commit --amend -m "$titel [skip ci]"
           git push --force origin "$branch"
           if [ -z "$(gh pr list --head "$branch" --json number --jq '.[].number')" ]; then
             gh pr create --base "$MAIN" --head "$branch" --title "$titel" --body 'Vom Ablauf nach dem Release angelegt. Er merged ihn selbst, sobald die Prüfungen grün sind.'
           fi
-          # ein PR von GITHUB_TOKEN startet keine Prüfungen, von Hand gestartet zählen sie für denselben Commit
           commit=$(git rev-parse HEAD)
           gh workflow run "$PRUEFUNGEN" --ref "$branch"
           for _ in $(seq 30); do
@@ -75,4 +77,4 @@ jobs:
             if [ -n "$run" ]; then break; fi
           done
           gh run watch "${run:?Prüfungen nicht gestartet}" --exit-status --interval 20
-          gh pr merge "$branch" --squash --delete-branch --match-head-commit "$commit"
+          gh pr merge "$branch" --squash --delete-branch --match-head-commit "$commit" --subject "$titel" --body ''
