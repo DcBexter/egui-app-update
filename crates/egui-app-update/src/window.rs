@@ -268,6 +268,8 @@ impl Updater {
             ui.memory(|memory| memory.focused().filter(|_| memory.focused_via() != Some(egui::FocusDirection::None)));
         if reached != self.reached
             && let Some(widget) = reached.and_then(|id| ui.ctx().read_response(id))
+            // right after opening, the focus can still be on a button of the program behind it
+            && widget.layer_id == ui.layer_id()
         {
             widget.scroll_to_me(None);
         }
@@ -616,6 +618,30 @@ mod tests {
             let (seen, whole) = (reached.interact_rect.height(), reached.rect.height());
             assert!(seen > whole - 1.0, "Tab {step}: {seen} of {whole}");
         }
+    }
+
+    #[test]
+    fn the_focus_behind_the_window_does_not_scroll_it() {
+        let top = |tab: bool| {
+            let draw = |ui: &mut egui::Ui, state: &mut State| {
+                ui.add_space(300.0);
+                egui_look::button(ui, "Unten");
+                state.updater.as_mut().unwrap().show(ui.ctx(), Default::default(), &mut state.settings);
+            };
+            let state = State { updater: Some(Updater::new(PROGRAM)), ..Default::default() };
+            let mut rig = Harness::builder().with_size([600.0, 360.0]).build_ui_state(draw, state);
+            egui_look::set_up(&rig.ctx, Density::Normal);
+            rig.run_steps(3);
+            if tab {
+                rig.key_press(egui::Key::Tab);
+                rig.run_steps(2);
+            }
+            assert_eq!(rig.ctx.memory(|memory| memory.focused()).is_some(), tab);
+            rig.state_mut().updater.as_mut().unwrap().open_about();
+            rig.run_steps(40);
+            rig.get_by_label("Version 1.1.0").rect().top()
+        };
+        assert_eq!(top(true), top(false));
     }
 
     #[test]
