@@ -39,6 +39,8 @@ pub struct Updater {
     job: Option<Receiver<Answer>>,
     progress: Arc<Progress>,
     replaced: bool,
+    /// what the keyboard reached last, see [`Updater::scroll_to_reached`]
+    reached: Option<egui::Id>,
 }
 
 /// Works beside the window.
@@ -53,7 +55,15 @@ fn background(ctx: &egui::Context, work: impl FnOnce() -> Answer + Send + 'stati
 
 impl Updater {
     pub fn new(program: Program) -> Self {
-        Self { program, window: None, unseen: None, job: None, progress: Arc::default(), replaced: false }
+        Self {
+            program,
+            window: None,
+            unseen: None,
+            job: None,
+            progress: Arc::default(),
+            replaced: false,
+            reached: None,
+        }
     }
 
     /// Once after the start: removes what an update left and looks for a newer version when it is time.
@@ -217,23 +227,26 @@ impl Updater {
             // in a small window everything can still be reached; by itself egui takes 400 at most
             let height = space.y.max(100.0);
             ui.set_max_height(height);
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| match &window {
-                Window::About => stay = self.about(ui, logo, settings, &mut event),
-                Window::Newer => stay = newer(&program, ui, settings, &mut event),
-                Window::Versions(versions) => stay = list(&program, ui, versions, &mut event),
-                Window::Message(title, text) => {
-                    ui.heading(title);
-                    ui.label(text);
-                    ui.add_space(step::S);
-                    stay = !main_button(ui, &program.text("OK", &[])) && !enter(ui);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                match &window {
+                    Window::About => stay = self.about(ui, logo, settings, &mut event),
+                    Window::Newer => stay = newer(&program, ui, settings, &mut event),
+                    Window::Versions(versions) => stay = list(&program, ui, versions, &mut event),
+                    Window::Message(title, text) => {
+                        ui.heading(title);
+                        ui.label(text);
+                        ui.add_space(step::S);
+                        stay = !main_button(ui, &program.text("OK", &[])) && !enter(ui);
+                    }
+                    Window::Busy(title) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(title);
+                        });
+                        downloading(&program, ui, &self.progress);
+                    }
                 }
-                Window::Busy(title) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(title);
-                    });
-                    downloading(&program, ui, &self.progress);
-                }
+                self.scroll_to_reached(ui);
             });
         });
         if let Some(Event::Install(_)) = event {
@@ -246,6 +259,19 @@ impl Updater {
             self.window = Some(window);
         }
         event
+    }
+
+    /// egui does not scroll to what the keyboard reaches, and the links and the checkbox are its own. A click has no
+    /// direction and leaves the content where it is.
+    fn scroll_to_reached(&mut self, ui: &egui::Ui) {
+        let reached =
+            ui.memory(|memory| memory.focused().filter(|_| memory.focused_via() != Some(egui::FocusDirection::None)));
+        if reached != self.reached
+            && let Some(widget) = reached.and_then(|id| ui.ctx().read_response(id))
+        {
+            widget.scroll_to_me(None);
+        }
+        self.reached = reached;
     }
 
     fn about(
@@ -573,6 +599,22 @@ mod tests {
                     assert!(place.min >= 0.0 && place.max <= size[0], "{density:?}, {label}: {place:?}");
                 }
             }
+        }
+    }
+
+    /// WCAG 2.4.7: four links, the licence text, the checkbox and three buttons.
+    #[test]
+    fn the_keyboard_brings_everything_into_sight() {
+        let mut rig = rig(Updater::open_about, Settings::default());
+        egui_look::set_up(&rig.ctx, Density::Normal);
+        rig.set_size([720.0, 460.0].into());
+        rig.run_steps(3);
+        for step in 1..=9 {
+            rig.key_press(egui::Key::Tab);
+            rig.run_steps(40);
+            let reached = rig.ctx.memory(|memory| memory.focused()).and_then(|id| rig.ctx.read_response(id)).unwrap();
+            let (seen, whole) = (reached.interact_rect.height(), reached.rect.height());
+            assert!(seen > whole - 1.0, "Tab {step}: {seen} of {whole}");
         }
     }
 
