@@ -3,7 +3,7 @@
 Gemeinsame Bausteine für die Rust-Programme von [DcBexter](https://github.com/DcBexter). Ein Programm bindet dieses eine Repo ein und wählt über `features`, was es braucht:
 
 ```toml
-rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.2.0", features = ["update"] }
+rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.2.1", features = ["update"] }
 ```
 
 | Feature | Im Code | Was es macht |

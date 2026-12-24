@@ -1,3 +1,16 @@
+## Neu in 0.2.1
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.2.1
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Ablauf: `packaging/pakete.sh` legt weitere Dateien für das Release bereit, `packaging/pruefen.sh` prüft Eigenes unter Linux.
+- Ablauf und Installer: `datei` und `Datei` für Namen mit Umlauten. Lizenzen eingebetteter Schriften kommen aus `packaging/<Name>-LICENSE.txt`.
+
 ## Neu in 0.2.0
 
 - **Hinweis auf neue Versionen:** Der blaue Knopf „Version … ist da“ hat links und rechts mehr Platz und sieht in allen Programmen gleich aus.

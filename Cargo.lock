@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "egui-app-update"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "egui",
  "egui_kittest",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "rust-bausteine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "egui-app-update",
 ]
