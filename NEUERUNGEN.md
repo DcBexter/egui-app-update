@@ -1,8 +1,8 @@
-## Neu in 0.4.1
+## Neu in 0.4.2
 
 - Kleine Verbesserungen im Hintergrund
 
-## New in 0.4.1
+## New in 0.4.2
 
 - Small improvements behind the scenes
 

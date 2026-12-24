@@ -57,9 +57,14 @@ fn folder_from(env: impl Fn(&str) -> Option<OsString>, windows: &str, linux: &st
     }
 }
 
-/// Reads the settings, `Ok(None)` when there are none yet. Whatever comes back, saving afterwards loses nothing.
+/// Reads settings in JSON, `Ok(None)` when there are none yet. Whatever comes back, saving afterwards loses nothing.
 pub fn load<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, Problem> {
-    let result = read(file);
+    load_with(file, |bytes| serde_json::from_slice(bytes).ok())
+}
+
+/// [`load`] for a format of the program's own. `parse` gives None for a damaged file.
+pub fn load_with<T>(file: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<Option<T>, Problem> {
+    let result = read(file, parse);
     match result {
         Err(Problem::Unreadable(_)) => _ = unread().insert(file.into()),
         _ => _ = unread().remove(file),
@@ -67,15 +72,15 @@ pub fn load<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, Problem> {
     result
 }
 
-fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, Problem> {
+fn read<T>(file: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<Option<T>, Problem> {
     let bytes = match again(|| std::fs::read(file)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Problem::Unreadable(error)),
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(settings) => Ok(Some(settings)),
-        Err(_) => {
+    match parse(&bytes) {
+        Some(settings) => Ok(Some(settings)),
+        None => {
             let kept = free_name(file);
             again(|| std::fs::rename(file, &kept)).map_err(Problem::Unreadable)?;
             Err(Problem::Damaged { kept })
@@ -98,7 +103,8 @@ pub fn save(file: &Path, settings: &impl Serialize) -> IoResult<()> {
     write(file, &serde_json::to_vec_pretty(settings)?)
 }
 
-/// Writes a file whole or not at all, by way of a second one beside it. Makes the folder when it is missing. A link
+/// Writes a file whole or not at all, by way of a second one beside it. Only where the folder allows no new files is it
+/// written directly. Makes the folder when it is missing. A link
 /// stays a link. On Linux only the person can read the file. Two windows may save at once, the last one wins.
 pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
     if unread().contains(file) && file.try_exists().unwrap_or(true) {
@@ -107,7 +113,13 @@ pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
     let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let folder = file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder)?;
-    let mut part = tempfile::NamedTempFile::new_in(folder)?;
+    let mut part = match tempfile::NamedTempFile::new_in(folder) {
+        // no new file is allowed there, but this one may be written
+        Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+            return std::fs::write(&file, bytes);
+        }
+        part => part?,
+    };
     part.write_all(bytes)?;
     // without it a power cut can leave an empty file under the right name
     part.as_file().sync_all()?;
@@ -172,6 +184,18 @@ mod tests {
             assert_eq!(fs::read_to_string(kept).unwrap(), text);
         }
         assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![7]));
+    }
+
+    #[test]
+    fn another_format_is_protected_as_well() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("tool.conf");
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).ok();
+        write(&file, b"lang=de").unwrap();
+        assert_eq!(load_with(&file, text).unwrap().as_deref(), Some("lang=de"));
+        fs::write(&file, b"lang=\xff").unwrap();
+        assert!(matches!(load_with(&file, text), Err(Problem::Damaged { .. })));
+        assert_eq!(names(folder.path()), ["tool.damaged.conf"]);
     }
 
     /// A folder in its place cannot be read on any system, not even by the administrator.
@@ -253,6 +277,19 @@ mod tests {
         let numbers = load::<Numbers>(&file).unwrap().unwrap();
         assert!(numbers.len() == 5000 && numbers.iter().all(|number| *number == numbers[0]));
         assert_eq!(names(folder.path()), ["settings.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_closed_folder_is_still_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        save(&file, &[1]).unwrap();
+        fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        save(&file, &[2]).unwrap();
+        fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![2]));
     }
 
     #[cfg(unix)]

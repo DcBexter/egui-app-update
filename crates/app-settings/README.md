@@ -9,7 +9,7 @@ Einstellungen finden, laden und speichern, ohne dass dabei etwas verloren geht. 
 ## Einbinden
 
 ```toml
-rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.4.1", features = ["settings"] }
+rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.4.2", features = ["settings"] }
 ```
 
 ```rust
@@ -30,7 +30,12 @@ let conf: Conf = match settings::load(&file) {
 settings::save(&file, &conf)?;
 ```
 
-`write` schreibt andere Inhalte auf dieselbe Weise, zum Beispiel eine eigene Liste oder ein PDF.
+**Eigenes Format statt JSON:** `load_with` und `write` schützen genauso. Die Funktion gibt `None` zurück, wenn der Inhalt beschädigt ist:
+
+```rust
+let text = settings::load_with(&file, |bytes| String::from_utf8(bytes.to_vec()).ok());
+settings::write(&file, new_text.as_bytes())?;
+```
 
 ## Gut zu wissen
 
