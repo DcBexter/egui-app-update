@@ -1,3 +1,15 @@
+## Neu in 0.4.5
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.5
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Nach einem Release auf geschütztem `main` merged sich der PR mit den gesammelten Neuerungen wieder von selbst.
+
 ## Neu in 0.4.4
 
 - **Kästchen in Menüs:** Leere Kästchen und Auswahlpunkte sind in Menüs wieder zu sehen.
