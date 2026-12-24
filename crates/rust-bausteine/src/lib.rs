@@ -1,4 +1,6 @@
 //! The shared crates behind one dependency. A program names the features it needs.
+#[cfg(feature = "settings")]
+pub use app_settings as settings;
 #[cfg(feature = "update")]
 pub use egui_app_update as update;
 #[cfg(feature = "look")]

@@ -9,6 +9,7 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 | [`rust-pakete.yml`](../.github/workflows/rust-pakete.yml) | Baut Setup, `.deb`, `.rpm` und `.tar.gz`. Installiert, startet und entfernt jedes, das Setup auch über die letzte Version. |
 | [`rust-release.yml`](../.github/workflows/rust-release.yml) | Veröffentlicht als GitHub-Release, wenn es eine neue Version gibt |
 | [`installer/basis.iss`](../installer/basis.iss) | Der gemeinsame Teil des Setups. `packaging/windows.iss` im Programm bindet ihn ein. |
+| [`ablauf/sonar.ps1`](sonar.ps1) | Prüft den Code mit SonarQube auf dem eigenen Rechner, siehe [unten](#sonarqube) |
 | [`rust.json`](../rust.json) | Vorgabe für Renovate: `"extends": ["github>DcBexter/rust-bausteine:rust"]` |
 
 Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. Programme nennen den vollen Commit und dahinter die Version: `uses: DcBexter/rust-bausteine/ablauf/pruefen@<Commit> # v0.2.0`. So findet Renovate die nächste.
@@ -24,6 +25,19 @@ Dafür ruft `rust-pakete.yml` diese Dateien auf, wenn es sie gibt:
 | `packaging/pruefen.sh installiert` und `entfernt` | dasselbe unter Linux, als root im Container | zweites Programm im Paket |
 
 Eigene Schriften und Symbole: Ihre Lizenz liegt als `packaging/<Name>-LICENSE.txt` im Programm und kommt von selbst in `LIZENZEN.txt`.
+
+## SonarQube
+
+Läuft nur auf dem eigenen Rechner und braucht Docker und Node. Im Programm steht als `tools/sonar.ps1` nur der Aufruf. Er nimmt das Skript aus der Version von `rust-bausteine`, die in der `Cargo.toml` steht:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+Set-Location (Split-Path $PSScriptRoot)
+$crate = (cargo metadata --format-version 1 --locked | ConvertFrom-Json -AsHashtable).packages | Where-Object name -eq 'rust-bausteine'
+& "$(Split-Path $crate.manifest_path)/../../ablauf/sonar.ps1"
+```
+
+Befunde erscheinen im Terminal und in `target/sonar.json`. Ausnahmen für ein Programm kommen in dessen `sonar-project.properties`, dann auch mit `sonar.sources`.
 
 ## Neuerungen schreiben
 

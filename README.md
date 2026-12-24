@@ -20,6 +20,7 @@ Hier steht einmal, was sonst in jedem Programm von [DcBexter](https://dcbexter.g
 | Feature | Im Code | Was es macht |
 | --- | --- | --- |
 | `look` | `rust_bausteine::look` | [Aussehen: Farben, Schriften, Abstände und Bausteine](crates/egui-look/README.md) |
+| `settings` | `rust_bausteine::settings` | [Einstellungen sicher laden und speichern](crates/app-settings/README.md) |
 | `update` | `rust_bausteine::update` | [Updates, Zurückrollen und Über-Fenster](crates/egui-app-update/README.md) |
 
 Auch das Windows-Setup, die Linux-Pakete und der [Ablauf vom Prüfen bis zum Release](ablauf/README.md) kommen von hier.
@@ -29,7 +30,7 @@ Auch das Windows-Setup, die Linux-Pakete und der [Ablauf vom Prüfen bis zum Rel
 1. In der `Cargo.toml` des Programms eintragen, mit festem Tag und den gewünschten Features:
 
    ```toml
-   rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.4.2", features = ["look", "update"] }
+   rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.4.3", features = ["look", "update"] }
    ```
 
 2. Den Baustein verwenden, zum Beispiel `use rust_bausteine::update::Updater;`. Wie das geht, steht in der verlinkten Anleitung.
