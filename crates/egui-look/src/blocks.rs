@@ -83,14 +83,20 @@ pub fn bar_button(ui: &mut Ui, text: &str) -> Response {
     own(ui, change, Button::new(text).wrap_mode(TextWrapMode::Extend))
 }
 
-/// A menu bar whose menus and entries have room beside their text. In egui's own it is two pixels.
+/// A menu bar whose menus and entries have room beside their text, and whose checkboxes can be seen. In egui's own
+/// it is two pixels, and without the border that egui takes away in menus an empty checkbox is white on white.
 pub fn menu_bar<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
-    let bar = |style: &mut Style| {
+    let pal = pal(ui);
+    let menu = |style: &mut Style| {
         egui::containers::menu::menu_style(style);
         style.spacing.button_padding = vec2(step::S, 0.0);
+        style.visuals.widgets.inactive.bg_fill = menu_box(pal);
+    };
+    let bar = move |style: &mut Style| {
+        menu(style);
         style.spacing.item_spacing.x = 0.0;
     };
-    let config = egui::containers::menu::MenuConfig::new().style(bar);
+    let config = egui::containers::menu::MenuConfig::new().style(menu);
     egui::MenuBar::new().style(bar).config(config).ui(ui, content).inner
 }
 
@@ -103,6 +109,11 @@ pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
         style.visuals.selection.bg_fill = pal.accent;
     };
     own(ui, change, slider.trailing_fill(true))
+}
+
+/// Stands out from the menu, as the check mark does from it, see the test.
+pub(crate) fn menu_box(pal: &Pal) -> Color32 {
+    pal.card.lerp_to_gamma(pal.weak, 0.7)
 }
 
 /// WCAG 2.2: 3 for parts one has to see, see the test.
