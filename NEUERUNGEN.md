@@ -1,3 +1,15 @@
+## Neu in 0.4.3
+
+- **Hinweis auf neue Versionen:** Gibt es eine neue Version, öffnet sich nach dem Start einmal ein Fenster dazu. Mit „Später“ schließt es sich, der blaue Knopf bleibt.
+
+## New in 0.4.3
+
+- **Notice about new versions:** When there is a new version, a window about it opens once after the start. “Later” closes it, and the blue button stays.
+
+## Für Entwickler
+
+- Das Fenster für Updates geht nach `start` von selbst auf, einmal je Version und nie anstelle eines offenen. Anzupassen ist nur etwas, wenn das Programm zeitweise nicht ersetzt werden darf: `Event::Install` dann ablehnen.
+
 ## Neu in 0.4.0
 
 - An den Fenstern der Programme ändert sich nichts.
