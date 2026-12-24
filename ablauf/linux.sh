@@ -1,11 +1,11 @@
 #!/bin/sh
 # Baut .deb, .rpm und .tar.gz aus target/release und target/LIZENZEN.txt (lizenzen.py) nach dist.
 # Läuft im Ordner des Programms und bekommt alles über Variablen, siehe die Eingaben von rust-pakete.yml:
-#   NAME PROGRAMM VERSION DEB_RECOMMENDS RPM_RECOMMENDS, wahlweise SECTION DATEIEN
+#   NAME PROGRAMM VERSION DEB_RECOMMENDS RPM_RECOMMENDS, wahlweise DATEI SECTION DATEIEN
 # Beschreibung und Adresse kommen aus Cargo.toml.
 set -eu
 : "${NAME:?}" "${PROGRAMM:?}" "${VERSION:?}" "${DEB_RECOMMENDS:?}" "${RPM_RECOMMENDS:?}"
-datei=$(echo "$NAME" | tr ' ' -)-Linux
+datei=${DATEI:-$(echo "$NAME" | tr ' ' -)}-Linux
 feld() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" Cargo.toml | head -1; }
 summary=$(feld description)
 url=$(feld repository)

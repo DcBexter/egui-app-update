@@ -2,16 +2,23 @@
 # Sie hängen danach als Artefakte paket-* am Lauf, rust-release.yml veröffentlicht sie.
 #
 # Erwartet im Programm: packaging/windows.iss (bindet installer/basis.iss ein), icon.ico, icon.png, icon.svg, <programm>.desktop, LICENSE.
-# packaging/pruefen.ps1 darf es geben: läuft als „pruefen.ps1 installiert <Ordner>“ und „pruefen.ps1 entfernt <Ordner>“.
+# Darf es geben, für das, was nur ein Programm hat:
+#   packaging/pakete.sh   läuft nach dem Bauen als „pakete.sh Windows“ und „pakete.sh Linux“, legt weitere Dateien für das Release nach dist
+#   packaging/pruefen.ps1 läuft als „pruefen.ps1 installiert <Ordner>“ und „pruefen.ps1 entfernt <Ordner>“
+#   packaging/pruefen.sh  dasselbe unter Linux, als root im Container und ohne Ordner
 name: Rust-Pakete
 
 on:
   workflow_call:
     inputs:
       name:
-        description: Name, wie ihn Menschen lesen, etwa „Pixel Panel“. Mit Bindestrichen beginnen so die Dateinamen der Pakete.
+        description: Name, wie ihn Menschen lesen, etwa „Pixel Panel“
         type: string
         required: true
+      datei:
+        description: Anfang der Dateinamen im Release, sonst der Name mit Bindestrichen. Nötig bei Umlauten, dann auch als Datei in windows.iss.
+        type: string
+        default: ''
       programm:
         description: Programmdatei aus target/release ohne Endung, zugleich der Paketname unter Linux
         type: string
@@ -73,10 +80,15 @@ jobs:
           path: .gemeinsam
           persist-credentials: false
       - name: Version lesen
+        env:
+          ANFANG: ${{ inputs.datei }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "VERSION=${version:?}" >> "$GITHUB_ENV"
-          echo "DATEI=${NAME// /-}" >> "$GITHUB_ENV"
+          echo "DATEI=${ANFANG:-${NAME// /-}}" >> "$GITHUB_ENV"
+      # Kurznamen wie AWS-LC~2.0 wechseln beim Auspacken, aws-lc-sys würde damit jedes Mal neu übersetzt
+      - if: runner.os == 'Windows'
+        run: 'fsutil 8dot3name set C: 1'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # sonst kämen C-Bibliotheken von einem neueren Ubuntu herein, die hier nicht passen
@@ -116,8 +128,9 @@ jobs:
           # ohne --screenshot: der Runner zeichnet dafür zu wenige Bilder in 40 s
           $app = Start-Process $exe -PassThru
           $null = $app.Handle # sonst bleibt ExitCode leer
-          for ($i = 0; $i -lt 60 -and !$app.HasExited -and $app.MainWindowHandle -eq 0; $i++) { Start-Sleep 1; $app.Refresh() }
-          if ($app.HasExited -or $app.MainWindowHandle -eq 0) { throw "Kein Fenster, Exit: $($app.ExitCode)" }
+          # auf den Titel warten: vor dem eigentlichen Fenster gibt es schon ein leeres Hilfsfenster
+          for ($i = 0; $i -lt 60 -and !$app.HasExited -and !$app.MainWindowTitle; $i++) { Start-Sleep 1; $app.Refresh() }
+          if ($app.HasExited -or !$app.MainWindowTitle) { throw "Kein Fenster, Exit: $($app.ExitCode)" }
           Start-Sleep 15
           Add-Type -AssemblyName System.Drawing, System.Windows.Forms
           $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -178,6 +191,9 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends rpm
           sh .gemeinsam/ablauf/linux.sh
           cp target/LIZENZEN.txt dist/
+      - name: Weitere Dateien des Programms
+        if: hashFiles('packaging/pakete.sh') != ''
+        run: bash packaging/pakete.sh "$RUNNER_OS"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'Windows'
