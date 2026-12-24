@@ -110,7 +110,8 @@ impl Updater {
         self.run(ctx, title, |program, _| Answer::Looked(core::find_newer_version(program)));
     }
 
-    fn list_versions(&mut self, ctx: &egui::Context) {
+    /// Loads all versions and offers them.
+    pub fn list_versions(&mut self, ctx: &egui::Context) {
         let title = self.program.text("Loading the versions", &[]);
         self.run(ctx, title, |program, _| Answer::Versions(core::all_versions(program)));
     }
