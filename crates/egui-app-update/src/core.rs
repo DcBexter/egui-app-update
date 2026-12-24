@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 /// The program looks by itself every six hours at most.
 const CHECK_INTERVAL: i64 = 6 * 60 * 60;
 
+/// So long GitHub may be silent. Without it a lost connection holds an installation for half an hour, and [`Progress::stop`]
+/// only counts between two reads.
+const SILENCE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(15) };
+
 /// A version that can be installed on this system.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -113,6 +117,8 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(Duration::from_secs(minutes * 60)))
+        .timeout_connect(Some(SILENCE))
+        .timeout_per_read(Some(SILENCE))
         .user_agent(format!("{}/{}", program.name.replace(' ', ""), program.version))
         .tls_config(tls)
         .build()
@@ -518,6 +524,17 @@ mod tests {
         for end in ["**Herunterladen**\n\n- Windows", "## What's Changed\n* x", "**Full Changelog**: x", ""] {
             assert_eq!(notes(&format!("- **A:** b\r\n\r\n{end}"), "1.2.0", "Neu in 1.2.0"), "- **A:** b", "{end}");
         }
+    }
+
+    #[test]
+    fn a_silent_server_is_not_waited_for() {
+        // takes the connection and never says a word
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = Instant::now();
+        let url = format!("https://{}", server.local_addr().unwrap());
+        let error = download(&PROGRAM, &url, 1).unwrap_err();
+        assert!(error.starts_with("Keine Verbindung zu GitHub."), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
     }
 
     #[test]
