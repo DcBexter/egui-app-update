@@ -67,7 +67,22 @@ impl Updater {
         }
     }
 
-    /// The newer version found last, for a button in the menu bar that calls [`Updater::open_newer`].
+    /// The button for a newer version, best in the menu bar. It is there only when one was found, and opens the window
+    /// with what is new in it.
+    pub fn button(&mut self, ui: &mut egui::Ui, settings: &Settings) {
+        let Some(version) = self.newer(settings) else { return };
+        let text = RichText::new(self.program.text("Version {} is here", &[version])).color(Color32::WHITE);
+        let clicked = ui.scope(|ui| {
+            // a menu bar leaves the text no room at the sides; more height would make the bar grow
+            ui.spacing_mut().button_padding = vec2(10.0, 0.0);
+            ui.add(egui::Button::new(text).fill(BLUE).stroke(egui::Stroke::NONE)).clicked()
+        });
+        if clicked.inner {
+            self.open_newer();
+        }
+    }
+
+    /// The newer version found last. [`Updater::button`] shows it.
     pub fn newer<'a>(&self, settings: &'a Settings) -> Option<&'a str> {
         Some(settings.found.as_str()).filter(|version| core::is_newer(version, self.program.version))
     }
@@ -536,5 +551,35 @@ mod tests {
         tx.send(Answer::Installed(Err(String::new()))).unwrap();
         rig.run_steps(1);
         assert!(!is_open(&rig) && !rig.state().updater.as_ref().unwrap().replaced());
+    }
+
+    #[test]
+    fn the_button_has_room_beside_its_text_in_a_menu_bar_too() {
+        let settings = Settings { found: "99.0.0".into(), ..Default::default() };
+        let mut updater = Updater::new(PROGRAM);
+        let mut bars = Vec::new();
+        let font = egui::FontId::proportional(16.0);
+        let mut rig = Harness::new_ui(|ui| {
+            for shown in [&Settings::default(), &settings] {
+                let bar = egui::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button("Help", |_| ());
+                    updater.button(ui, shown);
+                });
+                bars.push(bar.response.rect.height());
+            }
+        });
+        // larger than egui's own, as in the programs; the bar must not grow with it
+        rig.ctx.all_styles_mut(|style| _ = style.text_styles.insert(egui::TextStyle::Body, font.clone()));
+        rig.run();
+        let button = rig.get_by_label_contains("99.0.0");
+        let text = PROGRAM.text("Version {} is here", &["99.0.0"]);
+        let width = rig.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font.clone(), Color32::WHITE).size().x);
+        assert!(button.rect().width() >= width + 16.0, "{} for a text of {width}", button.rect().width());
+        button.click();
+        rig.run();
+        drop(rig);
+        assert!(updater.is_open());
+        let [without, with] = bars[bars.len() - 2..] else { unreachable!() };
+        assert!(with <= without, "the bar grows from {without} to {with}");
     }
 }

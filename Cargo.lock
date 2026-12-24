@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "egui-app-update"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "egui",
  "egui_kittest",
@@ -773,6 +773,13 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rust-bausteine"
+version = "0.2.0"
+dependencies = [
+ "egui-app-update",
 ]
 
 [[package]]

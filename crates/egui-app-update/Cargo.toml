@@ -1,0 +1,19 @@
+[package]
+name = "egui-app-update"
+description = "Updates from GitHub releases, going back to older versions and the About window for programs with egui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+egui.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[dev-dependencies]
+egui = { workspace = true, features = ["default_fonts"] }
+egui_kittest.workspace = true
