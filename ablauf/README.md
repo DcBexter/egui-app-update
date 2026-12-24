@@ -37,8 +37,8 @@ Die Pflichtprüfung (`ablauf/pruefen`) lehnt einen PR ab, wenn die Art im Titel 
 
 **Ein Programm umstellen:**
 
-1. In `Cargo.toml` steht `version = "0.0.0"`, danach `cargo update --workspace`.
-2. `packaging/neuerungen.md` wird zu `NEUERUNGEN.md` im Hauptordner. `AGENTS.md` und `CLAUDE.md` aus der [Vorlage](https://github.com/DcBexter/vorlage) übernehmen.
+1. In `Cargo.toml` steht `version = "0.0.0"`, danach `cargo metadata`, das passt `Cargo.lock` an. Tests, die auf den Knopf fürs Update klicken, brauchen `version: if cfg!(test) { "1.0.0" } else { env!("CARGO_PKG_VERSION") }`, denn zu `0.0.0` ist nichts neuer.
+2. `packaging/neuerungen.md` wird zu `NEUERUNGEN.md` im Hauptordner. Gab es sie nicht, legt das erste Release `NEUERUNGEN.md` selbst an. `AGENTS.md` und `CLAUDE.md` aus der [Vorlage](https://github.com/DcBexter/vorlage) übernehmen.
 3. `release.yml` läuft nur noch von Hand und bekommt diese Ergänzungen:
 
    ```yaml
@@ -108,7 +108,7 @@ Technisches gehört im Release von `rust-bausteine` unter eine andere Überschri
 ## Eine neue Version kommt in die Programme
 
 1. Hier das Release starten.
-2. Renovate öffnet in jedem Programm einen PR, in Pixel Panel sofort, in den übrigen einen Tag später. Sein Titel beginnt mit `fix:`, er zählt also für die nächste Version des Programms.
+2. Renovate öffnet einen Tag später in jedem Programm einen PR. Sein Titel beginnt mit `fix:`, er zählt also für die nächste Version des Programms.
 3. Sind die Pflichtprüfungen grün, merged Renovate. Die Neuerungen von hier stehen dann im nächsten Release des Programms.
 
-Ein Fehler in Pixel Panel hält die übrigen nicht von selbst auf: Innerhalb des Tages eine berichtigte Version veröffentlichen. `0.3.0` nach `0.2.x` heißt, dass sich etwas ändert, worauf Programme sich einstellen müssen. Dieser PR bleibt für einen Menschen offen.
+Fällt ein Fehler auf: innerhalb des Tages eine berichtigte Version veröffentlichen. `0.3.0` nach `0.2.x` heißt, dass sich etwas ändert, worauf Programme sich einstellen müssen. Dieser PR bleibt für einen Menschen offen.

@@ -17,8 +17,8 @@ def git(*args):
 
 
 def placeholder(toml):
-    """Vergibt der Ablauf die Nummer? 0.0.1 zählt mit, falls Renovate den Platzhalter erhöht."""
-    return re.search(r'^version = "0\.0\.\d+"$', toml, re.M) is not None
+    """Vergibt der Ablauf die Nummer?"""
+    return re.search(r'^version = "0\.0\.0"$', toml, re.M) is not None
 
 
 def last_tag():
@@ -54,7 +54,7 @@ def upcoming(library=False):
 
 def with_version(text, version):
     """Nur die eigenen Crates: Fremde haben in Cargo.lock darunter eine `source`"""
-    return re.sub(r'^version = "0\.0\.\d+"$(?!\r?\nsource)', f'version = "{version}"', text, flags=re.M)
+    return re.sub(r'^version = "0\.0\.0"$(?!\r?\nsource)', f'version = "{version}"', text, flags=re.M)
 
 
 def section(body, heading):

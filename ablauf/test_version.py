@@ -19,7 +19,7 @@ assert following("v1.4.3", ["feat: x"], library=True) == "1.5.0"
 
 toml = '[package]\nname = "a"\nversion = "0.0.0"\n\n[dependencies]\nb = { version = "0.0.0" }\n'
 lock = '[[package]]\nname = "a"\nversion = "0.0.0"\ndependencies = []\n\n[[package]]\nname = "b"\nversion = "0.0.0"\nsource = "registry+x"\n'
-assert placeholder(toml) and placeholder('version = "0.0.1"') and not placeholder('version = "0.1.0"')
+assert placeholder(toml) and not placeholder('version = "0.0.1"')
 assert with_version(toml, "1.2.3") == toml.replace('"0.0.0"', '"1.2.3"', 1)
 assert with_version(lock, "1.2.3") == lock.replace('"0.0.0"', '"1.2.3"', 1)
 

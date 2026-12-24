@@ -34,7 +34,7 @@
       "automerge": false
     },
     {
-      "description": "Die eigenen Bausteine sofort. Einen Tag nach Pixel Panel, das in seiner renovate.json nicht wartet. Crate und Abläufe tragen denselben Tag und kommen zusammen",
+      "description": "Die eigenen Bausteine nach einem Tag, so lange lässt sich ein Fehler noch berichtigen. Crate und Abläufe tragen denselben Tag und kommen zusammen",
       "matchPackageNames": ["DcBexter/rust-bausteine"],
       "schedule": ["at any time"],
       "minimumReleaseAge": "1 day",
@@ -47,11 +47,10 @@
       "automerge": false
     },
     {
-      "description": "0.1.1 nach 0.1.0: Die Schnittstelle passt noch, daraus geht von selbst eine neue Version des Programms hervor",
+      "description": "0.1.1 nach 0.1.0: Die Schnittstelle passt noch. Das Programm bekommt sie mit seinem nächsten Release",
       "matchPackageNames": ["DcBexter/rust-bausteine"],
       "matchUpdateTypes": ["patch"],
-      "automerge": true,
-      "bumpVersion": "patch"
+      "automerge": true
     }
   ]
 }
