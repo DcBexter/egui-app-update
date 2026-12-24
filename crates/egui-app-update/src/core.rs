@@ -114,12 +114,14 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
     use ureq::tls::{RootCerts, TlsConfig};
     // the system's certificates, or it fails behind virus scanners that read HTTPS
     let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
+    // ureq panics when other letters are in it, such as an umlaut
+    let name: String = program.name.chars().filter(char::is_ascii_alphanumeric).collect();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(Duration::from_secs(minutes * 60)))
         .timeout_connect(Some(SILENCE))
         .timeout_per_read(Some(SILENCE))
-        .user_agent(format!("{}/{}", program.name.replace(' ', ""), program.version))
+        .user_agent(format!("{name}/{}", program.version))
         .tls_config(tls)
         .build()
         .into();
@@ -550,6 +552,14 @@ mod tests {
         let error = download(&PROGRAM, &url, 1).unwrap_err();
         assert!(error.starts_with("Keine Verbindung zu GitHub."), "{error}");
         assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_name_can_have_an_umlaut() {
+        let program = Program { name: "Foto Prüfer", ..PROGRAM };
+        // nobody listens there
+        let error = download(&program, "https://127.0.0.1:9", 1).unwrap_err();
+        assert!(error.starts_with("Keine Verbindung zu GitHub."), "{error}");
     }
 
     #[test]
