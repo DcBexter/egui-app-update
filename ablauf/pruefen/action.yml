@@ -11,6 +11,21 @@ runs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
+        fetch-depth: 2 # ein PR im Vergleich zu main
+    # Vergibt der Ablauf die Nummer, sagen Titel und Neuerungen des PRs, was daraus wird
+    - name: Titel und Neuerungen
+      if: runner.os == 'Linux' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        NUMMER: ${{ github.event.pull_request.number }}
+        TITEL: ${{ github.event.pull_request.title }}
+        BOT: ${{ github.event.pull_request.user.type == 'Bot' && '--bot' || '' }}
+        ORDNER: ${{ github.action_path }}
+      run: |
+        # der Titel von jetzt: So genügt es, ihn zu ändern und die Prüfung zu wiederholen
+        titel=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMMER" --jq .title) || titel=$TITEL
+        python3 "$ORDNER/../version.py" pruefen "$titel" HEAD^1 $BOT
     - shell: bash
       run: |
         {

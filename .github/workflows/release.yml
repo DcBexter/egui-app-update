@@ -1,36 +1,59 @@
-# Tag v*: dieselben Prüfungen wie für jeden PR, danach das GitHub-Release mit dem Text aus NEUERUNGEN.md.
+# Nur auf Zuruf: gh workflow run release.yml -f veroeffentlichen=true
+# Prüft wie bei jedem PR und veröffentlicht alles, was sich seit der letzten Version auf main gesammelt hat. Nummer und Text
+# ergeben sich aus den PRs, siehe CONTRIBUTING.md. Ohne „veroeffentlichen“ zeigt der Lauf nur, was herauskäme.
 name: Release
 
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      veroeffentlichen:
+        description: Neue Version veröffentlichen
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  # nacheinander: So sieht der zweite Lauf den Tag des ersten
+  group: release-${{ github.ref }}
+
 jobs:
+  version:
+    uses: ./.github/workflows/rust-vorbereiten.yml
+    with:
+      veroeffentlichen: ${{ inputs.veroeffentlichen }}
+      bibliothek: true
+
   test:
+    needs: version
+    if: needs.version.outputs.bauen == 'true'
     uses: ./.github/workflows/ci.yml
 
   release:
-    needs: test
+    needs: [version, test]
+    if: needs.version.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
+          name: neuerungen
       - name: Release veröffentlichen
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::Tag $GITHUB_REF_NAME passt nicht zu Version $version"; exit 1; }
-          for titel in "Neu in" "New in"; do
-            grep -qxF "## $titel $version" NEUERUNGEN.md || { echo "::error::„## $titel $version“ fehlt in NEUERUNGEN.md"; exit 1; }
-          done
-          # bis zur nächsten älteren Version
-          awk -v kopf="## Neu in $version" '$0 == kopf { an = 1; print; next } an && /^## Neu in / { exit } an' NEUERUNGEN.md > "$RUNNER_TEMP/text.md"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/text.md"
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file neuerungen.md
+
+  aufraeumen:
+    needs: [version, release]
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    uses: ./.github/workflows/rust-aufraeumen.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}

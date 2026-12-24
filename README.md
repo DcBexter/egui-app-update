@@ -27,10 +27,10 @@ Auch das Windows-Setup, die Linux-Pakete und der [Ablauf vom Prüfen bis zum Rel
 
 ## So geht’s
 
-1. In der `Cargo.toml` des Programms eintragen, mit festem Tag und den gewünschten Features:
+1. In der `Cargo.toml` des Programms eintragen, mit dem Tag der [neuesten Version](../../releases/latest) und den gewünschten Features:
 
    ```toml
-   rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.4.4", features = ["look", "update"] }
+   rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "vX.Y.Z", features = ["look", "update"] }
    ```
 
 2. Den Baustein verwenden, zum Beispiel `use rust_bausteine::update::Updater;`. Wie das geht, steht in der verlinkten Anleitung.

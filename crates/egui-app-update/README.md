@@ -12,7 +12,7 @@ Updates, Zurückrollen und Über-Fenster für Programme mit egui, für alle Prog
 Mit festem Tag, damit ein Fehler hier nicht alle Programme zugleich trifft:
 
 ```toml
-rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.2.0", features = ["update"] }
+rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "vX.Y.Z", features = ["update"] }
 ```
 
 ```rust

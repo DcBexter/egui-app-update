@@ -1,5 +1,5 @@
 """python ablauf/test_neuerungen.py"""
-from neuerungen import for_people, from_libraries, libraries, number, section
+from neuerungen import compose, for_people, from_libraries, libraries, number, section
 
 
 def lock(**tags):
@@ -27,4 +27,10 @@ assert from_libraries("2.0.1", old, new, lambda name: [technical]) == plain
 assert for_people("Text\n- **Updates:** laden\n  in Ruhe\n- egui 0.39\n- Spezielle Ordner") == ["- **Updates:** laden\n  in Ruhe", "- Spezielle Ordner"]
 assert from_libraries("2.0.1", old, old, lambda name: releases) is None
 assert from_libraries("2.0.1", new, old, lambda name: releases) is None
+# Texte der PRs zuerst, dann die Bibliothek, Doppeltes einmal, Technisches für sich
+own = ["## Neu\n\n- **B:** eigen\n- **A:** de0.1.11\n\n## New\n\n- own\n", "## Für Entwickler\n\n- `x` ist weg\n"]
+assert compose("2.1.0", own[:1], {}, {}, None) == "## Neu in 2.1.0\n\n- **B:** eigen\n- **A:** de0.1.11\n\n## New in 2.1.0\n\n- own\n\n"
+assert compose("2.1.0", own, old, new, lambda name: releases[1:2]).split("\n\n") == [
+    "## Neu in 2.1.0", "- **B:** eigen\n- **A:** de0.1.11", "## New in 2.1.0", "- own\n- en0.1.11", "## Für Entwickler", "- `x` ist weg", ""]
+assert compose("2.0.1", own[1:], {}, {}, None).startswith(plain)
 print("ok")

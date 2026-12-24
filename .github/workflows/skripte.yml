@@ -18,5 +18,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # ein PR im Vergleich zu main
+      - name: Titel und Neuerungen
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMMER: ${{ github.event.pull_request.number }}
+          BOT: ${{ github.event.pull_request.user.type == 'Bot' && '--bot' || '' }}
+        # der Titel von jetzt: So genügt es, ihn zu ändern und die Prüfung zu wiederholen
+        run: |
+          # shellcheck disable=SC2086 # leer oder ein Schalter
+          python3 ablauf/version.py pruefen "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMMER" --jq .title)" HEAD^1 $BOT
       - run: python3 ablauf/test_neuerungen.py
+      - run: python3 ablauf/test_version.py
       - run: shellcheck ablauf/*.sh

@@ -60,7 +60,7 @@ impl Updater {
     pub fn start(&mut self, ctx: &egui::Context, settings: &Settings) {
         let program = self.program;
         core::clean_up(&program);
-        if !settings.off && core::is_due(settings.last, core::now()) {
+        if !settings.off && !self.is_build_of_ones_own() && core::is_due(settings.last, core::now()) {
             self.unseen = background(ctx, move || Answer::Looked(core::find_newer_version(&program)));
         }
     }
@@ -77,7 +77,13 @@ impl Updater {
 
     /// The newer version found last. [`Updater::button`] shows it.
     pub fn newer<'a>(&self, settings: &'a Settings) -> Option<&'a str> {
-        Some(settings.found.as_str()).filter(|version| core::is_newer(version, self.program.version))
+        Some(settings.found.as_str())
+            .filter(|version| !self.is_build_of_ones_own() && core::is_newer(version, self.program.version))
+    }
+
+    /// The number comes in when a release is built. Without one every version would be newer.
+    fn is_build_of_ones_own(&self) -> bool {
+        self.program.version.starts_with("0.0.")
     }
 
     pub fn open_newer(&mut self) {
@@ -460,6 +466,13 @@ mod tests {
     fn click(rig: &mut Harness<State>, label: &str) {
         rig.get_by_label(label).click();
         rig.run_steps(2);
+    }
+
+    #[test]
+    fn a_build_of_ones_own_has_nothing_newer() {
+        let settings = Settings { found: "9.9.9".into(), ..Default::default() };
+        assert_eq!(Updater::new(PROGRAM).newer(&settings), Some("9.9.9"));
+        assert_eq!(Updater::new(Program { version: "0.0.0", ..PROGRAM }).newer(&settings), None);
     }
 
     #[test]
