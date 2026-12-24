@@ -53,6 +53,7 @@ with tempfile.TemporaryDirectory() as folder:
     git("init", "-q")
     commit("feat: Anfang", erste=good)
     assert (last_tag(), upcoming(), list(new_texts(None))) == (None, "0.1.0", ["neuerungen/erste.md"])
+    main("aktuell")
     git("tag", "v0.9.0")
     commit("docs: x")
     assert (upcoming(), new_texts("v0.9.0")) == (None, {})
@@ -62,6 +63,15 @@ with tempfile.TemporaryDirectory() as folder:
     # nach dem Release kam schon Neues, und jemand hat an einem alten Text weitergeschrieben
     commit("feat: später", neu=good, größe=good)
     assert (last_tag(), upcoming(), sorted(new_texts("v0.10.0"))) == ("v0.10.0", "0.11.0", ["neuerungen/größe.md", "neuerungen/neu.md"])
+    main("aktuell")
+    # ein alter Lauf, wiederholt nach der neueren Version
+    git("checkout", "-q", "v0.9.0")
+    try:
+        main("aktuell")
+        raise AssertionError("v0.9.0 gilt als aktuell")
+    except SystemExit as problem:
+        assert "v0.10.0" in problem.code
+    git("checkout", "-q", "-")
     pathlib.Path("NEUERUNGEN.md").write_text("## Neu in 0.9.0\n\n- alt\n", "utf-8", newline="\n")
     for _ in range(2):  # ein wiederholter Job schreibt nichts doppelt
         tidy("0.10.0", "## Neu in 0.10.0\n\n- c\n\n")

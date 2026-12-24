@@ -63,6 +63,7 @@ jobs:
           tag=""
           if [ "$VEROEFFENTLICHEN" = true ]; then
             if [ "$GITHUB_REF_NAME" != "$MAIN" ]; then echo "::error::Veröffentlicht wird nur $MAIN"; exit 1; fi
+            python3 .gemeinsam/ablauf/version.py aktuell
             if [ -z "$version" ]; then echo "::error::Seit der letzten Version kam kein feat, fix oder perf dazu"; exit 1; fi
             tag=v$version
           fi
