@@ -30,6 +30,13 @@ pub struct Progress {
     pub stop: AtomicBool,
 }
 
+impl Progress {
+    pub fn is_loaded(&self) -> bool {
+        let size = self.size.load(Relaxed);
+        size > 0 && self.loaded.load(Relaxed) >= size
+    }
+}
+
 /// How this program got here.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {

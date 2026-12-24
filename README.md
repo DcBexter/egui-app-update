@@ -33,7 +33,7 @@ match updater.show(&ctx, logo, &mut conf.update) {
 }
 ```
 
-`open_about`, `look`, `list_versions` und `open_newer` gehören an Menüpunkte und Knöpfe. Solange `is_open` gilt, sind Tasten nicht für das Programm. Alle Felder von `Program` sind in [src/lib.rs](src/lib.rs) beschrieben.
+`open_about`, `look`, `list_versions` und `open_newer` gehören an Menüpunkte und Knöpfe. Solange `is_open` gilt, sind Tasten nicht für das Programm. Schließt sich das Fenster nach einem Update, gilt `replaced`: Dann nicht mehr nachfragen. Alle Felder von `Program` sind in [src/lib.rs](src/lib.rs) beschrieben.
 
 **Texte:** `translate` bekommt die englischen Texte aus `TEXTS`. Dort steht auch die deutsche Fassung:
 

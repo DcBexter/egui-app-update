@@ -40,6 +40,7 @@ pub struct Updater {
     unseen: Option<Receiver<Answer>>,
     job: Option<Receiver<Answer>>,
     progress: Arc<Progress>,
+    replaced: bool,
 }
 
 /// Works beside the window.
@@ -54,7 +55,7 @@ fn background(ctx: &egui::Context, work: impl FnOnce() -> Answer + Send + 'stati
 
 impl Updater {
     pub fn new(program: Program) -> Self {
-        Self { program, window: None, unseen: None, job: None, progress: Arc::default() }
+        Self { program, window: None, unseen: None, job: None, progress: Arc::default(), replaced: false }
     }
 
     /// Once after the start: removes what an update left and looks for a newer version when it is time.
@@ -88,6 +89,11 @@ impl Updater {
     /// While a window is open, keys are not for the program.
     pub fn is_open(&self) -> bool {
         self.window.is_some()
+    }
+
+    /// The new version runs and this one is closing: nothing is left to ask or to save.
+    pub fn replaced(&self) -> bool {
+        self.replaced
     }
 
     fn run(
@@ -157,7 +163,10 @@ impl Updater {
             }
             Answer::Versions(Ok(versions)) => self.window = Some(Window::Versions(versions)),
             // the window stays as it is until it is gone
-            Answer::Installed(Ok(())) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Answer::Installed(Ok(())) => {
+                self.replaced = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             // cancelled
             Answer::Installed(Err(error)) if error.is_empty() => self.window = None,
             Answer::Looked(Err(error)) | Answer::Versions(Err(error)) | Answer::Installed(Err(error)) => {
@@ -171,6 +180,10 @@ impl Updater {
     /// the window about the program.
     pub fn show(&mut self, ctx: &egui::Context, logo: egui::TextureId, settings: &mut Settings) -> Option<Event> {
         let mut event = self.take_answer(ctx, settings);
+        // between the download and the start of the new version there may be no program for a moment
+        if self.job.is_some() && self.progress.is_loaded() && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         let Some(window) = self.window.take() else { return event };
         let (program, mut stay) = (self.program, true);
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(20);
@@ -314,7 +327,7 @@ fn newer(program: &Program, ui: &mut egui::Ui, settings: &Settings, event: &mut 
 /// How far the download is. After it there is no way back until the new version runs.
 fn downloading(program: &Program, ui: &mut egui::Ui, progress: &Progress) {
     let (loaded, size) = (progress.loaded.load(Relaxed), progress.size.load(Relaxed));
-    if loaded < size {
+    if size > 0 && !progress.is_loaded() {
         let text = format!("{} / {} MB", loaded >> 20, size >> 20);
         ui.add(egui::ProgressBar::new(loaded as f32 / size as f32).text(text));
         if button(ui, &program.text("Cancel", &[])) {
@@ -354,6 +367,8 @@ fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut 
 /// Shows the text of a release.
 // ponytail: headings, lists and bold only; nothing else is in the news
 fn show_notes(ui: &mut egui::Ui, text: &str) {
+    // or every line of a list is as high as a button
+    ui.spacing_mut().interact_size.y = 0.0;
     let paragraph = |ui: &mut egui::Ui, line: &str| {
         let mut job = egui::text::LayoutJob::default();
         // every other part stands between two **
@@ -518,6 +533,6 @@ mod tests {
         assert!(progress.stop.load(Relaxed) && is_open(&rig));
         tx.send(Answer::Installed(Err(String::new()))).unwrap();
         rig.run_steps(1);
-        assert!(!is_open(&rig));
+        assert!(!is_open(&rig) && !rig.state().updater.as_ref().unwrap().replaced());
     }
 }
