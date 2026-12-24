@@ -120,8 +120,6 @@ def main(what, *args):
     elif what == "pruefen":
         title, base = args[:2]
         bot = "--bot" in args
-        if not any(map(placeholder, (git("show", f"{base}:Cargo.toml"), pathlib.Path("Cargo.toml").read_text("utf-8")))):
-            return  # die Nummer wird hier noch von Hand vergeben
         if problem := complaint(title, new_texts(base), bot) or (None if bot else by_hand(base)):
             sys.exit(f"::error::{problem}")
     elif what == "aufraeumen":

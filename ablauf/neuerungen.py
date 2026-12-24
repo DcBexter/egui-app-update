@@ -1,9 +1,6 @@
 """Schreibt die Neuerungen einer Version, wie das Update-Fenster sie liest: „## Neu in X“ und „## New in X“.
-Vergibt der Ablauf die Nummer, kommen sie aus den Dateien in neuerungen, die seit dem letzten Tag dazukamen, und aus den
-Releases der eigenen Bibliotheken.
-Nummer von Hand: Stehen sie in packaging/neuerungen.md, gelten sie. Sonst muss sich seit dem letzten Release eine eigene Bibliothek
-geändert haben, dann kommt der Text aus deren Releases, ohne Technisches: Ihn lesen Menschen, die das Programm nur
-benutzen. Ist beides nicht so, bricht es ab.
+Sie kommen aus den Dateien in neuerungen, die seit dem letzten Tag dazukamen, und aus den Releases der eigenen
+Bibliotheken, dort ohne Technisches: Den Text lesen Menschen, die das Programm nur benutzen.
 Aufruf im Ordner des Programms: python neuerungen.py <Version> <Ziel>, braucht gh und GITHUB_REPOSITORY."""
 import json, os, pathlib, re, subprocess, sys
 
@@ -62,20 +59,9 @@ def compose(version, texts, before, now, releases):
     return text
 
 
-def from_libraries(version, before, now, releases):
-    """Nur was die eigenen Bibliotheken bringen, None: Es hat sich keine geändert"""
-    if not any(repo in before and number(before[repo]) < number(tag) for repo, tag in now.items()):
-        return None
-    return compose(version, [], before, now, releases)
-
-
-def gh(*args):
-    return subprocess.check_output(["gh", "api", *args], encoding="utf-8")
-
-
 def releases_of(owner):
     """`compose` fragt damit nach den Releases einer Bibliothek, das neueste zuerst"""
-    return lambda name: json.loads(gh(f"repos/{owner}/{name}/releases?per_page=100"))
+    return lambda name: json.loads(subprocess.check_output(["gh", "api", f"repos/{owner}/{name}/releases?per_page=100"], encoding="utf-8"))
 
 
 def collected(version):
@@ -85,23 +71,8 @@ def collected(version):
     return compose(version, list(number_of.new_texts(tag).values()), before, now, releases_of(owner))
 
 
-def by_hand(version):
-    text = pathlib.Path("packaging/neuerungen.md").read_text("utf-8")
-    if f"## {HEADINGS['de']} {version}" not in text.splitlines():
-        repo = os.environ["GITHUB_REPOSITORY"]
-        owner = repo.split("/")[0]
-        last = json.loads(gh(f"repos/{repo}/releases/latest"))["tag_name"]
-        before = gh("-H", "Accept: application/vnd.github.raw", f"repos/{repo}/contents/Cargo.lock?ref={last}")
-        text = from_libraries(version, libraries(before, owner), libraries(pathlib.Path("Cargo.lock").read_text("utf-8"), owner),
-                              releases_of(owner))
-        if not text:
-            sys.exit(f"::error::Neuerungen für {version} fehlen in packaging/neuerungen.md, und seit {last} hat sich keine eigene Bibliothek geändert")
-    return text
-
-
 def main(version, target):
-    numbered = number_of.placeholder(pathlib.Path("Cargo.toml").read_text("utf-8"))
-    pathlib.Path(target).write_text(collected(version) if numbered else by_hand(version), "utf-8", newline="\n")
+    pathlib.Path(target).write_text(collected(version), "utf-8", newline="\n")
 
 
 if __name__ == "__main__":

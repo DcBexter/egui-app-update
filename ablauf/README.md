@@ -5,7 +5,7 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 | Teil | Aufgabe |
 | --- | --- |
 | [`ablauf/pruefen`](pruefen/action.yml) | Format, Clippy und Tests. Eine Action, damit die Pflichtprüfungen auf `main` ihre Namen behalten. |
-| [`rust-vorbereiten.yml`](../.github/workflows/rust-vorbereiten.yml) | Entscheidet, ob zu bauen und zu veröffentlichen ist, und stellt die Neuerungen bereit |
+| [`rust-vorbereiten.yml`](../.github/workflows/rust-vorbereiten.yml) | Bestimmt die nächste Version und stellt die Neuerungen bereit |
 | [`rust-pakete.yml`](../.github/workflows/rust-pakete.yml) | Baut Setup, `.deb`, `.rpm` und `.tar.gz`. Installiert, startet und entfernt jedes, das Setup auch über die letzte Version. |
 | [`rust-release.yml`](../.github/workflows/rust-release.yml) | Veröffentlicht als GitHub-Release, wenn es eine neue Version gibt |
 | [`installer/basis.iss`](../installer/basis.iss) | Der gemeinsame Teil des Setups. `packaging/windows.iss` im Programm bindet ihn ein. |
