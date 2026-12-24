@@ -1,0 +1,540 @@
+//! The windows: a newer version with what is new in it, all versions, and the one about the program.
+use crate::core::{self, Found, Progress, Release};
+use crate::{Program, Settings};
+use egui::{Color32, RichText, vec2};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+/// The blue of the button that does what the window is for.
+const BLUE: Color32 = Color32::from_rgb(0, 103, 192);
+
+/// What the program has to do.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// The settings have changed.
+    Save,
+    /// This version is wanted. The program saves what is open and its settings, then calls [`Updater::install`].
+    Install(String),
+}
+
+enum Window {
+    About,
+    Newer,
+    Versions(Vec<Release>),
+    Message(String, String),
+    /// what is going on; it stays until the answer is there
+    Busy(String),
+}
+
+enum Answer {
+    Looked(Result<Found, String>),
+    Versions(Result<Vec<Release>, String>),
+    Installed(Result<(), String>),
+}
+
+pub struct Updater {
+    program: Program,
+    window: Option<Window>,
+    /// the look at start, which nobody sees
+    unseen: Option<Receiver<Answer>>,
+    job: Option<Receiver<Answer>>,
+    progress: Arc<Progress>,
+    replaced: bool,
+}
+
+/// Works beside the window.
+fn background(ctx: &egui::Context, work: impl FnOnce() -> Answer + Send + 'static) -> Option<Receiver<Answer>> {
+    let ((tx, rx), ctx) = (channel(), ctx.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        ctx.request_repaint();
+    });
+    Some(rx)
+}
+
+impl Updater {
+    pub fn new(program: Program) -> Self {
+        Self { program, window: None, unseen: None, job: None, progress: Arc::default(), replaced: false }
+    }
+
+    /// Once after the start: removes what an update left and looks for a newer version when it is time.
+    pub fn start(&mut self, ctx: &egui::Context, settings: &Settings) {
+        let program = self.program;
+        core::clean_up(&program);
+        if !settings.off && core::is_due(settings.last, core::now()) {
+            self.unseen = background(ctx, move || Answer::Looked(core::find_newer_version(&program)));
+        }
+    }
+
+    /// The newer version found last, for a button in the menu bar that calls [`Updater::open_newer`].
+    pub fn newer<'a>(&self, settings: &'a Settings) -> Option<&'a str> {
+        Some(settings.found.as_str()).filter(|version| core::is_newer(version, self.program.version))
+    }
+
+    pub fn open_newer(&mut self) {
+        self.open(Window::Newer);
+    }
+
+    pub fn open_about(&mut self) {
+        self.open(Window::About);
+    }
+
+    fn open(&mut self, window: Window) {
+        if self.job.is_none() {
+            self.window = Some(window);
+        }
+    }
+
+    /// While a window is open, keys are not for the program.
+    pub fn is_open(&self) -> bool {
+        self.window.is_some()
+    }
+
+    /// The new version runs and this one is closing: nothing is left to ask or to save.
+    pub fn replaced(&self) -> bool {
+        self.replaced
+    }
+
+    fn run(
+        &mut self,
+        ctx: &egui::Context,
+        title: String,
+        work: impl FnOnce(&Program, &Progress) -> Answer + Send + 'static,
+    ) {
+        if self.job.is_none() {
+            let (program, progress) = (self.program, Arc::<Progress>::default());
+            self.progress = progress.clone();
+            self.job = background(ctx, move || work(&program, &progress));
+            self.window = Some(Window::Busy(title));
+        }
+    }
+
+    /// Looks for a newer version now and tells what it found.
+    pub fn look(&mut self, ctx: &egui::Context) {
+        let title = self.program.text("Looking for updates", &[]);
+        self.run(ctx, title, |program, _| Answer::Looked(core::find_newer_version(program)));
+    }
+
+    /// Loads all versions and offers them.
+    pub fn list_versions(&mut self, ctx: &egui::Context) {
+        let title = self.program.text("Loading the versions", &[]);
+        self.run(ctx, title, |program, _| Answer::Versions(core::all_versions(program)));
+    }
+
+    /// Installs this version, starts it and closes the window of this one.
+    pub fn install(&mut self, ctx: &egui::Context, version: String) {
+        let title = self.program.text("Installing version {}", &[&version]);
+        let work = move |program: &Program, progress: &Progress| {
+            Answer::Installed(core::install_with(program, &version, progress))
+        };
+        self.run(ctx, title, work);
+    }
+
+    fn take_answer(&mut self, ctx: &egui::Context, settings: &mut Settings) -> Option<Event> {
+        let mut event = None;
+        let mut note = |found: Found| {
+            settings.last = core::now();
+            (settings.found, settings.notes) = found.unwrap_or_default();
+            event = Some(Event::Save);
+        };
+        if let Some(answer) = self.unseen.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.unseen = None;
+            // without the internet the start must not begin with an error
+            if let Answer::Looked(Ok(found)) = answer {
+                note(found);
+            }
+        }
+        let answer = match self.job.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => return event,
+            Some(Ok(answer)) => answer,
+            Some(Err(TryRecvError::Disconnected)) => Answer::Installed(Err("panic".into())),
+        };
+        self.job = None;
+        match answer {
+            Answer::Looked(Ok(found)) => {
+                if found.is_some() {
+                    self.window = Some(Window::Newer);
+                } else {
+                    let text = self.program.text("Version {} is the newest one.", &[self.program.version]);
+                    self.window = Some(Window::Message(self.program.text("Up to date", &[]), text));
+                }
+                note(found);
+            }
+            Answer::Versions(Ok(versions)) => self.window = Some(Window::Versions(versions)),
+            // the window stays as it is until it is gone
+            Answer::Installed(Ok(())) => {
+                self.replaced = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            // cancelled
+            Answer::Installed(Err(error)) if error.is_empty() => self.window = None,
+            Answer::Looked(Err(error)) | Answer::Versions(Err(error)) | Answer::Installed(Err(error)) => {
+                self.window = Some(Window::Message(self.program.text("That did not work", &[]), error));
+            }
+        }
+        event
+    }
+
+    /// Every frame, after the rest of the program: takes in what was found and draws the open window. `logo` stands in
+    /// the window about the program.
+    pub fn show(&mut self, ctx: &egui::Context, logo: egui::TextureId, settings: &mut Settings) -> Option<Event> {
+        let mut event = self.take_answer(ctx, settings);
+        // between the download and the start of the new version there may be no program for a moment
+        if self.job.is_some() && self.progress.is_loaded() && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let Some(window) = self.window.take() else { return event };
+        let (program, mut stay) = (self.program, true);
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(20);
+        let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(frame);
+        let response = modal.show(ctx, |ui| {
+            let space = ctx.content_rect().size() - vec2(80.0, 80.0);
+            // room for the same text where the program writes larger than egui does by itself
+            let larger = (egui::TextStyle::Body.resolve(ui.style()).size / 13.0).max(1.0);
+            ui.set_width(space.x.min(460.0 * larger));
+            // in a small window everything can still be reached; by itself egui takes 400 at most
+            let height = space.y.max(100.0);
+            ui.set_max_height(height);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| match &window {
+                Window::About => stay = self.about(ui, logo, settings, &mut event),
+                Window::Newer => stay = newer(&program, ui, settings, &mut event),
+                Window::Versions(versions) => stay = list(&program, ui, versions, &mut event),
+                Window::Message(title, text) => {
+                    ui.heading(title);
+                    ui.label(text);
+                    ui.add_space(8.0);
+                    stay = !main_button(ui, &program.text("OK", &[])) && !enter(ui);
+                }
+                Window::Busy(title) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(title);
+                    });
+                    downloading(&program, ui, &self.progress);
+                }
+            });
+        });
+        if let Some(Event::Install(_)) = event {
+            // the version started next looks at once: what was found counts from this one
+            settings.last = 0;
+        }
+        let busy = matches!(window, Window::Busy(_));
+        // a button may have opened the next one
+        if self.window.is_none() && (busy || (stay && !response.should_close())) {
+            self.window = Some(window);
+        }
+        event
+    }
+
+    fn about(
+        &mut self,
+        ui: &mut egui::Ui,
+        logo: egui::TextureId,
+        settings: &mut Settings,
+        event: &mut Option<Event>,
+    ) -> bool {
+        let program = self.program;
+        let Program { name, version, repo, .. } = program;
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::new((logo, vec2(64.0, 64.0))).alt_text(name));
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(name).size(25.0).strong());
+                ui.label(program.text("Version {}", &[version]));
+            });
+        });
+        ui.add_space(6.0);
+        ui.label((program.translate)(program.about));
+        ui.add_space(4.0);
+        egui::Grid::new("about").num_columns(2).spacing([20.0, 6.0]).show(ui, |ui| {
+            for (what, text, url) in [
+                (program.text("Made by", &[]), "DcBexter".into(), "https://github.com/DcBexter".into()),
+                (program.text("Source code", &[]), repo.into(), repo.into()),
+                (program.text("Report a bug", &[]), program.text("On GitHub", &[]), format!("{repo}/issues")),
+                (
+                    program.text("Libraries", &[]),
+                    program.text("Download the licence texts", &[]),
+                    format!("{repo}/releases/download/v{version}/{}", program.licences),
+                ),
+            ] {
+                ui.label(what);
+                ui.hyperlink_to(text, url);
+                ui.end_row();
+            }
+            ui.label(program.text("Licence", &[]));
+            ui.label("MIT, Open Source");
+            ui.end_row();
+        });
+        ui.add_space(4.0);
+        ui.label(
+            program.text("Everyone may use, change and pass on the program free of charge. There is no warranty.", &[]),
+        );
+        ui.collapsing(program.text("Show the licence text", &[]), |ui| {
+            let area = egui::ScrollArea::vertical().id_salt("licence").max_height(180.0);
+            area.show(ui, |ui| ui.label(program.licence));
+        });
+        let mut looks = !settings.off;
+        if ui.checkbox(&mut looks, program.text("Look for updates at start (every 6 hours at most)", &[])).changed() {
+            settings.off = !looks;
+            *event = Some(Event::Save);
+        }
+        ui.add_space(8.0);
+        let mut stay = !enter(ui);
+        ui.horizontal(|ui| {
+            stay &= !main_button(ui, &program.text("Close", &[]));
+            if button(ui, &program.text("Look for updates", &[])) {
+                self.look(ui.ctx());
+            }
+            if button(ui, &program.text("Another version …", &[])) {
+                self.list_versions(ui.ctx());
+            }
+        });
+        stay
+    }
+}
+
+fn newer(program: &Program, ui: &mut egui::Ui, settings: &Settings, event: &mut Option<Event>) -> bool {
+    ui.heading(program.text("Version {} is here", &[&settings.found]));
+    ui.label(program.text("Installed is version {}.", &[program.version]));
+    ui.label(
+        program.text("The program loads the new version and then starts again by itself. All settings are kept.", &[]),
+    );
+    if !settings.notes.is_empty() {
+        ui.add_space(8.0);
+        egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(6).inner_margin(12).show(ui, |ui| {
+            // in a small window the buttons below have to stay in sight
+            let height = (ui.ctx().content_rect().height() - 340.0).clamp(80.0, 300.0);
+            let area = egui::ScrollArea::vertical().id_salt("news").max_height(height).auto_shrink([false, true]);
+            area.show(ui, |ui| show_notes(ui, &settings.notes));
+        });
+    }
+    ui.add_space(10.0);
+    let mut stay = true;
+    ui.horizontal(|ui| {
+        if main_button(ui, &program.text("Install now", &[])) {
+            *event = Some(Event::Install(settings.found.clone()));
+            stay = false;
+        }
+        stay &= !button(ui, &program.text("Later", &[]));
+        // the release had no text, or an older version of the program found it without loading that
+        if settings.notes.is_empty() && button(ui, &program.text("What is new?", &[])) {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{}/releases", program.repo)));
+        }
+    });
+    stay
+}
+
+/// How far the download is. After it there is no way back until the new version runs.
+fn downloading(program: &Program, ui: &mut egui::Ui, progress: &Progress) {
+    let (loaded, size) = (progress.loaded.load(Relaxed), progress.size.load(Relaxed));
+    if size > 0 && !progress.is_loaded() {
+        let text = format!("{} / {} MB", loaded >> 20, size >> 20);
+        ui.add(egui::ProgressBar::new(loaded as f32 / size as f32).text(text));
+        if button(ui, &program.text("Cancel", &[])) {
+            progress.stop.store(true, Relaxed);
+        }
+    }
+}
+
+/// All versions, to go back to an older one.
+fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut Option<Event>) -> bool {
+    let mut stay = true;
+    ui.heading(program.text("Install another version", &[]));
+    ui.label(
+        program
+            .text("If a new version causes trouble, an earlier one can be installed here. All settings are kept.", &[]),
+    );
+    ui.add_space(6.0);
+    egui::ScrollArea::vertical().id_salt("versions").max_height(320.0).show(ui, |ui| {
+        egui::Grid::new("versions").num_columns(3).striped(true).spacing([32.0, 8.0]).show(ui, |ui| {
+            for release in versions {
+                ui.strong(&release.version);
+                ui.label(&release.date);
+                if release.version == program.version {
+                    ui.label(program.text("is installed", &[]));
+                } else if button(ui, &program.text("Install", &[])) {
+                    *event = Some(Event::Install(release.version.clone()));
+                    stay = false;
+                }
+                ui.end_row();
+            }
+        });
+    });
+    ui.add_space(10.0);
+    stay && !main_button(ui, &program.text("Cancel", &[]))
+}
+
+/// Shows the text of a release.
+// ponytail: headings, lists and bold only; nothing else is in the news
+fn show_notes(ui: &mut egui::Ui, text: &str) {
+    // or every line of a list is as high as a button
+    ui.spacing_mut().interact_size.y = 0.0;
+    let paragraph = |ui: &mut egui::Ui, line: &str| {
+        let mut job = egui::text::LayoutJob::default();
+        // every other part stands between two **
+        for (index, part) in line.replace('`', "").split("**").enumerate() {
+            let part = if index % 2 == 1 { RichText::new(part).strong() } else { RichText::new(part) };
+            part.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::BOTTOM);
+        }
+        ui.add(egui::Label::new(job).wrap());
+    };
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line.starts_with('#') {
+            ui.add_space(4.0);
+            ui.label(RichText::new(line.trim_start_matches('#').trim()).strong().size(16.0));
+        } else if let Some(point) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            ui.horizontal_top(|ui| {
+                ui.label("•");
+                paragraph(ui, point);
+            });
+        } else {
+            paragraph(ui, line);
+        }
+    }
+}
+
+/// Enter, unless it presses the button that has the focus.
+fn enter(ui: &egui::Ui) -> bool {
+    ui.input(|input| input.key_pressed(egui::Key::Enter)) && ui.memory(|memory| memory.focused().is_none())
+}
+
+fn main_button(ui: &mut egui::Ui, text: &str) -> bool {
+    let text = RichText::new(text).color(Color32::WHITE);
+    let button = egui::Button::new(text).fill(BLUE).min_size(vec2(96.0, 28.0));
+    // in a row of its own the text stays in the middle
+    ui.horizontal(|ui| ui.add(button).clicked()).inner
+}
+
+fn button(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.add(egui::Button::new(text).min_size(vec2(80.0, 28.0))).clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::PROGRAM;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[derive(Default)]
+    struct State {
+        updater: Option<Updater>,
+        settings: Settings,
+        events: Vec<Event>,
+    }
+
+    /// The window without a screen; nothing here goes to the internet.
+    fn rig(open: impl FnOnce(&mut Updater), settings: Settings) -> Harness<'static, State> {
+        let mut updater = Updater::new(PROGRAM);
+        open(&mut updater);
+        let draw = |ui: &mut egui::Ui, state: &mut State| {
+            let updater = state.updater.as_mut().unwrap();
+            state.events.extend(updater.show(ui.ctx(), Default::default(), &mut state.settings));
+        };
+        let state = State { updater: Some(updater), settings, events: Vec::new() };
+        Harness::builder().with_size([700.0, 600.0]).build_ui_state(draw, state)
+    }
+
+    fn is_open(rig: &Harness<State>) -> bool {
+        rig.state().updater.as_ref().unwrap().is_open()
+    }
+
+    fn click(rig: &mut Harness<State>, label: &str) {
+        rig.get_by_label(label).click();
+        rig.run_steps(2);
+    }
+
+    #[test]
+    fn a_newer_version_shows_its_news() {
+        let found =
+            |notes: &str| Settings { last: 5, found: "1.2.0".into(), notes: notes.into(), ..Default::default() };
+        let mut with_news = rig(Updater::open_newer, found("## Neu in 1.2.0\n- **Schneller:** viel"));
+        assert_eq!(with_news.state().updater.as_ref().unwrap().newer(&found("")), Some("1.2.0"));
+        for text in ["Version 1.2.0 ist da", "Neu in 1.2.0", "Schneller: viel"] {
+            with_news.get_by_label(text);
+        }
+        assert!(with_news.query_by_label("Was ist neu?").is_none());
+        click(&mut with_news, "Jetzt installieren");
+        assert_eq!(with_news.state().events, [Event::Install("1.2.0".into())]);
+        assert_eq!(with_news.state().settings.last, 0);
+        assert!(!is_open(&with_news));
+        let mut without = rig(Updater::open_newer, found(""));
+        without.get_by_label("Was ist neu?");
+        click(&mut without, "Später");
+        assert!(!is_open(&without) && without.state().events.is_empty());
+    }
+
+    #[test]
+    fn going_back_to_an_older_version() {
+        let release = |version: &str| Release { version: version.into(), date: "02.01.2027".into() };
+        let versions = vec![release("1.1.0"), release("1.0.0")];
+        let mut rig = rig(|updater| updater.window = Some(Window::Versions(versions)), Settings::default());
+        rig.get_by_label("ist installiert");
+        click(&mut rig, "Installieren");
+        assert_eq!(rig.state().events, [Event::Install("1.0.0".into())]);
+    }
+
+    #[test]
+    fn about_the_program() {
+        let mut rig = rig(Updater::open_about, Settings::default());
+        for text in ["Version 1.1.0", "Does something.", "https://github.com/DcBexter/my-tool"] {
+            rig.get_by_label(text);
+        }
+        click(&mut rig, "Beim Start nach Updates suchen (höchstens alle 6 Stunden)");
+        assert!(rig.state().settings.off && rig.state().events == [Event::Save]);
+        rig.key_press(egui::Key::Escape);
+        rig.run_steps(2);
+        assert!(!is_open(&rig));
+    }
+
+    #[test]
+    fn answers_from_the_background() {
+        let answer = |answer: Answer| {
+            let (tx, rx) = channel();
+            tx.send(answer).unwrap();
+            let open = |updater: &mut Updater| {
+                updater.window = Some(Window::Busy("…".into()));
+                updater.job = Some(rx);
+            };
+            rig(open, Settings::default())
+        };
+        let found = answer(Answer::Looked(Ok(Some(("1.2.0".into(), "- x".into())))));
+        found.get_by_label("Version 1.2.0 ist da");
+        let Settings { last, found: version, notes, .. } = &found.state().settings;
+        assert!(*last > 0 && version == "1.2.0" && notes == "- x" && found.state().events == [Event::Save]);
+        answer(Answer::Looked(Ok(None))).get_by_label("Version 1.1.0 ist die neueste.");
+        // the look at start opens no window, but what it found is kept
+        let (tx, rx) = channel();
+        tx.send(Answer::Looked(Ok(None))).unwrap();
+        let unseen = rig(|updater| updater.unseen = Some(rx), Settings::default());
+        assert!(!is_open(&unseen) && unseen.state().events == [Event::Save]);
+        let failed = answer(Answer::Installed(Err("kaputt".into())));
+        failed.get_by_label("kaputt");
+        assert!(failed.state().events.is_empty());
+    }
+
+    #[test]
+    fn nothing_closes_the_window_while_it_works() {
+        let (tx, rx) = channel();
+        let open = |updater: &mut Updater| {
+            updater.window = Some(Window::Busy("…".into()));
+            updater.job = Some(rx);
+            updater.open_about();
+        };
+        let mut rig = rig(open, Settings::default());
+        rig.key_press(egui::Key::Escape);
+        rig.run_steps(2);
+        assert!(matches!(rig.state().updater.as_ref().unwrap().window, Some(Window::Busy(_))));
+        // only a download can be cancelled
+        assert!(rig.query_by_label("Abbrechen").is_none());
+        let progress = rig.state().updater.as_ref().unwrap().progress.clone();
+        progress.size.store(9 << 20, Relaxed);
+        rig.run_steps(3);
+        click(&mut rig, "Abbrechen");
+        assert!(progress.stop.load(Relaxed) && is_open(&rig));
+        tx.send(Answer::Installed(Err(String::new()))).unwrap();
+        rig.run_steps(1);
+        assert!(!is_open(&rig) && !rig.state().updater.as_ref().unwrap().replaced());
+    }
+}

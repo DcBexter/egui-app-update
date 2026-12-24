@@ -1,0 +1,52 @@
+# egui-app-update
+
+Updates, Zurückrollen und Über-Fenster für Programme mit egui, für alle Programme von [DcBexter](https://github.com/DcBexter) gleich.
+
+- **Suchen:** beim Start höchstens alle sechs Stunden und von Hand, mit den Neuerungen aller übersprungenen Versionen
+- **Installieren:** Datei aus dem GitHub-Release laden, SHA-256 vergleichen, Programmdatei austauschen oder deb/rpm installieren, neu starten
+- **Zurück:** Startet die neue Version nicht, kommt die vorige von selbst wieder. Jede frühere lässt sich im Fenster „Andere Version installieren“ wählen.
+- **Über-Fenster:** Logo, Version, Links, Lizenz und der Schalter für die Suche beim Start
+
+## Einbinden
+
+Mit festem Tag, damit ein Fehler hier nicht alle Programme zugleich trifft:
+
+```toml
+egui-app-update = { git = "https://github.com/DcBexter/egui-app-update", tag = "v0.1.0" }
+```
+
+```rust
+const PROGRAM: Program = Program { name: "Mein Tool", /* … */ translate: tr };
+
+let mut updater = Updater::new(PROGRAM);
+updater.start(&ctx, &conf.update); // einmal nach dem Start
+
+// in jedem Bild, nach allem anderen
+match updater.show(&ctx, logo, &mut conf.update) {
+    Some(Event::Save) => conf.store(),
+    Some(Event::Install(version)) => {
+        // erst Änderungen sichern, dann:
+        conf.store();
+        updater.install(&ctx, version);
+    }
+    None => {}
+}
+```
+
+`open_about`, `look`, `list_versions` und `open_newer` gehören an Menüpunkte und Knöpfe. Solange `is_open` gilt, sind Tasten nicht für das Programm. Schließt sich das Fenster nach einem Update, gilt `replaced`: Dann nicht mehr nachfragen. Alle Felder von `Program` sind in [src/lib.rs](src/lib.rs) beschrieben.
+
+**Texte:** `translate` bekommt die englischen Texte aus `TEXTS`. Dort steht auch die deutsche Fassung:
+
+```rust
+TEXTS.iter().find(|text| text.0 == english).map_or(english, |text| text.1)
+```
+
+**Zweites Programm:** Liegt eines aus `companions` neben dem Programm, werden beide zusammen getauscht, und beide kommen zurück, wenn es nicht klappt. Ein Programm für das Terminal setzt `terminal` und ruft `find_newer_version`, `install` und `clean_up` selbst auf.
+
+**Mehr als eine Programmdatei:** Ein MSI oder ein ganzer Ordner geht über `special`. Suchen, Laden und Prüfen bleiben gleich, das Einsetzen und Starten übernimmt das Programm.
+
+## Regeln für Releases
+
+- Die Tags heißen `v1.2.3`. Andere, etwa `v1.2.3-beta`, werden nicht als neu angeboten.
+- **Dateinamen nie ändern:** Veröffentlichte Versionen suchen genau danach. `{version}` im Namen steht für die Version.
+- Neuerungen stehen unter `## Neu in 1.2.3` und `## New in 1.2.3`. Ohne diese Überschriften erscheint der ganze Text bis „Herunterladen“ oder „What's Changed“.
