@@ -1,0 +1,41 @@
+# app-settings
+
+Einstellungen finden, laden und speichern, ohne dass dabei etwas verloren geht. Für alle Programme von [DcBexter](https://github.com/DcBexter) gleich, auch für solche ohne Fenster.
+
+- **Beschädigte Datei:** Sie bleibt als `settings.damaged.json` liegen, das Programm beginnt mit einer neuen.
+- **Gesperrte Datei:** Hält sie etwa ein Virenscanner fest, wird es kurz noch einmal versucht. Klappt es nicht, startet das Programm mit Standardwerten, überschreibt die Datei aber nicht. Beim nächsten Start sind die Einstellungen wieder da.
+- **Absturz oder Stromausfall beim Speichern:** Die alte Datei bleibt ganz.
+
+## Einbinden
+
+```toml
+rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.4.1", features = ["settings"] }
+```
+
+```rust
+use rust_bausteine::settings::{self, Problem};
+
+// %APPDATA%\Mein Tool, unter Linux ~/.config/mein-tool
+let file = settings::folder("Mein Tool", "mein-tool").unwrap_or_default().join("settings.json");
+
+let conf: Conf = match settings::load(&file) {
+    Ok(found) => found.unwrap_or_default(), // None beim ersten Start
+    Err(problem) => {
+        // Problem::Damaged { kept } nennt die aufgehobene Datei, Problem::Unreadable den Fehler
+        tell(problem.to_string());
+        Conf::default()
+    }
+};
+
+settings::save(&file, &conf)?;
+```
+
+`write` schreibt andere Inhalte auf dieselbe Weise, zum Beispiel eine eigene Liste oder ein PDF.
+
+## Gut zu wissen
+
+- **Fehler beim Speichern zeigen:** Nach `Problem::Unreadable` lehnt `save` das Überschreiben ab. Wer den Fehler verschluckt, verschweigt, dass nichts gespeichert wird.
+- **Immer derselbe Pfad:** `load` und `save` brauchen ihn gleich geschrieben, sonst greift dieser Schutz nicht.
+- **Zweites Programm:** Wer die Datei eines anderen Programms nur mitliest, nimmt nicht `load`, denn das benennt eine beschädigte Datei um.
+- **Neue Felder:** Mit `#[serde(default)]` an der Struktur lassen sich ältere Dateien weiter laden. Kennt eine ältere Version einen Wert nicht, gilt die Datei dort als beschädigt und wird aufgehoben.
+- **Unter Linux** kann nur die Person selbst die Dateien lesen, auch die von `write`.

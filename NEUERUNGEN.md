@@ -1,3 +1,16 @@
+## Neu in 0.4.1
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.1
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Neues Feature `settings`, im Code `rust_bausteine::settings`: Einstellungen laden und speichern, ohne eine beschädigte oder gesperrte Datei zu überschreiben. Beschreibung in der [Anleitung](https://github.com/DcBexter/rust-bausteine/blob/main/crates/app-settings/README.md).
+- Ablauf: `ablauf/sonar.ps1` prüft ein Programm mit SonarQube auf dem eigenen Rechner. Im Programm bleibt nur der Aufruf.
+
 ## Neu in 0.4.0
 
 - An den Fenstern der Programme ändert sich nichts.

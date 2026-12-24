@@ -159,6 +159,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "app-settings"
+version = "0.4.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -839,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "egui-app-update"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "egui",
  "egui-look",
@@ -853,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "egui-look"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "eframe",
  "egui",
@@ -2502,8 +2511,9 @@ dependencies = [
 
 [[package]]
 name = "rust-bausteine"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
+ "app-settings",
  "egui-app-update",
  "egui-look",
 ]

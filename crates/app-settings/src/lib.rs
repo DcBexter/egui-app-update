@@ -1,0 +1,291 @@
+//! The settings file of a program: where it is, reading it and writing it. What the person had set is never lost: a
+//! damaged file is kept beside the new one, one that cannot be read right now is not written over, and a crash while
+//! saving leaves the old file whole.
+use serde::{Serialize, de::DeserializeOwned};
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::io::{Error, ErrorKind, Result as IoResult, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+/// A virus scanner or another window holds a file only for a moment.
+const TRIES: u32 = 5;
+const PAUSE: Duration = Duration::from_millis(50);
+
+/// Files that are there but were not read: the program goes on with its defaults, which must not replace them.
+static UNREAD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn unread() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    UNREAD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Why there are no settings although there is a file.
+#[derive(Debug)]
+pub enum Problem {
+    /// The content makes no sense to this version. The file has the name `kept` now, the next [`save`] starts a new one.
+    Damaged { kept: PathBuf },
+    /// The file cannot be read, or is damaged and cannot be renamed. [`save`] refuses to replace it until a [`load`]
+    /// works, usually after the next start.
+    Unreadable(Error),
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Problem::Damaged { kept } => write!(f, "the settings were damaged and are now in {}", kept.display()),
+            Problem::Unreadable(error) => write!(f, "the settings cannot be read: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Problem {}
+
+/// The folder for the settings: `%APPDATA%\<windows>`, on Linux `$XDG_CONFIG_HOME/<linux>` or `~/.config/<linux>`.
+/// None when the system names no such place.
+pub fn folder(windows: &str, linux: &str) -> Option<PathBuf> {
+    folder_from(|key| std::env::var_os(key), windows, linux)
+}
+
+fn folder_from(env: impl Fn(&str) -> Option<OsString>, windows: &str, linux: &str) -> Option<PathBuf> {
+    // a relative one would mean another folder with each start
+    let path = |key: &str| env(key).map(PathBuf::from).filter(|path| path.is_absolute());
+    if cfg!(windows) {
+        Some(path("APPDATA")?.join(windows))
+    } else {
+        Some(path("XDG_CONFIG_HOME").or_else(|| Some(path("HOME")?.join(".config")))?.join(linux))
+    }
+}
+
+/// Reads the settings, `Ok(None)` when there are none yet. Whatever comes back, saving afterwards loses nothing.
+pub fn load<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, Problem> {
+    let result = read(file);
+    match result {
+        Err(Problem::Unreadable(_)) => _ = unread().insert(file.into()),
+        _ => _ = unread().remove(file),
+    }
+    result
+}
+
+fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, Problem> {
+    let bytes = match again(|| std::fs::read(file)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Problem::Unreadable(error)),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(settings) => Ok(Some(settings)),
+        Err(_) => {
+            let kept = free_name(file);
+            again(|| std::fs::rename(file, &kept)).map_err(Problem::Unreadable)?;
+            Err(Problem::Damaged { kept })
+        }
+    }
+}
+
+/// `settings.damaged.json`, then `settings.damaged-2.json`: an earlier one may be the one worth keeping.
+fn free_name(file: &Path) -> PathBuf {
+    let ending = file.extension().map(|ending| format!(".{}", ending.display())).unwrap_or_default();
+    let name = |number: u32| match number {
+        1 => file.with_extension(format!("damaged{ending}")),
+        _ => file.with_extension(format!("damaged-{number}{ending}")),
+    };
+    (1..).map(name).find(|path| !path.exists()).expect("there is always one more number")
+}
+
+/// Writes the settings as JSON, see [`write()`].
+pub fn save(file: &Path, settings: &impl Serialize) -> IoResult<()> {
+    write(file, &serde_json::to_vec_pretty(settings)?)
+}
+
+/// Writes a file whole or not at all, by way of a second one beside it. Makes the folder when it is missing. A link
+/// stays a link. On Linux only the person can read the file. Two windows may save at once, the last one wins.
+pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
+    if unread().contains(file) && file.try_exists().unwrap_or(true) {
+        return Err(Error::other("the file could not be read before, so it is not replaced"));
+    }
+    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let folder = file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder)?;
+    let mut part = tempfile::NamedTempFile::new_in(folder)?;
+    part.write_all(bytes)?;
+    // without it a power cut can leave an empty file under the right name
+    part.as_file().sync_all()?;
+    // not `fs::rename`: that keeps the mark of a temporary file, which backups under Windows leave out
+    let mut part = part.into_temp_path();
+    let mut done = part.persist(&file);
+    for _ in 1..TRIES {
+        let Err(failed) = done else { break };
+        std::thread::sleep(PAUSE);
+        part = failed.path;
+        done = part.persist(&file);
+    }
+    done.map_err(|failed| failed.error)
+}
+
+/// Tries again when a file is held by someone else. One that is missing stays missing.
+fn again<T>(mut work: impl FnMut() -> IoResult<T>) -> IoResult<T> {
+    for _ in 1..TRIES {
+        match work() {
+            Err(error) if error.kind() != ErrorKind::NotFound => std::thread::sleep(PAUSE),
+            done => return done,
+        }
+    }
+    work()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    type Numbers = Vec<u32>;
+
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<_> =
+            fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn what_is_saved_comes_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("new").join("settings.json");
+        assert!(matches!(load::<Numbers>(&file), Ok(None)));
+        for numbers in [vec![1, 2], vec![3]] {
+            save(&file, &numbers).unwrap();
+            assert_eq!(load::<Numbers>(&file).unwrap(), Some(numbers));
+        }
+        assert_eq!(names(file.parent().unwrap()), ["settings.json"]);
+    }
+
+    #[test]
+    fn every_damaged_file_is_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        for (text, name) in [("[1, 2", "settings.damaged.json"), ("", "settings.damaged-2.json")] {
+            fs::write(&file, text).unwrap();
+            let Err(Problem::Damaged { kept }) = load::<Numbers>(&file) else { panic!("{text:?} was read") };
+            assert_eq!(kept, folder.path().join(name));
+            save(&file, &[7]).unwrap();
+            assert_eq!(fs::read_to_string(kept).unwrap(), text);
+        }
+        assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![7]));
+    }
+
+    /// A folder in its place cannot be read on any system, not even by the administrator.
+    #[test]
+    fn what_was_not_read_is_not_replaced() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        fs::create_dir(&file).unwrap();
+        assert!(matches!(load::<Numbers>(&file), Err(Problem::Unreadable(_))));
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, "[1]").unwrap();
+        assert!(save(&file, &[7]).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
+        // read after all
+        assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![1]));
+        save(&file, &[7]).unwrap();
+        // gone in the meantime: nothing to protect
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(load::<Numbers>(&file).is_err());
+        fs::remove_dir(&file).unwrap();
+        save(&file, &[8]).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_file_is_not_marked_as_temporary() {
+        use std::os::windows::fs::MetadataExt;
+        const TEMPORARY: u32 = 0x100;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        save(&file, &[1]).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().file_attributes() & TEMPORARY, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_read_and_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        save(&file, &[1]).unwrap();
+        let hold = || {
+            let held = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(PAUSE);
+                drop(held);
+            })
+        };
+        let holder = hold();
+        assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![1]));
+        holder.join().unwrap();
+        let holder = hold();
+        save(&file, &[2]).unwrap();
+        holder.join().unwrap();
+        assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![2]));
+    }
+
+    #[test]
+    fn a_failed_save_leaves_nothing_behind() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        // a folder with something in it cannot be replaced
+        fs::create_dir_all(file.join("full")).unwrap();
+        assert!(save(&file, &[1]).is_err());
+        assert_eq!(names(folder.path()), ["settings.json"]);
+    }
+
+    #[test]
+    fn windows_saving_at_once_never_leave_half_a_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        std::thread::scope(|scope| {
+            for number in 0..4 {
+                let file = &file;
+                scope.spawn(move || (0..10).for_each(|_| save(file, &vec![number; 5000]).unwrap()));
+            }
+        });
+        let numbers = load::<Numbers>(&file).unwrap().unwrap();
+        assert!(numbers.len() == 5000 && numbers.iter().all(|number| *number == numbers[0]));
+        assert_eq!(names(folder.path()), ["settings.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_a_link() {
+        let folder = tempfile::tempdir().unwrap();
+        let (real, link) = (folder.path().join("real.json"), folder.path().join("settings.json"));
+        fs::write(&real, "[1]").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        save(&link, &[2]).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(load::<Numbers>(&real).unwrap(), Some(vec![2]));
+    }
+
+    #[test]
+    fn the_folder_is_the_one_of_the_system() {
+        let root = if cfg!(windows) { r"C:\me" } else { "/me" };
+        let find = |set: &[(&str, &str)]| {
+            let set: Vec<_> = set.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+            folder_from(
+                |key| set.iter().find(|entry| entry.0 == key).map(|entry| entry.1.clone().into()),
+                "My Tool",
+                "my-tool",
+            )
+        };
+        if cfg!(windows) {
+            assert_eq!(find(&[("APPDATA", root)]), Some(Path::new(root).join("My Tool")));
+        } else {
+            assert_eq!(find(&[("HOME", root)]), Some("/me/.config/my-tool".into()));
+            assert_eq!(find(&[("HOME", root), ("XDG_CONFIG_HOME", "/conf")]), Some("/conf/my-tool".into()));
+            // the rules for this variable say that a relative one does not count
+            assert_eq!(find(&[("HOME", root), ("XDG_CONFIG_HOME", "conf")]), Some("/me/.config/my-tool".into()));
+        }
+        assert_eq!(find(&[("APPDATA", "here"), ("HOME", "here")]), None);
+    }
+}
