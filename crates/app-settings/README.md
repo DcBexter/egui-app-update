@@ -9,7 +9,7 @@ Einstellungen finden, laden und speichern, ohne dass dabei etwas verloren geht. 
 ## Einbinden
 
 ```toml
-rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.4.2", features = ["settings"] }
+rust-bausteine = { git = "https://github.com/DcBexter/rust-bausteine", tag = "v0.4.3", features = ["settings"] }
 ```
 
 ```rust
