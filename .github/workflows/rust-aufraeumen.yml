@@ -1,6 +1,7 @@
 # Nimmt nach dem Release die Texte aus „neuerungen“ in NEUERUNGEN.md auf und löscht ihre Dateien.
 # Ist main nicht geschützt, geht das direkt. Sonst über einen PR, der wie jeder andere die Pflichtprüfungen bestehen muss.
 # Dafür in den Einstellungen des Repos unter Actions: „Allow GitHub Actions to create and approve pull requests“.
+# Mit pruefungen: '' entsteht nur der Branch, den PR legt ein Mensch an.
 name: Rust-Aufräumen
 
 on:
@@ -11,7 +12,7 @@ on:
         type: string
         required: true
       pruefungen:
-        description: Workflow mit den Pflichtprüfungen, er muss sich von Hand starten lassen
+        description: Workflow mit den Pflichtprüfungen, er muss sich von Hand starten lassen. Leer, wenn main auch Prüfungen verlangt, die nur ein PR auslöst, etwa „CodeQL“. Dann legt ein Mensch den PR an.
         type: string
         default: ci.yml
 
@@ -62,6 +63,11 @@ jobs:
           if git push origin "HEAD:$MAIN"; then exit; fi
 
           echo "$MAIN ist geschützt, also über einen PR"
+          if [ -z "$PRUEFUNGEN" ]; then
+            git push --force origin "$branch"
+            echo "::notice::Die Neuerungen sind im Branch $branch zusammengeführt. Nach main kommen sie mit: gh pr create --head $branch --title '$titel' --body ''"
+            exit
+          fi
           # GitHub hält die Prüfungen eines PRs von GITHUB_TOKEN an, bis ein Mensch sie freigibt, und sperrt so lange den Merge.
           # Mit [skip ci] entstehen sie gar nicht erst. Von Hand gestartet laufen sie trotzdem und zählen für denselben Commit
           git commit --amend -m "$titel [skip ci]"

@@ -69,7 +69,7 @@ Die Pflichtprüfung (`ablauf/pruefen`) lehnt einen PR ab, wenn die Art im Titel 
        tag: ${{ needs.version.outputs.tag }}
    ```
 
-4. Einstellungen des Repos auf GitHub: Beim Squash gilt der Titel des PRs. Ist `main` geschützt, darf Actions PRs anlegen, und `ci.yml` lässt sich von Hand starten.
+4. Einstellungen des Repos auf GitHub: Beim Squash gilt der Titel des PRs. Ist `main` geschützt, darf Actions PRs anlegen, und `ci.yml` lässt sich von Hand starten. Verlangt `main` auch Prüfungen, die nur ein PR auslöst (etwa „CodeQL“), bekommt `aufraeumen` dazu `pruefungen: ''`. Dann entsteht nur der Branch `neuerungen-<Tag>`, und ein Mensch legt den PR mit dem Befehl an, der am Lauf steht.
 
 ## Was nur ein Programm hat
 
