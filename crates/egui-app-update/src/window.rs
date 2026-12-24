@@ -303,7 +303,7 @@ impl Updater {
         }
         ui.add_space(step::S);
         let mut stay = !enter(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             stay &= !main_button(ui, &program.text("Close", &[]));
             if button(ui, &program.text("Look for updates", &[])) {
                 self.look(ui.ctx());
@@ -456,6 +456,7 @@ mod tests {
     }
     use crate::tests::PROGRAM;
     use egui_kittest::{Harness, kittest::Queryable};
+    use egui_look::Density;
 
     #[derive(Default)]
     struct State {
@@ -553,6 +554,26 @@ mod tests {
         rig.key_press(egui::Key::Escape);
         rig.run_steps(2);
         assert!(!is_open(&rig));
+    }
+
+    #[test]
+    fn a_narrow_window_shows_all_buttons() {
+        let found = Settings { found: "1.2.0".into(), ..Default::default() };
+        for (density, size) in [(Density::Compact, [360.0, 240.0]), (Density::Large, [480.0, 360.0])] {
+            for (open, settings, labels) in [
+                (Updater::open_about as fn(&mut _), Settings::default(), ["Schließen", "Andere Version …"]),
+                (Updater::open_newer, found.clone(), ["Jetzt installieren", "Was ist neu?"]),
+            ] {
+                let mut rig = rig(open, settings);
+                egui_look::set_up(&rig.ctx, density);
+                rig.set_size(size.into());
+                rig.run_steps(3);
+                for label in labels {
+                    let place = rig.get_by_label(label).rect().x_range();
+                    assert!(place.min >= 0.0 && place.max <= size[0], "{density:?}, {label}: {place:?}");
+                }
+            }
+        }
     }
 
     #[test]
