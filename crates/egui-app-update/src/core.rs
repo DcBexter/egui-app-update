@@ -3,7 +3,7 @@
 use crate::{Program, Special};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -384,7 +384,13 @@ fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
 
 fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
     let (new, old) = (with_ending(exe, ".neu"), with_ending(exe, ".alt"));
-    let done = std::fs::write(&new, data).and_then(|()| {
+    let write = || {
+        let mut file = std::fs::File::create(&new)?;
+        file.write_all(data)?;
+        // without it a power cut can leave an empty file under the right name
+        file.sync_all()
+    };
+    let done = write().and_then(|()| {
         // the same rights as before; on Linux running it is one of them
         #[cfg(unix)]
         std::fs::set_permissions(&new, std::fs::metadata(exe)?.permissions())?;
