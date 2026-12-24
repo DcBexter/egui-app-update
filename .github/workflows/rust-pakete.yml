@@ -95,7 +95,6 @@ jobs:
         with:
           # sonst kämen C-Bibliotheken von einem neueren Ubuntu herein, die hier nicht passen
           key: ${{ matrix.os }}
-          # Caches von Tags kann kein anderer Lauf lesen
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # nach dem Cache, dessen Schlüssel sonst mit jeder Version wechselt
       - name: Version eintragen

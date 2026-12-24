@@ -22,7 +22,7 @@ on:
         value: ${{ jobs.version.outputs.version }}
       bauen:
         description: Immer „true“, die release.yml der Programme fragt danach
-        value: 'true'
+        value: ${{ jobs.version.outputs.bauen }}
       tag:
         description: Tag der neuen Version, leer heißt nicht veröffentlichen
         value: ${{ jobs.version.outputs.tag }}
@@ -37,6 +37,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
+      bauen: 'true'
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -10,7 +10,7 @@ on:
         type: string
         required: true
       tag:
-        description: Ausgabe „tag“ von rust-vorbereiten.yml. Fehlt der Tag noch, entsteht er auf diesem Commit.
+        description: Ausgabe „tag“ von rust-vorbereiten.yml. Er entsteht auf diesem Commit.
         type: string
         required: true
 
