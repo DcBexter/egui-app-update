@@ -1,247 +1,412 @@
-//! Tests: they work only in folders of the temp directory, never next to real data.
+//! The tests work only in folders of their own below the temp folder. `FILES_TEST_PLACES` names more folders, on
+//! drives of another kind (FAT32, exFAT, a share), separated as in `PATH`. With `FILES_SYSTEM_TESTS=1` they also use
+//! the real recycle bin and register a cloud folder. The CI sets both.
+
+use std::fs;
+use std::sync::atomic::AtomicUsize;
 
 use super::*;
-use std::sync::atomic::AtomicBool;
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("files-test-{name}-{}", std::process::id()));
+/// A folder of its own, removed at the end: a.log (5 bytes), sub/b.log (3), sub/keep.txt (1), sub/empty/.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch_in(base: &Path) -> Scratch {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let dir = base.join(format!("files-test-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("sub/empty")).unwrap();
     fs::write(dir.join("a.log"), b"12345").unwrap();
     fs::write(dir.join("sub/b.log"), b"123").unwrap();
     fs::write(dir.join("sub/keep.txt"), b"1").unwrap();
-    dir
+    Scratch(dir)
 }
 
-fn no_stop() -> AtomicBool {
-    AtomicBool::new(false)
+fn scratch() -> Scratch {
+    scratch_in(&std::env::temp_dir())
+}
+
+/// The temp folder and the drives of another kind.
+fn places() -> Vec<PathBuf> {
+    let more = std::env::var_os("FILES_TEST_PLACES").unwrap_or_default();
+    let more = std::env::split_paths(&more).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>();
+    std::iter::once(std::env::temp_dir()).chain(more).collect()
+}
+
+fn system_tests() -> bool {
+    std::env::var_os("FILES_SYSTEM_TESTS").is_some_and(|v| v == "1")
+}
+
+static GO: AtomicBool = AtomicBool::new(false);
+
+fn is_log(e: &Entry) -> bool {
+    e.name.to_string_lossy().ends_with(".log")
+}
+
+/// Removes for good whatever `which` takes. The scratch folders on a share or below the profile are allowed here.
+fn clean(dir: &Path, which: &(dyn Fn(&Entry) -> bool + Sync)) -> Gone {
+    remove(&open(dir), which, Way::ForGood, &GO)
+}
+
+fn open(dir: &Path) -> Place {
+    Place::open_if(dir, &|_| true).unwrap()
+}
+
+/// Points `link` at `target`: a junction on Windows (needs no rights), a symlink on Linux.
+fn point_at(link: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link).is_ok();
+    // The path is put together by its parts: mklink reads a "/" as a switch.
+    #[cfg(windows)]
+    return std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link.components().collect::<PathBuf>())
+        .arg(target.components().collect::<PathBuf>())
+        .output()
+        .is_ok_and(|out| out.status.success());
+}
+
+/// Removes only the link, never what is behind it.
+fn unlink(link: &Path) {
+    let _ = fs::remove_dir(link);
+    let _ = fs::remove_file(link);
+}
+
+/// Counting, removing by name, read-only files, folders, and the place itself, on every kind of drive there is.
+#[test]
+fn every_kind_of_drive() {
+    for base in places() {
+        let dir = scratch_in(&base);
+        let sum = measure(&dir, &GO);
+        assert_eq!((sum.files, sum.folders, sum.bytes, sum.denied), (3, 2, 9, 0), "{base:?}");
+        assert!(sum.newest > 1_700_000_000, "{base:?}");
+
+        let gone = clean(&dir, &|e| e.is_folder || is_log(e));
+        assert_eq!((gone.files, gone.folders, gone.bytes), (2, 1, 8), "{base:?}: {:?}", gone.skipped);
+        assert_eq!(gone.skipped, [], "a folder that is not empty is not worth a word");
+        assert!(dir.join("sub/keep.txt").exists() && !dir.join("sub/empty").exists());
+        let refused = open(&dir).remove_empty().unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::DirectoryNotEmpty, "{base:?}");
+
+        let kept = dir.join("sub").join("keep.txt");
+        read_only(&kept, true);
+        let gone = clean(&dir, &|_| true);
+        assert_eq!((gone.files, gone.folders), (0, 0), "{base:?}");
+        let real = Place::open_if(&dir, &|_| true).unwrap().real().join("sub").join("keep.txt");
+        assert_eq!(gone.skipped, [Skip { path: real, why: Why::ReadOnly }]);
+        read_only(&kept, false);
+
+        // More than one part of files, and names of every length.
+        for n in 0..300 {
+            fs::write(dir.join(format!("{n}-{}", "x".repeat(n % 200))), [0; 10]).unwrap();
+        }
+        assert_eq!(measure(&dir, &GO).bytes, 3001);
+        let gone = clean(&dir, &|_| true);
+        assert_eq!((gone.files, gone.folders, gone.bytes), (301, 1, 3001), "{base:?}: {:?}", gone.skipped);
+        open(&dir).remove_empty().unwrap();
+        assert!(!dir.exists(), "{base:?}");
+    }
+}
+
+fn read_only(file: &Path, on: bool) {
+    let mut rights = fs::metadata(file).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    rights.set_readonly(on);
+    fs::set_permissions(file, rights).unwrap();
+}
+
+/// A folder goes only when the caller takes it. What is in it is decided on its own.
+#[test]
+fn folders_stay_unless_accepted() {
+    let dir = scratch();
+    let gone = clean(&dir, &|e| !e.is_folder);
+    assert_eq!((gone.files, gone.folders), (3, 0));
+    assert!(dir.join("sub/empty").is_dir());
+    let gone = clean(&dir, &|e| e.is_folder && e.name == "empty");
+    assert_eq!((gone.folders, gone.skipped.len()), (1, 0));
+    assert!(dir.join("sub").is_dir());
 }
 
 #[test]
-fn measure_counts_files_and_folders() {
-    let dir = scratch("measure");
-    let sum = measure(&dir, &no_stop());
-    assert_eq!((sum.files, sum.folders, sum.bytes), (3, 2, 9));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn remove_takes_matches_and_empty_folders_but_keeps_place() {
-    let dir = scratch("remove");
-    let place = Place::open(&dir).unwrap();
-    let gone = remove(&place, &|e: &Entry| e.name.to_string_lossy().ends_with(".log"), Way::ForGood, &no_stop());
-    assert_eq!((gone.files, gone.bytes), (2, 8));
-    assert!(!dir.join("sub/empty").exists());
-    assert!(dir.exists());
-    assert!(dir.join("sub/keep.txt").exists());
-    let _ = fs::remove_dir_all(&dir);
+fn flat_leaves_subfolders_alone() {
+    let dir = scratch();
+    let asked = Mutex::new(Vec::new());
+    let gone = remove(
+        &open(&dir).flat(),
+        &|e| {
+            asked.lock().unwrap().push(e.name.to_os_string());
+            true
+        },
+        Way::ForGood,
+        &GO,
+    );
+    assert_eq!((gone.files, gone.folders), (1, 0));
+    assert!(asked.lock().unwrap().iter().all(|name| name == "a.log"));
+    assert!(dir.join("sub/b.log").exists());
 }
 
 /// Regression for finding P1: `..` must not let removal leave the folder that was opened.
 #[test]
 fn parent_references_are_refused() {
-    let dir = scratch("dotdot");
-    let victim = dir.join("sub/keep.txt");
-    let through = dir.join("sub/empty/..");
-    assert!(Place::open(&through).is_err());
-    assert!(victim.exists());
-    let _ = fs::remove_dir_all(&dir);
+    let dir = scratch();
+    assert!(Place::open(&dir.join("sub/empty/..")).is_err());
+}
+
+#[test]
+fn drives_are_never_a_place() {
+    let root = std::env::temp_dir().ancestors().last().unwrap().to_path_buf();
+    assert!(Place::open_if(&root, &|_| true).is_err());
+    let dir = scratch();
+    assert!(Place::open_if(&dir, &|_| false).is_err());
+    assert!(Place::open_if(&dir.join("a.log"), &|_| true).is_err(), "a file is no place");
 }
 
 /// Regression for finding P2: system and user folders are refused, also in other spelling and below.
 #[cfg(windows)]
 #[test]
 fn protected_folders_refused_in_any_spelling() {
-    let profile = std::env::var("USERPROFILE").unwrap();
-    let upper = PathBuf::from(profile.to_uppercase());
-    assert_eq!(Place::open(&upper).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
-    let system = PathBuf::from(std::env::var("WINDIR").unwrap()).join("System32");
-    assert_eq!(Place::open(&system).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
-    let temp = PathBuf::from(std::env::var("WINDIR").unwrap()).join("Temp");
-    assert_eq!(Place::open(&temp).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+    let var = |name| std::env::var(name).unwrap();
+    let windows = PathBuf::from(var("WINDIR"));
+    for folder in [var("USERPROFILE").to_uppercase().into(), windows.join("System32"), windows.join("Temp")] {
+        assert_eq!(Place::open(&folder).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied), "{folder:?}");
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn protected_folders_refused_below_system_trees() {
-    for path in ["/usr/lib", "/etc", "/", "/home"] {
+    for path in ["/usr/lib", "/etc", "/", "/home", "/var"] {
         assert!(Place::open(Path::new(path)).is_err(), "{path} must be refused");
     }
 }
 
+/// Takes the right to list a folder from everybody, and gives it back.
+fn lock_up(folder: &Path, on: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(folder, fs::Permissions::from_mode(if on { 0 } else { 0o755 })).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let what = if on { "/deny" } else { "/remove:d" };
+        let whom = if on { "*S-1-1-0:(RD)" } else { "*S-1-1-0" };
+        let folder = folder.components().collect::<PathBuf>();
+        assert!(std::process::Command::new("icacls").arg(folder).args([what, whom]).output().unwrap().status.success());
+    }
+}
+
 /// Regression for finding P5: an unreadable folder is reported as denied, not silently skipped.
-#[cfg(unix)]
 #[test]
 fn unreadable_folder_is_reported() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = scratch("denied");
+    let dir = scratch();
     let locked = dir.join("sub/empty");
     fs::write(locked.join("hidden.log"), b"12345").unwrap();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let sum = measure(&dir, &no_stop());
-    let place = Place::open(&dir).unwrap();
-    let gone = remove(&place, &|_: &Entry| true, Way::ForGood, &no_stop());
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-    if sum.denied == 0 {
-        // Running as root reads everything: nothing to report here.
-    } else {
-        assert!(gone.skipped.iter().any(|s| s.path.ends_with("empty") && s.why == Why::Denied));
+    lock_up(&locked, true);
+    let as_root = fs::read_dir(&locked).is_ok();
+    let sum = measure(&dir, &GO);
+    let tree = tree::build(&dir, 9, &GO);
+    let alone = measure(&locked, &GO);
+    let gone = clean(&dir, &|_| true);
+    lock_up(&locked, false);
+    if as_root {
+        return;
     }
-    let _ = fs::remove_dir_all(&dir);
+    assert_eq!((sum.denied, sum.files, sum.folders), (1, 3, 2));
+    assert_eq!(tree.sum, sum);
+    assert_eq!(alone, Sum { denied: 1, ..Sum::default() });
+    assert_eq!(gone.skipped.len(), 1, "{:?}", gone.skipped);
+    assert!(gone.skipped[0].path.ends_with("empty") && gone.skipped[0].why == Why::Denied);
+    assert!(locked.join("hidden.log").exists());
+}
+
+/// A file another program holds is reported, but only when it was meant to go at all.
+#[cfg(windows)]
+#[test]
+fn held_files_are_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = scratch();
+    let hold = |name: &str| fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(name)).unwrap();
+    let _held = [hold("a.log"), hold("sub/keep.txt")];
+    let gone = clean(&dir, &|e| e.is_folder || is_log(e));
+    assert_eq!(gone.files, 1);
+    assert_eq!(gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>(), [Why::Locked], "{:?}", gone.skipped);
+
+    // A program that runs may be renamed, but not removed.
+    let program = dir.join("sub").join("sleeps.exe");
+    fs::copy(Path::new(&std::env::var_os("WINDIR").unwrap()).join("System32/PING.EXE"), &program).unwrap();
+    let mut runs = std::process::Command::new(&program);
+    let mut runs = runs.args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let gone = clean(&dir, &|e| e.name == "sleeps.exe");
+    runs.kill().unwrap();
+    runs.wait().unwrap();
+    assert_eq!(gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>(), [Why::Locked], "{:?}", gone.skipped);
+}
+
+/// A program that reads a file with all sharing allowed (a virus scanner) does not keep its folder.
+#[cfg(windows)]
+#[test]
+fn files_being_read_go_with_their_folder() {
+    let dir = scratch();
+    let _reads = fs::File::open(dir.join("sub").join("b.log")).unwrap();
+    let mut rights = fs::metadata(dir.join("sub")).unwrap().permissions();
+    // On a folder this means nothing.
+    rights.set_readonly(true);
+    fs::set_permissions(dir.join("sub"), rights).unwrap();
+    let gone = clean(&dir, &|_| true);
+    assert_eq!((gone.files, gone.folders, gone.skipped.len()), (3, 2, 0), "{:?}", gone.skipped);
+}
+
+/// Names that Windows programs cannot open by path, and names that are not text.
+#[test]
+fn strange_names() {
+    let dir = scratch();
+    #[cfg(windows)]
+    let names: Vec<OsString> = {
+        use std::os::windows::ffi::OsStringExt;
+        let broken = OsString::from_wide(&[0x61, 0xd800, 0x62]);
+        [vec![broken], ["dot.", "blank ", "NUL", "con.txt", "ä\u{1f600}"].map(OsString::from).to_vec()].concat()
+    };
+    #[cfg(unix)]
+    let names: Vec<OsString> = {
+        use std::os::unix::ffi::OsStringExt;
+        let broken = OsString::from_vec(vec![b'a', 0xff, 0xfe]);
+        [vec![broken], ["back\\slash", " ", "new\nline", "*", "ä\u{1f600}"].map(OsString::from).to_vec()].concat()
+    };
+    // Verbatim on Windows, so that these names are taken as they are.
+    let real = fs::canonicalize(&*dir).unwrap();
+    for name in &names {
+        fs::write(real.join(name), b"1").unwrap();
+        fs::create_dir(real.join("sub").join(name)).unwrap();
+        fs::write(real.join("sub").join(name).join(name), b"1").unwrap();
+    }
+    let seen = Mutex::new(HashSet::new());
+    walk(&dir, &|e| {
+        seen.lock().unwrap().insert(e.name.to_os_string());
+        Go::Into
+    });
+    let seen = seen.into_inner().unwrap();
+    assert!(names.iter().all(|name| seen.contains(name)), "{seen:?}");
+    assert_eq!(measure(&dir, &GO).files, 3 + 12);
+    let gone = clean(&dir, &|_| true);
+    assert_eq!((gone.files, gone.folders, gone.skipped.len()), (15, 8, 0), "{:?}", gone.skipped);
+}
+
+/// Hangs `levels` folders below each other: two halves, the second one moved into the first. Returns its place there
+/// and where it came from.
+fn deep(dir: &Path, name: &str, levels: usize) -> [PathBuf; 2] {
+    let real = fs::canonicalize(dir).unwrap();
+    let half = |root: &str| {
+        let mut path = real.join(root);
+        fs::create_dir(&path).unwrap();
+        for _ in 0..levels / 2 {
+            path.push(name);
+            fs::create_dir(&path).unwrap();
+        }
+        fs::write(path.join("f"), [0; 50]).unwrap();
+        path
+    };
+    let there = half("top").join("o");
+    half("other");
+    fs::rename(real.join("other"), &there).unwrap();
+    [there, real.join("other")]
+}
+
+/// Regression for finding P7: no depth may overflow the stack, use up the handles or stay on the disk.
+#[test]
+fn deeper_and_longer_than_any_path() {
+    // Windows takes 32,767 characters. Linux takes 4,096 at once and has no limit below an open folder.
+    let long = "n".repeat(200);
+    for (name, levels) in if cfg!(windows) { [("d", 2000), (&*long, 160)] } else { [("d", 3800), (&*long, 36)] } {
+        let dir = scratch();
+        deep(&dir, name, levels);
+        let sum = measure(&dir, &GO);
+        assert_eq!((sum.files, sum.folders, sum.bytes, sum.denied), (5, 2 + 2 + levels as u64, 109, 0));
+        let tree = tree::build(&dir, u32::MAX, &GO);
+        assert_eq!(tree.sum, sum);
+        let mut depth = 0;
+        let mut node = &tree;
+        while let Some(child) = node.children.first() {
+            (node, depth) = (child, depth + 1);
+        }
+        assert_eq!(depth, (levels + 2).min(1000));
+
+        // Stopped at the bottom, everything above is let go of at once.
+        let stop = AtomicBool::new(false);
+        let at_bottom = |e: &Entry| {
+            if e.name == "f" {
+                stop.store(true, Relaxed);
+            }
+            false
+        };
+        let gone = remove(&open(&dir), &at_bottom, Way::ForGood, &stop);
+        assert_eq!(gone.skipped.last().map(|s| s.why), Some(Why::Stopped));
+
+        let gone = clean(&dir, &|_| true);
+        assert_eq!((gone.files, gone.folders), (sum.files, sum.folders), "{:?}", gone.skipped.first());
+        assert_eq!(gone.bytes, 109);
+    }
+}
+
+/// Where Windows itself ends, the rest is reported and nothing hangs.
+#[cfg(windows)]
+#[test]
+fn deeper_than_windows() {
+    let dir = scratch();
+    let [there, back] = deep(&dir, &"n".repeat(200), 200);
+    let (sum, gone) = (measure(&dir, &GO), clean(&dir, &|_| true));
+    fs::rename(there, back).unwrap();
+    assert_eq!((sum.files, sum.denied), (4, 1));
+    assert_eq!((gone.files, gone.skipped.len(), gone.skipped[0].why), (4, 1, Why::Failed));
+    let gone = clean(&dir, &|_| true);
+    assert_eq!((gone.files, gone.skipped.len()), (1, 0));
 }
 
 /// Links are never counted and never followed: the target outside the place survives.
 #[test]
 fn links_are_not_followed() {
-    let dir = scratch("links");
-    let outside = std::env::temp_dir().join(format!("files-test-outside-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&outside);
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(outside.join("victim.txt"), b"keep me").unwrap();
-    // Built with join, not "sub/link": mklink reads a "/" in the name as a switch.
+    let (dir, outside) = (scratch(), scratch());
     let link = dir.join("sub").join("link");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
-    #[cfg(windows)]
-    assert!(
-        std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&outside)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let sum = measure(&dir, &no_stop());
-    assert_eq!(sum.files, 3, "the link itself is not counted");
-    let place = Place::open(&dir).unwrap();
-    let gone = remove(&place, &|_: &Entry| true, Way::ForGood, &no_stop());
-    assert!(outside.join("victim.txt").exists(), "the target outside the place must survive");
-    assert!(gone.skipped.iter().any(|s| s.why == Why::Link));
-    // Remove the junction itself, if it is still there, so the scratch folder can go.
-    let _ = fs::remove_dir(&link);
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&outside);
-}
+    assert!(point_at(&link, &outside));
+    assert_eq!(measure(&dir, &GO), Sum { newest: measure(&dir, &GO).newest, ..measure(&outside, &GO) });
+    assert_eq!(measure(&link, &GO), Sum { denied: 1, ..Sum::default() }, "a link is not a folder to measure");
+    assert!(Place::open(&link).is_err());
+    assert!(Place::open(&link.join("")).is_err(), "nor with a separator at the end");
+    let gone = clean(&dir, &|_| true);
+    assert_eq!(gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>(), [Why::Link]);
+    assert_eq!(measure(&outside, &GO).files, 3);
 
-/// Several threads must count exactly what one thread counts.
-#[test]
-fn parallel_crawl_counts_like_one_thread() {
-    let dir = scratch("parallel");
-    for i in 0..20 {
-        let sub = dir.join(format!("many{i}"));
-        fs::create_dir_all(sub.join("inner")).unwrap();
-        for j in 0..10 {
-            fs::write(sub.join(format!("f{j}.bin")), vec![0u8; 10]).unwrap();
-            fs::write(sub.join("inner").join(format!("g{j}.bin")), vec![0u8; 3]).unwrap();
-        }
+    // Swapped in after the listing: opened from the parent it shows nothing of the target.
+    let sub = open_plain(&dir.join("sub")).unwrap();
+    let mut seen = 0;
+    if let Ok(link) = sys::open_folder(&sub, OsStr::new("link")) {
+        sys::list(&link, &sys::Volume::of(&link), &mut |_, _| {
+            seen += 1;
+            true
+        })
+        .unwrap();
     }
-    let count = |threads: usize| {
-        let parts = crawl(&dir, &no_stop(), threads, &|| 0u64, &|n: &mut u64, e: &Entry| {
-            if !e.is_folder {
-                *n += e.bytes;
-            }
-            Go::Into
-        });
-        parts.iter().sum::<u64>()
-    };
-    assert_eq!(count(1), count(4));
-    // The 9 bytes of the shared scratch folder come on top.
-    assert_eq!(count(4), 9 + 20 * (10 * 10 + 10 * 3));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn stopped_walk_counts_nothing() {
-    let dir = scratch("stopped");
-    assert_eq!(measure(&dir, &AtomicBool::new(true)), Sum::default());
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// Regression for finding P7: 500 levels must not overflow, and the tree agrees with `measure`.
-#[test]
-fn deep_tree_and_totals_agree() {
-    let dir = scratch("deep");
-    let mut deep = dir.clone();
-    for _ in 0..500 {
-        deep.push("d");
-    }
-    fs::create_dir_all(&deep).unwrap();
-    fs::write(deep.join("bottom.bin"), vec![0u8; 100]).unwrap();
-    let node = tree::build(&dir, 500, &no_stop());
-    assert_eq!(node.sum, measure(&dir, &no_stop()));
-    assert_eq!(node.sum.bytes, 9 + 100);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// Points `link` at `target`: a junction on Windows (needs no rights), a symlink on Unix.
-fn point_at(link: &Path, target: &Path) -> bool {
-    #[cfg(unix)]
-    return std::os::unix::fs::symlink(target, link).is_ok();
-    #[cfg(windows)]
-    return std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()
-        .is_ok_and(|out| out.status.success());
-}
-
-/// Regression for the handle-based removal: while `remove` runs, a folder inside the place is swapped back and
-/// forth between a real folder and a link to a folder outside. Nothing outside may go missing.
-#[test]
-fn swapped_links_during_removal_leave_outside_alone() {
-    let dir = scratch("race");
-    for i in 0..200 {
-        let sub = dir.join(format!("bulk{i}"));
-        fs::create_dir_all(&sub).unwrap();
-        for j in 0..20 {
-            fs::write(sub.join(format!("f{j}.log")), b"x").unwrap();
-        }
-    }
-    let outside = std::env::temp_dir().join(format!("files-test-race-outside-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&outside);
-    fs::create_dir_all(&outside).unwrap();
-    for i in 0..100 {
-        fs::write(outside.join(format!("victim{i}.txt")), b"keep me").unwrap();
-    }
-    let swap = dir.join("sub").join("swap");
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for round in 0..40 {
-                if done.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                let _ = fs::remove_dir(&swap);
-                let _ = fs::remove_file(&swap);
-                if round % 2 == 0 {
-                    let _ = point_at(&swap, &outside);
-                } else if fs::create_dir(&swap).is_ok() {
-                    let _ = fs::write(swap.join("inside.log"), b"x");
-                }
-            }
-        });
-        let place = Place::open(&dir).unwrap();
-        let gone = remove(&place, &|e: &Entry| e.name.to_string_lossy().ends_with(".log"), Way::ForGood, &no_stop());
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(gone.files >= 4000, "the bulk folders are removed: {}", gone.files);
-    });
-    for i in 0..100 {
-        assert!(outside.join(format!("victim{i}.txt")).exists(), "victim{i} must survive");
-    }
-    // The link (if it is still there) goes first, so the cleanup cannot follow it.
-    let _ = fs::remove_dir(&swap);
-    let _ = fs::remove_file(&swap);
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&outside);
+    assert_eq!(seen, 0);
+    unlink(&link);
 }
 
 /// A link in the middle of the path is resolved, and `real` says where it led to. The same folder opened directly
 /// names the same place.
 #[test]
 fn real_names_the_place_behind_a_link() {
-    let dir = scratch("real");
+    let dir = scratch();
     let link = dir.join("link");
     assert!(point_at(&link, &dir.join("sub")));
     let through = Place::open(&link.join("empty")).unwrap();
@@ -249,8 +414,213 @@ fn real_names_the_place_behind_a_link() {
     assert_eq!(through.real(), direct.real());
     assert!(through.real().ends_with("sub/empty"), "{:?}", through.real());
     assert!(!through.real().to_string_lossy().starts_with(r"\\?\"));
-    assert!(Place::open(&link).is_err(), "the link itself is not a place");
-    let _ = fs::remove_dir(&link);
-    let _ = fs::remove_file(&link);
-    let _ = fs::remove_dir_all(&dir);
+    unlink(&link);
+}
+
+/// While `remove` runs, a folder inside the place is swapped back and forth between a real folder and a link to a
+/// folder outside. Nothing outside may go missing.
+#[test]
+fn swapped_links_during_removal_leave_outside_alone() {
+    let (dir, outside) = (scratch(), scratch());
+    for i in 0..200 {
+        let sub = dir.join(format!("bulk{i}"));
+        fs::create_dir_all(&sub).unwrap();
+        for j in 0..20 {
+            fs::write(sub.join(format!("f{j}.log")), b"x").unwrap();
+        }
+    }
+    let swap = dir.join("sub").join("swap");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0.. {
+                if done.load(Relaxed) {
+                    break;
+                }
+                unlink(&swap);
+                if round % 2 == 0 {
+                    point_at(&swap, &outside);
+                } else if fs::create_dir(&swap).is_ok() {
+                    let _ = fs::write(swap.join("inside.log"), b"x");
+                }
+            }
+        });
+        let gone = clean(&dir, &|e| !e.is_folder);
+        assert!(gone.files >= 4000, "the bulk folders are emptied: {}", gone.files);
+        for _ in 0..50 {
+            clean(&dir, &|_| true);
+        }
+        done.store(true, Relaxed);
+    });
+    unlink(&swap);
+    assert_eq!(measure(&outside, &GO).files, 3);
+}
+
+/// A file with two names takes up its bytes once, and frees them only when both are gone.
+#[test]
+fn hard_links_count_once() {
+    let (dir, outside) = (scratch(), scratch());
+    fs::hard_link(dir.join("a.log"), dir.join("sub/twin.log")).unwrap();
+    fs::hard_link(dir.join("sub/b.log"), outside.join("other.txt")).unwrap();
+    let sum = measure(&dir, &GO);
+    assert_eq!((sum.files, sum.bytes), (4, 9));
+    assert_eq!(tree::build(&dir, 1, &GO).sum, sum);
+    let gone = clean(&dir, &is_log);
+    assert_eq!((gone.files, gone.bytes), (3, 5), "b.log still has a name outside");
+    assert_eq!(fs::read(outside.join("other.txt")).unwrap(), b"123");
+}
+
+/// Several threads must count exactly what one thread counts, and the tree must agree.
+#[test]
+fn any_number_of_threads_counts_the_same() {
+    let dir = scratch();
+    for i in 0..200 {
+        let sub = dir.join(format!("many{i}")).join("inner");
+        fs::create_dir_all(&sub).unwrap();
+        for j in 0..5 {
+            fs::write(sub.join(format!("g{j}.bin")), vec![0u8; i]).unwrap();
+        }
+    }
+    let count = |threads: usize| {
+        let parts = crawl(&dir, &GO, threads, &|| 0u64, &|n: &mut u64, e: &Entry| {
+            *n += e.bytes * u64::from(!e.is_folder);
+            Go::Into
+        });
+        parts.iter().sum::<u64>()
+    };
+    let bytes = 9 + 5 * (0..200).sum::<u64>();
+    assert_eq!((count(1), count(4), count(64)), (bytes, bytes, bytes));
+    let tree = tree::build(&dir, 1, &GO);
+    assert_eq!(tree.sum, measure(&dir, &GO));
+    assert_eq!((tree.children.len(), &*tree.children[0].name), (201, OsStr::new("many199")));
+    assert_eq!((tree.children[0].sum.bytes, tree.children[0].children.len()), (995, 0));
+}
+
+/// Stopped from outside, by the caller's answer, or by a panic of the caller: nobody may wait for ever.
+#[test]
+fn every_way_to_end_early_ends() {
+    let dir = scratch();
+    for i in 0..500 {
+        fs::create_dir_all(dir.join(format!("d{i}/e/f"))).unwrap();
+    }
+    assert_eq!(measure(&dir, &AtomicBool::new(true)), Sum::default());
+    for _ in 0..30 {
+        let stop = AtomicBool::new(false);
+        let seen = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| stop.store(true, Relaxed));
+            measure(&dir, &stop);
+        });
+        walk(&dir, &|_| if seen.fetch_add(1, Relaxed) == 700 { Go::Stop } else { Go::Into });
+        assert!(seen.load(Relaxed) >= 700);
+    }
+    let seen = AtomicUsize::new(0);
+    let panics = std::panic::AssertUnwindSafe(|| {
+        walk(&dir, &|_| {
+            assert!(seen.fetch_add(1, Relaxed) != 700, "expected");
+            Go::Into
+        })
+    });
+    assert!(std::panic::catch_unwind(panics).is_err());
+}
+
+/// The caller may ask for more while it is asked.
+#[test]
+fn walks_within_walks() {
+    let dir = scratch();
+    let files = AtomicUsize::new(0);
+    walk(&dir, &|e| {
+        if e.is_folder {
+            files.fetch_add(measure(&e.folder.join(e.name), &GO).files as usize, Relaxed);
+        }
+        Go::Over
+    });
+    assert_eq!(files.into_inner(), 2);
+}
+
+#[test]
+fn the_drive_of_the_temp_folder_is_listed() {
+    let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let temp = PathBuf::from(temp.to_string_lossy().trim_start_matches(r"\\?\"));
+    let drives = drives();
+    assert!(drives.iter().any(|d| temp.starts_with(&d.root)), "{temp:?} {drives:?}");
+}
+
+/// Into the real recycle bin, and back out of it: only with `FILES_SYSTEM_TESTS=1`.
+#[test]
+fn files_go_into_the_recycle_bin() {
+    if !system_tests() {
+        return;
+    }
+    let dir = scratch();
+    for i in 0..200 {
+        fs::write(dir.join("sub").join(format!("many{i}.log")), b"12").unwrap();
+    }
+    let gone = remove(&open(&dir), &|e| e.is_folder || is_log(e), Way::Bin, &GO);
+    assert_eq!((gone.files, gone.folders, gone.bytes), (202, 1, 408), "{:?}", gone.skipped);
+    assert!(dir.join("sub/keep.txt").exists());
+    let real = open(&dir).real().to_path_buf();
+    let mine: Vec<_> =
+        trash::os_limited::list().unwrap().into_iter().filter(|i| i.original_parent.starts_with(&real)).collect();
+    assert_eq!(mine.len(), 202);
+    trash::os_limited::purge_all(mine).unwrap();
+}
+
+/// Files of a cloud folder are counted with what they take up here, never fetched and never removed.
+#[cfg(windows)]
+#[test]
+fn cloud_files_are_left_alone() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::CloudFilters::*;
+    if !system_tests() {
+        return;
+    }
+    let dir = scratch();
+    let wide = |text: &OsStr| -> Vec<u16> { text.encode_wide().chain([0]).collect() };
+    let cloud = dir.join("sub").join("empty");
+    let (path, provider, version) = (wide(cloud.as_os_str()), wide(OsStr::new("files test")), wide(OsStr::new("1")));
+    let (name, id) = (wide(OsStr::new("in-the-cloud.log")), [1u8, 2, 3]);
+    // SAFETY: all structs are plain C structs with their size set, and every pointer in them lives through the calls
+    unsafe {
+        let registration = CF_SYNC_REGISTRATION {
+            StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
+            ProviderName: provider.as_ptr(),
+            ProviderVersion: version.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        let mut policies: CF_SYNC_POLICIES = std::mem::zeroed();
+        policies.StructSize = size_of::<CF_SYNC_POLICIES>() as u32;
+        policies.Hydration.Primary = CF_HYDRATION_POLICY_FULL;
+        policies.Population.Primary = CF_POPULATION_POLICY_ALWAYS_FULL;
+        let done = CfRegisterSyncRoot(path.as_ptr(), &registration, &policies, CF_REGISTER_FLAG_NONE);
+        assert_eq!(done, 0, "CfRegisterSyncRoot {done:#x}");
+        let mut file: CF_PLACEHOLDER_CREATE_INFO = std::mem::zeroed();
+        file.RelativeFileName = name.as_ptr();
+        file.FsMetadata.FileSize = 5_000_000;
+        file.FsMetadata.BasicInfo.FileAttributes = 0x80;
+        file.FileIdentity = id.as_ptr().cast();
+        file.FileIdentityLength = id.len() as u32;
+        file.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+        let done = CfCreatePlaceholders(path.as_ptr(), &mut file, 1, CF_CREATE_FLAG_NONE, std::ptr::null_mut());
+        assert_eq!(done, 0, "CfCreatePlaceholders {done:#x}");
+    }
+    let clouds = Mutex::new(Vec::new());
+    walk(&dir, &|e| {
+        if e.is_cloud {
+            clouds.lock().unwrap().push((e.name.to_os_string(), e.is_link, e.bytes, e.on_disk));
+        }
+        Go::Into
+    });
+    let sum = measure(&dir, &GO);
+    let gone = clean(&dir, &|_| true);
+    let there = cloud.join("in-the-cloud.log").exists();
+    // SAFETY: the path ends with NUL
+    unsafe { CfUnregisterSyncRoot(path.as_ptr()) };
+    let clouds = clouds.into_inner().unwrap();
+    let file = clouds.iter().find(|c| c.0 == "in-the-cloud.log").expect("the file is known as a cloud file");
+    assert!(!file.1 && file.2 == 5_000_000 && file.3 < 100_000, "{file:?}");
+    assert_eq!((sum.files, sum.bytes, sum.denied), (4, 5_000_009, 0));
+    assert!(there, "it is still there");
+    assert_eq!(gone.files, 3);
+    assert!(gone.skipped.iter().any(|s| s.why == Why::Cloud && s.path.ends_with("in-the-cloud.log")), "{gone:?}");
 }

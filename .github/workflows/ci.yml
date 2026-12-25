@@ -28,11 +28,39 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      # Papierkorb und Cloud-Ordner prüft der Baustein files nur auf diesen Rechnern
+      FILES_SYSTEM_TESTS: 1
     steps:
       # dieselbe Action wie in den Programmen, hier aus diesem Commit: So fällt ein Fehler darin vor dem Release auf
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Laufwerke, die sich anders verhalten als die des Rechners: FAT32, exFAT und eine Freigabe für files
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($art in @{ fs = 'fat32'; buchstabe = 'R' }, @{ fs = 'exfat'; buchstabe = 'S' }) {
+            @(
+              "create vdisk file=$env:RUNNER_TEMP\$($art.fs).vhdx maximum=300 type=expandable"
+              'attach vdisk'
+              'create partition primary'
+              "format fs=$($art.fs) quick"
+              "assign letter=$($art.buchstabe)"
+            ) | diskpart
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          $freigabe = "\\localhost\$($env:RUNNER_TEMP -replace ':', '$$')"
+          Get-Item R:\, S:\, $freigabe -ErrorAction Stop
+          "FILES_TEST_PLACES=R:\;S:\;$freigabe" >> $env:GITHUB_ENV
+      - if: runner.os == 'Linux'
+        run: |
+          truncate -s 100M "$RUNNER_TEMP/fat32"
+          mkfs.vfat -F 32 "$RUNNER_TEMP/fat32"
+          sudo mkdir /mnt/fat32 /mnt/tmpfs
+          sudo mount -o "loop,uid=$(id -u)" "$RUNNER_TEMP/fat32" /mnt/fat32
+          sudo mount -t tmpfs -o "uid=$(id -u)" tmpfs /mnt/tmpfs
+          echo "FILES_TEST_PLACES=/mnt/fat32:/mnt/tmpfs" >> "$GITHUB_ENV"
       - uses: ./ablauf/pruefen
       # ohne Features bindet das Crate nichts ein
       - run: cargo clippy --locked -p rust-bausteine --all-features -- -D warnings

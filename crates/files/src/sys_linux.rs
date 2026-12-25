@@ -1,7 +1,7 @@
-//! Linux: every folder and file is reached from the handle of its parent with `openat2`. The kernel refuses to leave
-//! that folder (RESOLVE_BENEATH), to follow a link (RESOLVE_NO_SYMLINKS), to cross a mount point (RESOLVE_NO_XDEV)
-//! and to use magic links such as /proc/self/fd. Deleting goes through `unlinkat` on the held parent.
-//! Needs Linux 5.6 or later (openat2); the target is glibc 2.34 with kernel 5.14, see linux.md.
+//! Linux: every folder and file is reached from the handle of its parent. Folders are opened with `openat2`: the
+//! kernel refuses to leave the parent, to follow a link and to cross into another mount. Files are looked at and
+//! removed by their name in the open folder (`statx`, `unlinkat`), which follows nothing either.
+//! Needs Linux 5.8 (mount points in `statx`), see linux.md of The Cleaner: the target is 5.14.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, OpenOptions};
@@ -9,154 +9,231 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use crate::Info;
 
-/// A folder or file that is open. Folders are open for listing, files as `O_PATH` handles.
+/// An open folder.
 pub(crate) type Handle = OwnedFd;
 
-const RESOLVE_NO_XDEV: u64 = 0x01;
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-const RESOLVE_BENEATH: u64 = 0x08;
-/// Every open below a held folder stays in it, follows no link and crosses no mount point.
-const CONFINED: u64 = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS;
+/// Linux removes a file by its name in the open folder. There is no removing by handle.
+pub(crate) type File = ();
 
-/// `struct open_how` of `openat2(2)`.
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
+/// Files are told apart by what `statx` says, so nothing has to be known about the drive.
+#[derive(Default)]
+pub(crate) struct Volume(());
+
+impl Volume {
+    pub(crate) fn of(_: &Handle) -> Volume {
+        Volume(())
+    }
+}
+
+/// Opens a folder by its path, only to be asked about and to start from. A link as the last part is not followed.
+pub(crate) fn open_path(path: &Path) -> io::Result<Handle> {
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)?;
+    Ok(OwnedFd::from(file))
+}
+
+/// Opens the folder once more, for listing: every descriptor has its own position in the listing.
+pub(crate) fn reopen(folder: &Handle) -> io::Result<Handle> {
+    open_below(folder, c".", libc::O_RDONLY | libc::O_DIRECTORY)
+}
+
+/// Opens a subfolder for listing. A link or another drive that took its place is refused.
+pub(crate) fn open_folder(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
+    open_below(parent, &child_name(name)?, libc::O_RDONLY | libc::O_DIRECTORY)
+}
+
+/// Opens `path` relative to `dir`. It stays in `dir`, follows no link and crosses no mount point.
+fn open_below(dir: &Handle, path: &CStr, flags: i32) -> io::Result<Handle> {
+    // SAFETY: a plain C struct of numbers, for which zero is valid. It has no public constructor
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    how.resolve =
+        libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
+    // SAFETY: `path` ends with NUL and lives through the call, as does `how`, whose size is passed
+    let fd = unsafe {
+        libc::syscall(libc::SYS_openat2, dir.as_raw_fd(), path.as_ptr(), &raw const how, size_of::<libc::open_how>())
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat2 succeeded, so the descriptor is new and owned by nobody else
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
 /// The name of one child as a C string. Names that are not one plain component are refused.
 fn child_name(name: &OsStr) -> io::Result<CString> {
     let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+    if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&b'/') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain name"));
     }
-    CString::new(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name with NUL"))
+    Ok(CString::new(bytes)?)
 }
 
-/// Opens `path` relative to `dir`, confined as described above.
-fn openat2(dir: RawFd, path: &CStr, flags: i32) -> io::Result<OwnedFd> {
-    let how = OpenHow { flags: flags as u64, mode: 0, resolve: CONFINED };
-    // SAFETY: `path` is NUL-terminated and lives through the call; `how` has the size passed. The returned descriptor
-    // is new and owned by nobody else.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir as libc::c_long,
-            path.as_ptr() as libc::c_long,
-            &how as *const OpenHow as libc::c_long,
-            size_of::<OpenHow>() as libc::c_long,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
+/// What the kernel says about `name` in `dir`, or about `dir` itself when the name is empty. Links are not followed,
+/// and nothing is mounted by asking.
+fn ask(dir: RawFd, name: &CStr) -> io::Result<libc::statx> {
+    let flags = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT | libc::AT_EMPTY_PATH;
+    let mut found = MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: `name` ends with NUL, and statx writes the whole struct when it succeeds
+    unsafe {
+        if libc::statx(dir, name.as_ptr(), flags, libc::STATX_BASIC_STATS, found.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(found.assume_init())
     }
-    // SAFETY: a successful openat2 returns a new descriptor
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-/// The place of a removal, opened by its path. The last part is not followed when it is a link.
-pub(crate) fn open_place(path: &Path) -> io::Result<Handle> {
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)?;
-    Ok(OwnedFd::from(file))
+fn file_id(found: &libc::statx) -> (u64, u64) {
+    (u64::from(found.stx_dev_major) << 32 | u64::from(found.stx_dev_minor), found.stx_ino)
 }
 
-/// Opens the folder of `place` once more, for listing: every descriptor has its own position in the listing.
-pub(crate) fn reopen(place: &Handle) -> io::Result<Handle> {
-    openat2(place.as_raw_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+fn info_of(found: &libc::statx) -> Info {
+    let kind = u32::from(found.stx_mode) & libc::S_IFMT;
+    let folder = kind == libc::S_IFDIR;
+    Info {
+        folder,
+        link: kind == libc::S_IFLNK,
+        cloud: false,
+        remote: false,
+        readonly: found.stx_mode & 0o222 == 0,
+        bytes: found.stx_size,
+        on_disk: found.stx_blocks * 512,
+        modified: found.stx_mtime.tv_sec.max(0),
+        file: (!folder && found.stx_nlink > 1).then(|| file_id(found)),
+        names: found.stx_nlink.into(),
+    }
 }
 
-/// The path of an open file or folder as the kernel resolves it. Refused when it no longer leads there: the kernel
-/// then names a removed folder with an ending of its own.
+/// The same for a child. Another drive mounted there stands for another place, as a link does.
+fn child_info(dir: RawFd, name: &CStr) -> io::Result<Info> {
+    let found = ask(dir, name)?;
+    let mounted = found.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0;
+    let info = info_of(&found);
+    Ok(Info { link: info.link || mounted, ..info })
+}
+
+pub(crate) fn info(handle: &Handle) -> io::Result<Info> {
+    ask(handle.as_raw_fd(), c"").map(|found| info_of(&found))
+}
+
+/// The path of an open folder as the kernel resolves it. Refused when it does not lead there, as for a folder that
+/// was removed: the kernel then names it with an ending of its own.
 pub(crate) fn real_path(handle: &Handle) -> io::Result<PathBuf> {
     let path = fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
-    let (there, here) = (fs::symlink_metadata(&path)?, fs::File::from(handle.try_clone()?).metadata()?);
-    if (there.dev(), there.ino()) == (here.dev(), here.ino()) {
+    let there = ask(libc::AT_FDCWD, &CString::new(path.as_os_str().as_bytes())?)?;
+    if file_id(&there) == file_id(&ask(handle.as_raw_fd(), c"")?) {
         Ok(path)
     } else {
-        Err(io::Error::from(io::ErrorKind::NotFound))
+        Err(io::ErrorKind::NotFound.into())
     }
 }
 
-/// Opens one child of `parent` without following it. A link is opened itself and then reported as one.
-pub(crate) fn open_entry(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
-    let name = child_name(name)?;
-    openat2(parent.as_raw_fd(), &name, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+/// An open listing, closed at the end.
+struct Stream(*mut libc::DIR);
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: the stream was opened by fdopendir and is not used again
+        unsafe { libc::closedir(self.0) };
+    }
 }
 
-/// Turns the handle of a folder from `open_entry` into one that can be listed: the folder is opened again through
-/// its own handle, confined the same way. A file or link cannot be listed and gets an error.
-pub(crate) fn listable(handle: Handle) -> io::Result<Handle> {
-    reopen(&handle)
-}
-
-/// What the handle says about its file or folder right now. `fstat` on an `O_PATH` handle does not follow links.
-pub(crate) fn info(handle: &Handle) -> io::Result<Info> {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fstat writes the whole struct when it succeeds; the descriptor is open
-    if unsafe { libc::fstat(handle.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+/// Lists a folder, each child with what the kernel says about it, or with `None` when it says nothing. Goes on as
+/// long as `each` returns true.
+pub(crate) fn list(dir: &Handle, _: &Volume, each: &mut dyn FnMut(&OsStr, Option<&Info>) -> bool) -> io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    let copy = dir.try_clone()?;
+    // SAFETY: the descriptor is open. When this succeeds, it belongs to the stream
+    let stream = unsafe { libc::fdopendir(copy.as_raw_fd()) };
+    if stream.is_null() {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: fstat succeeded, so the struct is initialised
-    let stat = unsafe { stat.assume_init() };
-    let kind = stat.st_mode & libc::S_IFMT;
-    Ok(Info {
-        folder: kind == libc::S_IFDIR,
-        link: kind == libc::S_IFLNK,
-        readonly: stat.st_mode & 0o222 == 0,
-        bytes: stat.st_size.max(0) as u64,
-        on_disk: stat.st_blocks.max(0) as u64 * 512,
-        modified: stat.st_mtime.max(0),
-    })
-}
-
-/// Lists the names in a folder. A copy of the descriptor is read, so the handle keeps its place.
-/// False when the folder cannot be read.
-pub(crate) fn names(dir: &Handle, each: &mut dyn FnMut(&OsStr)) -> bool {
-    // SAFETY: F_DUPFD_CLOEXEC returns a new descriptor or -1
-    let copy = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if copy < 0 {
-        return false;
-    }
-    // SAFETY: `copy` is a directory descriptor; fdopendir takes it over, closedir closes it
-    let stream = unsafe { libc::fdopendir(copy) };
-    if stream.is_null() {
-        // SAFETY: fdopendir failed, so `copy` is still ours to close
-        unsafe { libc::close(copy) };
-        return false;
-    }
+    let _ = copy.into_raw_fd();
+    let stream = Stream(stream);
     loop {
-        // SAFETY: the stream is open until closedir below
-        let entry = unsafe { libc::readdir(stream) };
+        // SAFETY: the place of errno is valid for this thread. readdir reports an error only there
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: the stream is open
+        let entry = unsafe { libc::readdir64(stream.0) };
         if entry.is_null() {
-            break;
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(0) { Ok(()) } else { Err(error) };
         }
-        // SAFETY: readdir returned a live entry whose name is NUL-terminated
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name != b"." && name != b".." {
-            each(OsStr::from_bytes(name));
+        // SAFETY: the entry is valid until the next readdir, and its name ends with NUL
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast()) };
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let info = match child_info(dir.as_raw_fd(), name) {
+            // Gone since the kernel put it on the list.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other.ok(),
+        };
+        if !each(OsStr::from_bytes(name.to_bytes()), info.as_ref()) {
+            return Ok(());
         }
     }
-    // SAFETY: the stream is open and not used after this
-    unsafe { libc::closedir(stream) };
-    true
 }
 
-/// Deletes the child `name` of `parent`. The name is resolved in the held folder only; a folder goes only when empty.
-pub(crate) fn delete(parent: &Handle, name: &OsStr, _child: &Handle, folder: bool) -> io::Result<()> {
+/// A file as it is now, right before it is removed.
+pub(crate) fn look(parent: &Handle, name: &OsStr) -> io::Result<(File, Info)> {
+    child_info(parent.as_raw_fd(), &child_name(name)?).map(|info| ((), info))
+}
+
+/// Where the file is now, by its handle.
+pub(crate) fn path_of(parent: &Handle, name: &OsStr, _: File) -> io::Result<PathBuf> {
+    real_path(&open_below(parent, &child_name(name)?, libc::O_PATH)?)
+}
+
+pub(crate) fn delete_file(parent: &Handle, name: &OsStr, _: File) -> io::Result<()> {
+    unlink(parent, name, 0)
+}
+
+/// Removes a folder that is empty.
+pub(crate) fn delete_folder(parent: &Handle, name: &OsStr, _: Handle) -> io::Result<()> {
+    unlink(parent, name, libc::AT_REMOVEDIR)
+}
+
+fn unlink(parent: &Handle, name: &OsStr, flags: i32) -> io::Result<()> {
     let name = child_name(name)?;
-    let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
-    // SAFETY: `name` is NUL-terminated and lives through the call; the parent descriptor is open
+    // SAFETY: `name` ends with NUL and lives through the call, the folder is open
     if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Removes the folder a place stands for, if it is empty: from its parent, by the name it has now.
+pub(crate) fn delete_place(place: Handle) -> io::Result<()> {
+    let path = real_path(&place)?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    };
+    let parent = open_path(parent)?;
+    if file_id(&ask(parent.as_raw_fd(), &child_name(name)?)?) != file_id(&ask(place.as_raw_fd(), c"")?) {
+        return Err(io::Error::other("moved meanwhile"));
+    }
+    delete_folder(&parent, name, place)
+}
+
+/// Removal holds a folder open for every level. Many systems allow a program 1024 handles and more on request, so
+/// that old programs keep working. Asked for once, as the runtime of Go does.
+pub(crate) fn allow_many_handles() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: both calls get a valid struct. When they fail, the limit stays as it is
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
+                limit.rlim_cur = limit.rlim_max;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        }
+    });
 }

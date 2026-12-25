@@ -1,7 +1,8 @@
-//! Windows: folders are listed and changed through handles. Only the root is opened by its full path. Every other
-//! folder and file is opened relative to the handle of its parent with NtCreateFile and never follows a reparse point
-//! (junction, symlink), so a link swapped in below a folder cannot lead the call somewhere else.
-//! Listing takes one NtQueryDirectoryFile call per 64 KiB batch, which carries size, time and attributes too.
+//! Windows: folders are listed and changed through handles. Only the first folder is opened by its path. Every other
+//! folder and file is opened relative to the handle of its parent, itself and never what it may point to, so a link
+//! swapped in on the way cannot lead a call somewhere else. Paths may have the full 32,767 characters of Windows.
+//! What lies deeper, after a long folder was moved into another, no program can open: it is reported as unreadable.
+//! Listing takes one call per 64 KiB of entries, which bring size, time, attributes and the kind of link along.
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
@@ -12,157 +13,208 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_BASIC_INFORMATION, FILE_COMPRESSION_INFORMATION, FILE_DIRECTORY_FILE, FILE_ID_FULL_DIR_INFORMATION,
-    FILE_INFORMATION_CLASS, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_STANDARD_INFORMATION,
-    FILE_SYNCHRONOUS_IO_NONALERT, FileBasicInformation, FileCompressionInformation, FileIdFullDirectoryInformation,
-    FileStandardInformation, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile,
+    FILE_BASIC_INFORMATION, FILE_COMPRESSION_INFORMATION, FILE_DIRECTORY_FILE, FILE_FULL_DIR_INFORMATION,
+    FILE_INFORMATION_CLASS, FILE_INTERNAL_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL,
+    FILE_OPEN_REPARSE_POINT, FILE_STANDARD_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAttributeTagInformation,
+    FileBasicInformation, FileCompressionInformation, FileFullDirectoryInformation, FileIdFullDirectoryInformation,
+    FileInternalInformation, FileStandardInformation, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SHARING_VIOLATION, STATUS_SUCCESS,
-    UNICODE_STRING,
+    ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION, RtlNtStatusToDosError, STATUS_NO_MORE_FILES,
+    STATUS_NO_SUCH_FILE, STATUS_SUCCESS, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SPARSE_FILE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx, GetFinalPathNameByHandleW, SYNCHRONIZE,
-    SetFileInformationByHandle, VOLUME_NAME_DOS,
+    DELETE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+    FileDispositionInfoEx, FileRemoteProtocolInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF};
 
-use crate::{Entry, Go, Info, lost};
+use crate::Info;
 
-/// A folder or file that is open.
+/// An open folder.
 pub(crate) type Handle = OwnedHandle;
 
-/// Listing buffer per thread. Eight-byte aligned, as the entries want it.
-const BUFFER: usize = 64 << 10;
+/// A file, open to be asked about and removed.
+pub(crate) type File = OwnedHandle;
 
-thread_local! {
-    static BUF: RefCell<Vec<u64>> = RefCell::new(vec![0; BUFFER / 8]);
+const LIST: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+/// The volume a listing is on.
+#[derive(Default)]
+pub(crate) struct Volume {
+    /// Its number, when the numbers of its files tell them apart: on a local NTFS drive. FAT and exFAT have none, and
+    /// a share may lead to several drives of the other computer, whose numbers mean nothing to each other.
+    serial: Option<u64>,
 }
 
-/// A folder waiting to be read by `measure` or `walk`: its path, its name, and the handle of its parent.
-/// The root has no parent and is opened by its path.
-pub(crate) struct Pending {
-    path: PathBuf,
-    name: OsString,
-    parent: Option<Arc<OwnedHandle>>,
-}
-
-pub(crate) fn root(folder: &Path) -> Pending {
-    Pending { path: folder.to_path_buf(), name: OsString::new(), parent: None }
-}
-
-/// Lists one folder for `measure` and `walk`, and reports every child with what the listing says about it.
-/// Folders that are not links go on to `found`. A folder that cannot be opened is reported as lost.
-pub(crate) fn read<S>(
-    item: Pending,
-    stop: &AtomicBool,
-    state: &mut S,
-    each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
-    found: &mut Vec<Pending>,
-) {
-    let opened = match &item.parent {
-        Some(parent) => {
-            open_at(parent, &item.name, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_DIRECTORY_FILE)
-        }
-        None => open_root(&item.path),
-    };
-    let dir = match opened {
-        Ok(dir) => Arc::new(dir),
-        Err(_) => {
-            let (folder, name) = match item.path.parent() {
-                Some(parent) => (parent, item.path.file_name().unwrap_or(OsStr::new(""))),
-                None => (item.path.as_path(), OsStr::new("")),
-            };
-            each(state, &lost(folder, name));
-            return;
-        }
-    };
-    // One text buffer per folder, reused for every name in it: most names are plain UTF-16 and need no allocation.
-    let mut text = String::new();
-    let mut exact = OsString::new();
-    let complete = BUF.with_borrow_mut(|buf| {
-        listing(&dir, buf, |e, name| {
-            if stop.load(Relaxed) || is_dot(name) {
-                return;
-            }
-            let shown = name_of(name, &mut text, &mut exact);
-            let attrs = e.FileAttributes;
-            let is_folder = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
-            let is_link = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-            let mut on_disk = e.AllocationSize.max(0) as u64;
-            // Compressed and sparse files: the listing does not say what they really take up.
-            if !is_folder && !is_link && attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
-                on_disk = packed_size(&dir, shown).unwrap_or(on_disk);
-            }
-            let entry = Entry {
-                folder: &item.path,
-                name: shown,
-                is_folder,
-                is_link,
-                bytes: e.EndOfFile.max(0) as u64,
-                on_disk,
-                modified: unix_seconds(e.LastWriteTime),
-                denied: false,
-                lost: false,
-                inode: None,
-            };
-            match each(state, &entry) {
-                Go::Stop => stop.store(true, Relaxed),
-                Go::Into if is_folder && !is_link => found.push(Pending {
-                    path: item.path.join(shown),
-                    name: shown.to_os_string(),
-                    parent: Some(dir.clone()),
-                }),
-                _ => {}
-            }
-        })
-    });
-    if !complete {
-        each(state, &lost(&item.path, OsStr::new("")));
+impl Volume {
+    pub(crate) fn of(handle: &Handle) -> Volume {
+        let (mut name, mut serial) = ([0u16; 32], 0);
+        let mut remote = FILE_REMOTE_PROTOCOL_INFO::default();
+        // SAFETY: the handle is open, all buffers live through the calls and have the sizes passed
+        let own = unsafe {
+            GetVolumeInformationByHandleW(
+                handle.as_raw_handle(),
+                null_mut(),
+                0,
+                &mut serial,
+                null_mut(),
+                null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            ) != 0
+                // Only answered for files of another computer.
+                && GetFileInformationByHandleEx(
+                    handle.as_raw_handle(),
+                    FileRemoteProtocolInfo,
+                    (&raw mut remote).cast(),
+                    size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+                ) == 0
+        };
+        let ntfs = name.starts_with(&[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0]);
+        Volume { serial: (own && ntfs).then_some(serial.into()) }
     }
 }
 
-/// Lists the names of one folder. False when the folder cannot be read at all.
-pub(crate) fn names(dir: &Handle, each: &mut dyn FnMut(&OsStr)) -> bool {
-    BUF.with_borrow_mut(|buf| {
-        listing(dir, buf, |_, name| {
-            if !is_dot(name) {
-                each(OsString::from_wide(name).as_os_str());
-            }
-        })
-    })
-}
-
-/// A folder opened by its path. The last part of the path is not followed when it is a link.
-fn open_root(path: &Path) -> io::Result<Handle> {
-    open_path(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-}
-
-/// The place of a removal, opened by its path, only to be asked about and to start from.
-pub(crate) fn open_place(path: &Path) -> io::Result<Handle> {
-    open_path(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-}
-
-fn open_path(path: &Path, access: u32) -> io::Result<Handle> {
+/// Opens a folder by its path, only to be asked about and to start from. A link as the last part is opened itself.
+pub(crate) fn open_path(path: &Path) -> io::Result<Handle> {
     let file = OpenOptions::new()
-        .access_mode(access)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .access_mode(FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
         .open(path)?;
     Ok(OwnedHandle::from(file))
 }
 
-/// Opens the folder of `place` once more, for listing: every handle has its own position in the listing.
-pub(crate) fn reopen(place: &Handle) -> io::Result<Handle> {
-    open_wide(place, &[], FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_DIRECTORY_FILE)
+/// Opens the folder once more, for listing: every handle has its own position in the listing.
+pub(crate) fn reopen(folder: &Handle) -> io::Result<Handle> {
+    open_wide(folder, &[], LIST, FILE_DIRECTORY_FILE)
+}
+
+/// Opens a subfolder for listing. If a link took its place, the link itself is opened, which holds nothing.
+pub(crate) fn open_folder(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
+    open_child(parent, name, LIST, FILE_DIRECTORY_FILE)
+}
+
+/// Opens `name` inside `parent`. Names with a separator or a colon (streams) and `.` or `..` are refused.
+fn open_child(parent: &Handle, name: &OsStr, access: u32, options: u32) -> io::Result<Handle> {
+    let text: Vec<u16> = name.encode_wide().collect();
+    if text.is_empty() || is_dot(&text) || text.iter().any(|c| matches!(c, 0x5c | 0x2f | 0x3a)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain name"));
+    }
+    open_wide(parent, &text, access, options)
+}
+
+/// Opens `text` relative to `parent`, or `parent` itself when it is empty. Never follows a link, never fetches
+/// anything from a cloud.
+fn open_wide(parent: &Handle, text: &[u16], access: u32, options: u32) -> io::Result<Handle> {
+    // Not allowed together with FILE_DIRECTORY_FILE. A folder has nothing to fetch when it is only opened.
+    let no_recall = if options & FILE_DIRECTORY_FILE == 0 { FILE_OPEN_NO_RECALL } else { 0 };
+    let len = u16::try_from(size_of_val(text)).map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename))?;
+    let object_name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: text.as_ptr().cast_mut() };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &object_name,
+        // Exactly the name that was listed: names that differ only in case are possible.
+        Attributes: 0,
+        SecurityDescriptor: null(),
+        SecurityQualityOfService: null(),
+    };
+    let (mut handle, mut io) = (null_mut(), IO_STATUS_BLOCK::default());
+    // SAFETY: everything pointed to lives until the call returns
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut io,
+            null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            options | no_recall | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(status_error(status));
+    }
+    // SAFETY: NtCreateFile succeeded, so the handle is new and owned by nobody else
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn status_error(status: i32) -> io::Error {
+    // SAFETY: only translates a number
+    io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+}
+
+fn query<T>(handle: &Handle, class: FILE_INFORMATION_CLASS, out: &mut T) -> io::Result<()> {
+    let mut io = IO_STATUS_BLOCK::default();
+    // SAFETY: `out` is one of the plain C structs for these questions, the length is its size
+    let status = unsafe {
+        NtQueryInformationFile(handle.as_raw_handle(), &mut io, (out as *mut T).cast(), size_of::<T>() as u32, class)
+    };
+    if status < 0 { Err(status_error(status)) } else { Ok(()) }
+}
+
+/// What the handle says about its file or folder right now.
+pub(crate) fn info(handle: &Handle) -> io::Result<Info> {
+    let mut basic = FILE_BASIC_INFORMATION::default();
+    let mut standard = FILE_STANDARD_INFORMATION::default();
+    query(handle, FileBasicInformation, &mut basic)?;
+    query(handle, FileStandardInformation, &mut standard)?;
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    if basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        query(handle, FileAttributeTagInformation, &mut tag)?;
+    }
+    let mut info = facts(basic.FileAttributes, tag.ReparseTag, standard.EndOfFile, standard.AllocationSize);
+    info.modified = unix_seconds(basic.LastWriteTime);
+    info.names = standard.NumberOfLinks.into();
+    if info.names > 1 && !info.folder {
+        let mut id = FILE_INTERNAL_INFORMATION::default();
+        query(handle, FileInternalInformation, &mut id)?;
+        info.file = Some((0, id.IndexNumber as u64));
+    }
+    Ok(info)
+}
+
+/// Attributes and the kind of reparse point, in our words.
+fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
+    let has = |attribute: u32| attributes & attribute != 0;
+    let reparse = has(FILE_ATTRIBUTE_REPARSE_POINT);
+    // Bit 29 of the tag: stands for another place (symbolic link, junction). Without a tag nobody knows.
+    let link = reparse && (tag == 0 || tag & 0x2000_0000 != 0);
+    let remote = has(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE);
+    // Kinds that are plain files or sockets of this computer. All others belong to a program that keeps the content:
+    // the clouds have 16 tags, and older storage programs have their own.
+    let plain = matches!(tag, IO_REPARSE_TAG_WOF | IO_REPARSE_TAG_DEDUP | IO_REPARSE_TAG_AF_UNIX);
+    Info {
+        folder: has(FILE_ATTRIBUTE_DIRECTORY),
+        link,
+        cloud: !link && (remote || (reparse && !plain)),
+        remote,
+        readonly: has(FILE_ATTRIBUTE_READONLY),
+        bytes: bytes.max(0) as u64,
+        on_disk: on_disk.max(0) as u64,
+        ..Info::default()
+    }
+}
+
+/// From the time of Windows (100 ns since 1601) to seconds since 1970, never below zero.
+fn unix_seconds(filetime: i64) -> i64 {
+    (filetime / 10_000_000 - 11_644_473_600).max(0)
 }
 
 /// The path of an open file or folder as Windows resolves it, without the `\\?\` prefix.
@@ -178,15 +230,13 @@ pub(crate) fn real_path(handle: &Handle) -> io::Result<PathBuf> {
                 FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
             )
         } as usize;
-        if len == 0 {
-            return Err(io::Error::last_os_error());
+        match len {
+            0 => return Err(io::Error::last_os_error()),
+            // The length, without the closing NUL.
+            fits if fits < buf.len() => return Ok(PathBuf::from(plain(&buf[..fits]))),
+            // The size needed, with it.
+            needed => buf.resize(needed + 1, 0),
         }
-        // Too small: `len` is the size needed, with the closing NUL. Otherwise it is the length without it.
-        if len >= buf.len() {
-            buf.resize(len + 1, 0);
-            continue;
-        }
-        return Ok(PathBuf::from(plain(&buf[..len])));
     }
 }
 
@@ -201,135 +251,53 @@ fn plain(path: &[u16]) -> OsString {
     }
 }
 
-/// Opens one child of `parent` for removal. Links are opened themselves, never their target. The handle can be
-/// listed and deleted through.
-pub(crate) fn open_entry(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
-    open_at(parent, name, DELETE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE, 0)
+/// Listing buffer per thread, in units of eight bytes, as the entries want to be aligned.
+const BUFFER: usize = (64 << 10) / 8;
+
+thread_local! {
+    static BUF: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
-/// On Windows the handle from `open_entry` lists as it is.
-pub(crate) fn listable(handle: Handle) -> io::Result<Handle> {
-    Ok(handle)
-}
-
-/// What the handle says about its file or folder right now.
-pub(crate) fn info(handle: &Handle) -> io::Result<Info> {
-    let mut basic = FILE_BASIC_INFORMATION::default();
-    let mut standard = FILE_STANDARD_INFORMATION::default();
-    query(handle, FileBasicInformation, &mut basic)?;
-    query(handle, FileStandardInformation, &mut standard)?;
-    let attrs = basic.FileAttributes;
-    Ok(Info {
-        folder: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
-        link: attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
-        readonly: attrs & FILE_ATTRIBUTE_READONLY != 0,
-        bytes: standard.EndOfFile.max(0) as u64,
-        on_disk: standard.AllocationSize.max(0) as u64,
-        modified: unix_seconds(basic.LastWriteTime),
-    })
-}
-
-/// Deletes the object that `child` is open on. The name is not used again: the handle is the only way in.
-/// A folder goes only when it is empty.
-pub(crate) fn delete(_parent: &Handle, _name: &OsStr, child: &Handle, _folder: bool) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE };
-    // SAFETY: the struct lives through the call and the size passed is its size; the handle is open
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            child.as_raw_handle(),
-            FileDispositionInfoEx,
-            (&raw const disposition).cast(),
-            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-        )
+/// Lists a folder, each child with what Windows says about it (always `Some` here). Goes on as long as `each`
+/// returns true.
+pub(crate) fn list(
+    dir: &Handle,
+    volume: &Volume,
+    each: &mut dyn FnMut(&OsStr, Option<&Info>) -> bool,
+) -> io::Result<()> {
+    // Taken out, not borrowed: `each` is the caller's code and may list something itself.
+    let mut buf = BUF.take();
+    buf.resize(BUFFER, 0);
+    let listed = match batches(dir, &mut buf, FileIdFullDirectoryInformation, volume, each) {
+        // Not every file system knows this way of listing. Asked without the numbers of the files, all do.
+        Err(Failed::First(_)) => batches(dir, &mut buf, FileFullDirectoryInformation, volume, each),
+        other => other,
     };
-    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    BUF.set(buf);
+    listed.map_err(|(Failed::First(e) | Failed::Later(e))| e)
 }
 
-/// Opens `name` inside `parent` without following it. Names with a separator, a colon (streams) or as `.`/`..`
-/// are refused before anything is asked of the system.
-fn open_at(parent: &Handle, name: &OsStr, access: u32, options: u32) -> io::Result<Handle> {
-    let text: Vec<u16> = name.encode_wide().collect();
-    if name.is_empty() || name == "." || name == ".." || name.encode_wide().any(|c| matches!(c, 0x5c | 0x2f | 0x3a)) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain name"));
-    }
-    open_wide(parent, &text, access, options)
+/// Before the first entry, or after some were reported.
+enum Failed {
+    First(io::Error),
+    Later(io::Error),
 }
 
-/// Opens `text` relative to `parent`. Empty text opens `parent` itself again.
-fn open_wide(parent: &Handle, text: &[u16], access: u32, options: u32) -> io::Result<Handle> {
-    let len = u16::try_from(size_of_val(text)).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let object_name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: text.as_ptr().cast_mut() };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &object_name,
-        // Exactly the name that was listed: names that differ only in case are possible.
-        Attributes: 0,
-        SecurityDescriptor: null(),
-        SecurityQualityOfService: null(),
-    };
-    let (mut handle, mut io) = (null_mut(), IO_STATUS_BLOCK::default());
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    // SAFETY: everything pointed to lives until the call returns; the handle is owned from here on when it is valid
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            access,
-            &attributes,
-            &mut io,
-            null(),
-            0,
-            share,
-            FILE_OPEN,
-            options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            null(),
-            0,
-        )
-    };
-    if status < 0 {
-        return Err(status_error(status));
-    }
-    // SAFETY: NtCreateFile succeeded, so the handle is new and owned by nobody else
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-}
-
-/// What a compressed or sparse file really takes up, read through the handle of its parent.
-fn packed_size(dir: &Handle, name: &OsStr) -> Option<u64> {
-    let file = open_at(dir, name, FILE_READ_ATTRIBUTES, FILE_NON_DIRECTORY_FILE).ok()?;
-    let mut packed = FILE_COMPRESSION_INFORMATION::default();
-    query(&file, FileCompressionInformation, &mut packed).ok()?;
-    Some(packed.CompressedFileSize.max(0) as u64)
-}
-
-fn query<T>(handle: &Handle, class: FILE_INFORMATION_CLASS, out: &mut T) -> io::Result<()> {
-    let mut io = IO_STATUS_BLOCK::default();
-    // SAFETY: `out` is a plain C struct, the length is its size, and it lives through the call
-    let status = unsafe {
-        NtQueryInformationFile(handle.as_raw_handle(), &mut io, (out as *mut T).cast(), size_of::<T>() as u32, class)
-    };
-    if status < 0 { Err(status_error(status)) } else { Ok(()) }
-}
-
-/// The Win32 error that `why_of` reads, for the few NTSTATUS values that removal tells apart.
-fn status_error(status: i32) -> io::Error {
-    let code = match status {
-        STATUS_SHARING_VIOLATION => 32,
-        STATUS_ACCESS_DENIED => 5,
-        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND | STATUS_NO_SUCH_FILE => 2,
-        STATUS_DIRECTORY_NOT_EMPTY => 145,
-        _ => 1,
-    };
-    io::Error::from_raw_os_error(code)
-}
-
-/// Lists `dir` in batches, one NtQueryDirectoryFile call each, until Windows says there is no more.
-/// Returns false when the folder cannot be read at all.
-fn listing(dir: &Handle, buf: &mut [u64], mut each: impl FnMut(&FILE_ID_FULL_DIR_INFORMATION, &[u16])) -> bool {
-    let len = size_of_val(buf) as u32;
+/// One call per batch, until Windows says there is no more.
+fn batches(
+    dir: &Handle,
+    buf: &mut [u64],
+    class: FILE_INFORMATION_CLASS,
+    volume: &Volume,
+    each: &mut dyn FnMut(&OsStr, Option<&Info>) -> bool,
+) -> Result<(), Failed> {
     let mut first = true;
+    // Reused for every name: most are valid UTF-16 and need no memory of their own.
+    let mut text = String::new();
+    let mut exact = OsString::new();
     loop {
         let mut io = IO_STATUS_BLOCK::default();
-        // SAFETY: `buf` is aligned to eight bytes and `len` bytes long; the handle is open
+        // SAFETY: the buffer is aligned to eight bytes and has the length passed, the handle is open for listing
         let status = unsafe {
             NtQueryDirectoryFile(
                 dir.as_raw_handle(),
@@ -338,38 +306,82 @@ fn listing(dir: &Handle, buf: &mut [u64], mut each: impl FnMut(&FILE_ID_FULL_DIR
                 null(),
                 &mut io,
                 buf.as_mut_ptr().cast(),
-                len,
-                FileIdFullDirectoryInformation,
+                size_of_val(buf) as u32,
+                class,
                 false,
                 null(),
-                false,
+                first,
             )
         };
-        if status != STATUS_SUCCESS || io.Information == 0 {
-            return !first || status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE;
+        if status == STATUS_NO_MORE_FILES || (first && status == STATUS_NO_SUCH_FILE) {
+            return Ok(());
+        }
+        let fail = if first { Failed::First } else { Failed::Later };
+        if status != STATUS_SUCCESS {
+            return Err(fail(status_error(status)));
         }
         first = false;
-        let base = buf.as_ptr().cast::<u8>();
-        let mut at = 0;
+        let mut rest = buf.get(..io.Information.div_ceil(8)).unwrap_or(buf);
         loop {
-            // SAFETY: NtQueryDirectoryFile filled the buffer with a chain of such entries, each followed by its name
-            let (e, name) = unsafe {
-                let e = &*base.add(at).cast::<FILE_ID_FULL_DIR_INFORMATION>();
-                let name =
-                    std::slice::from_raw_parts((&raw const e.FileName).cast::<u16>(), e.FileNameLength as usize / 2);
-                (e, name)
+            let Some((entry, name, next)) = entry(rest, class) else {
+                return Err(Failed::Later(io::ErrorKind::InvalidData.into()));
             };
-            each(e, name);
-            if e.NextEntryOffset == 0 {
-                break;
+            if !is_dot(name) {
+                let mut info = facts(entry.FileAttributes, entry.EaSize, entry.EndOfFile, entry.AllocationSize);
+                info.modified = unix_seconds(entry.LastWriteTime);
+                let shown = name_of(name, &mut text, &mut exact);
+                if !info.folder && !info.link {
+                    // Of compressed and sparse files the listing does not say what they really take up.
+                    if entry.FileAttributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+                        info.on_disk = packed_size(dir, shown).unwrap_or(info.on_disk);
+                    }
+                    if class == FileIdFullDirectoryInformation {
+                        info.file = volume.serial.map(|serial| (serial, rest[9]));
+                    }
+                }
+                if !each(shown, Some(&info)) {
+                    return Ok(());
+                }
             }
-            at += e.NextEntryOffset as usize;
+            match next {
+                Some(next) => rest = next,
+                None => break,
+            }
         }
     }
 }
 
-/// The name as an `OsStr`. Plain UTF-16 goes through `text`, which keeps its capacity. A name with unpaired
-/// surrogates is kept exactly, in `exact`.
+/// The first entry in `rest`, its name, and what follows. `None` when the entry does not fit in there, which no file
+/// system should do.
+///
+/// Both ways of listing start alike. The one with numbers has the number of the file at byte 72 and the name at 80,
+/// the other has the name at 68.
+#[allow(clippy::type_complexity)]
+fn entry(rest: &[u64], class: FILE_INFORMATION_CLASS) -> Option<(FILE_FULL_DIR_INFORMATION, &[u16], Option<&[u64]>)> {
+    const HEAD: usize = size_of::<FILE_FULL_DIR_INFORMATION>();
+    let len = size_of_val(rest);
+    let name_at = if class == FileIdFullDirectoryInformation { 80 } else { 68 };
+    if len < HEAD.max(name_at) {
+        return None;
+    }
+    let base = rest.as_ptr().cast::<u8>();
+    // SAFETY: `rest` holds at least that many bytes, and the struct is made of numbers, so any bytes are valid
+    let entry = unsafe { base.cast::<FILE_FULL_DIR_INFORMATION>().read_unaligned() };
+    let name_len = entry.FileNameLength as usize;
+    if name_len > len - name_at {
+        return None;
+    }
+    // SAFETY: the name lies in `rest`, as just checked, and both offsets are even
+    let name = unsafe { std::slice::from_raw_parts(base.add(name_at).cast::<u16>(), name_len / 2) };
+    let next = match entry.NextEntryOffset as usize {
+        0 => None,
+        offset if offset.is_multiple_of(8) => Some(rest.get(offset / 8..)?),
+        _ => return None,
+    };
+    Some((entry, name, next))
+}
+
+/// The name as an `OsStr`. Valid UTF-16 goes through `text`, which keeps its memory. Any other name is kept exactly.
 fn name_of<'a>(name: &[u16], text: &'a mut String, exact: &'a mut OsString) -> &'a OsStr {
     text.clear();
     if char::decode_utf16(name.iter().copied()).all(|c| c.map(|c| text.push(c)).is_ok()) {
@@ -380,10 +392,141 @@ fn name_of<'a>(name: &[u16], text: &'a mut String, exact: &'a mut OsString) -> &
 }
 
 fn is_dot(name: &[u16]) -> bool {
-    name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16]
+    matches!(name, [0x2e] | [0x2e, 0x2e])
 }
 
-/// From the time of Windows (100 ns since 1601) to seconds since 1970, never below zero.
-fn unix_seconds(filetime: i64) -> i64 {
-    (filetime / 10_000_000 - 11_644_473_600).max(0)
+/// What a compressed or sparse file really takes up. Asking does not fetch anything.
+fn packed_size(dir: &Handle, name: &OsStr) -> Option<u64> {
+    let file = open_child(dir, name, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_NON_DIRECTORY_FILE).ok()?;
+    let mut packed = FILE_COMPRESSION_INFORMATION::default();
+    query(&file, FileCompressionInformation, &mut packed).ok()?;
+    Some(packed.CompressedFileSize.max(0) as u64)
+}
+
+/// Opens a file for removal and says what it is now. It is removed through this handle, whatever happens to its name.
+pub(crate) fn look(parent: &Handle, name: &OsStr) -> io::Result<(File, Info)> {
+    let file = open_child(parent, name, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0)?;
+    let info = info(&file)?;
+    Ok((file, info))
+}
+
+/// Where the file is now, by its handle.
+pub(crate) fn path_of(_: &Handle, _: &OsStr, file: File) -> io::Result<PathBuf> {
+    real_path(&file)
+}
+
+pub(crate) fn delete_file(_: &Handle, _: &OsStr, file: File) -> io::Result<()> {
+    delete(&file, 0).map_err(|e| match e.raw_os_error() {
+        // The right to remove it was checked when it was opened. What is left is a program that runs from it.
+        Some(code) if code as u32 == ERROR_ACCESS_DENIED => {
+            io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32)
+        }
+        _ => e,
+    })
+}
+
+/// Removes a folder that is empty. On a folder, read-only only means that it has an icon or a name of its own.
+pub(crate) fn delete_folder(_: &Handle, _: &OsStr, folder: Handle) -> io::Result<()> {
+    delete_place(folder)
+}
+
+/// Removes the folder a place stands for, if it is empty.
+pub(crate) fn delete_place(place: Handle) -> io::Result<()> {
+    let folder = open_wide(&place, &[], DELETE | SYNCHRONIZE, FILE_DIRECTORY_FILE)?;
+    drop(place);
+    delete(&folder, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE)
+}
+
+/// Removes what the handle is open on. It is gone when the handle is closed.
+fn delete(handle: &Handle, more: u32) -> io::Result<()> {
+    // The name goes at once, even while a virus scanner still has the file open. Only then can its folder go too.
+    let flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | more;
+    match set(handle, FileDispositionInfoEx, &FILE_DISPOSITION_INFO_EX { Flags: flags }) {
+        Err(e) if !matches!(e.raw_os_error().map(|c| c as u32), Some(ERROR_ACCESS_DENIED | ERROR_DIR_NOT_EMPTY)) => {
+            // FAT, exFAT and most shares only know the old way.
+            set(handle, FileDispositionInfo, &FILE_DISPOSITION_INFO { DeleteFile: true })
+        }
+        done => done,
+    }
+}
+
+fn set<T>(handle: &Handle, class: FILE_INFO_BY_HANDLE_CLASS, value: &T) -> io::Result<()> {
+    // SAFETY: `value` is the plain C struct of this class, the length is its size, and the handle is open
+    let ok = unsafe {
+        SetFileInformationByHandle(handle.as_raw_handle(), class, (value as *const T).cast(), size_of::<T>() as u32)
+    };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Windows has no limit worth raising.
+pub(crate) fn allow_many_handles() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both ways of listing say the same. The second one is for file systems that do not know the first.
+    #[test]
+    fn both_ways_of_listing() {
+        let dir = open_path(&std::env::temp_dir()).and_then(|dir| reopen(&dir)).unwrap();
+        let listed = |class| {
+            let mut found = Vec::new();
+            let mut buf = vec![0; BUFFER];
+            let each = &mut |name: &OsStr, info: Option<&Info>| {
+                found.push((name.to_os_string(), info.unwrap().folder));
+                true
+            };
+            assert!(batches(&dir, &mut buf, class, &Volume::default(), each).is_ok());
+            found
+        };
+        // Other tests create and remove folders there meanwhile, so only what is not theirs is compared.
+        let stable = |list: Vec<(OsString, bool)>| {
+            list.into_iter().filter(|(name, _)| !name.to_string_lossy().starts_with("files-test")).collect::<Vec<_>>()
+        };
+        let (one, two) = (FileIdFullDirectoryInformation, FileFullDirectoryInformation);
+        assert!((0..20).any(|_| stable(listed(one)) == stable(listed(two))));
+    }
+
+    /// What does not fit into the buffer is refused, not read.
+    #[test]
+    fn broken_entries() {
+        let mut buf = vec![0u64; 12];
+        let with_name = |len: u64| len << 32;
+        buf[7] = with_name(16);
+        assert!(
+            entry(&buf, FileIdFullDirectoryInformation)
+                .is_some_and(|(_, name, next)| name.len() == 8 && next.is_none())
+        );
+        assert!(entry(&buf[..9], FileIdFullDirectoryInformation).is_none());
+        buf[7] = with_name(18);
+        assert!(entry(&buf, FileIdFullDirectoryInformation).is_none());
+        buf[7] = with_name(u32::MAX.into());
+        assert!(entry(&buf, FileFullDirectoryInformation).is_none());
+        buf[7] = 0;
+        for next in [4, 104, u32::MAX.into()] {
+            buf[0] = next;
+            assert!(entry(&buf, FileFullDirectoryInformation).is_none(), "{next}");
+        }
+    }
+
+    #[test]
+    fn kinds_of_reparse_points() {
+        let of = |attributes, tag| {
+            let info = facts(attributes | FILE_ATTRIBUTE_REPARSE_POINT, tag, 0, 0);
+            (info.link, info.cloud, info.remote)
+        };
+        assert_eq!(of(0, 0xA000_000C), (true, false, false), "symbolic link");
+        assert_eq!(of(0, 0xA000_0003), (true, false, false), "junction");
+        assert_eq!(of(0, 0), (true, false, false), "unknown");
+        assert_eq!(of(0, 0x9000_601A), (false, true, false), "OneDrive, content is here");
+        assert_eq!(of(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 0x9000_601A), (false, true, true), "OneDrive, it is not");
+        assert_eq!(of(0, IO_REPARSE_TAG_WOF), (false, false, false), "compressed by Windows");
+    }
+
+    #[test]
+    fn paths_without_prefix() {
+        let of = |path: &str| plain(&path.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(of(r"\\?\C:\x"), r"C:\x");
+        assert_eq!(of(r"\\?\UNC\server\share\x"), r"\\server\share\x");
+    }
 }
