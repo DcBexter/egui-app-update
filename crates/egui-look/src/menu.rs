@@ -73,7 +73,24 @@ fn closed_by_keyboard(ui: &Ui, button: &Response) -> bool {
 
 /// Instead of `response.context_menu`.
 pub fn context_menu<R>(response: &Response, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
-    Popup::context_menu(response).show(|ui| menu_rows(ui, None, content))
+    let mut menu = Popup::context_menu(response);
+    let by_keyboard = by_keyboard(response);
+    if response.secondary_clicked() {
+        response.ctx.data_mut(|data| data.remove::<bool>(by_keyboard));
+    } else if response.ctx.data(|data| data.get_temp::<bool>(by_keyboard)).is_some() {
+        menu = menu.at_position(response.rect.left_bottom() + vec2(response.rect.height(), 0.0));
+    }
+    menu.show(|ui| menu_rows(ui, None, content))
+}
+
+/// Opens the [`context_menu`] of this below it, for the menu key and Shift+F10. Before `context_menu` is called for it.
+pub fn open_context_menu(response: &Response) {
+    response.ctx.data_mut(|data| data.insert_temp(by_keyboard(response), true));
+    Popup::open_id(&response.ctx, Popup::default_response_id(response));
+}
+
+fn by_keyboard(response: &Response) -> Id {
+    response.id.with("menu by keyboard")
 }
 
 /// What is in a menu, for a [`Popup`] of the program's own. `beside` is the button it opens at, which it leaves free.

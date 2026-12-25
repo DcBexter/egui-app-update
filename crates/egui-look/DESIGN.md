@@ -33,6 +33,7 @@ Die Dichte ändert Schrift, Höhe und Abstände gemeinsam. Ein Programm wählt e
 | `bar_button` | farbiger Knopf in der Menüleiste, etwa für eine neue Version |
 | `menu_bar` | statt `egui::MenuBar`: dort bleiben neben dem Text nur 2 Pixel |
 | `menu_button`, `context_menu` | statt `ui.menu_button` und `response.context_menu`: dort verdeckt ein hohes Menü in einem kleinen Fenster die Menüleiste, und das Ende ist nicht zu erreichen |
+| `open_context_menu` | öffnet das Kontextmenü mit der Tastatur (Menütaste, Umschalt+F10), unter dem, wozu es gehört |
 | `menu_rows` | dasselbe für den Inhalt eines eigenen `egui::Popup::menu` |
 | `menu_check`, `menu_radio` | statt `ui.checkbox` und `ui.radio` in Menüs: dort hat ein Kästchen mit und ohne Haken dieselbe Farbe |
 | `BandButton` | Menüband: großes Symbol mit Text darunter, für das, was man ständig braucht. In einem Menü wird daraus ein Eintrag |

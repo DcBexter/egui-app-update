@@ -10,6 +10,9 @@ repository.workspace = true
 files = ["dep:files"]
 look = ["dep:egui-look"]
 settings = ["dep:app-settings"]
+space = ["dep:space"]
+space-terminal = ["space", "dep:space-terminal"]
+space-window = ["space", "dep:space-window"]
 update = ["dep:egui-app-update"]
 window = ["dep:egui-window"]
 
@@ -19,3 +22,6 @@ files = { workspace = true, optional = true }
 egui-app-update = { workspace = true, optional = true }
 egui-look = { workspace = true, optional = true }
 egui-window = { workspace = true, optional = true }
+space = { workspace = true, optional = true }
+space-terminal = { workspace = true, optional = true }
+space-window = { workspace = true, optional = true }

@@ -342,7 +342,8 @@ fn unreadable_folder_is_reported() {
     let locked = dir.join("sub/empty");
     fs::write(locked.join("hidden.log"), b"12345").unwrap();
     lock_up(&locked, true);
-    let as_root = fs::read_dir(&locked).is_ok();
+    // Under Windows an administrator with the right for backups can list it as well. That changes nothing here.
+    let as_root = cfg!(unix) && fs::read_dir(&locked).is_ok();
     let sum = measure(&dir, &GO);
     let tree = tree::build(&dir, 9, &GO);
     let alone = measure(&locked, &GO);
@@ -795,6 +796,42 @@ fn any_number_of_threads_counts_the_same() {
     assert_eq!(tree.sum, measure(&dir, &GO));
     assert_eq!((tree.children.len(), &*tree.children[0].name), (201, OsStr::new("many199")));
     assert_eq!((tree.children[0].sum.bytes, tree.children[0].children.len()), (995, 0));
+}
+
+/// What a tree is built from: numbers of folders without a gap, and what names of one file have in common.
+#[test]
+fn a_tree_can_be_built_from_the_entries() {
+    let dir = scratch();
+    for i in 0..30 {
+        fs::create_dir_all(dir.join(format!("n{i}/.inner"))).unwrap();
+        fs::write(dir.join(format!("n{i}/.inner/x")), vec![0u8; i]).unwrap();
+    }
+    fs::hard_link(dir.join("n3/.inner/x"), dir.join("again")).unwrap();
+    type Seen = Vec<(String, u32, u32, Option<u64>, bool)>;
+    let each = |seen: &mut Seen, e: &Entry| {
+        assert!(!e.unread());
+        seen.push((e.name.to_string_lossy().into(), e.number(), e.within(), e.file(), e.hidden()));
+        Go::Into
+    };
+    let parts = walk_with(&dir, &GO, 0, &Vec::new, &each);
+    // a thread reports one folder to its end
+    for part in &parts {
+        let mut folders: Vec<u32> = part.iter().map(|e| e.2).collect();
+        folders.dedup();
+        let runs = folders.len();
+        folders.sort_unstable();
+        folders.dedup();
+        assert_eq!(folders.len(), runs);
+    }
+    let all: Seen = parts.into_iter().flatten().collect();
+    let mut numbers: Vec<u32> = all.iter().map(|e| e.1).filter(|&n| n != 0).collect();
+    numbers.sort_unstable();
+    assert!(numbers.iter().copied().eq(1..=numbers.len() as u32) && numbers.len() >= 60);
+    let again = all.iter().find(|e| e.0 == "again").unwrap();
+    let same: Vec<_> = all.iter().filter(|e| e.3.is_some() && e.3 == again.3).collect();
+    assert_eq!(same.len(), 2);
+    let inner = all.iter().find(|e| e.1 == same.iter().find(|e| e.0 == "x").unwrap().2).unwrap();
+    assert_eq!((&*inner.0, inner.4), (".inner", cfg!(not(windows))));
 }
 
 /// Stopped from outside, by the caller's answer, or by a panic of the caller: nobody may wait for ever.

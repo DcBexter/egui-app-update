@@ -24,6 +24,9 @@ Hier steht einmal, was sonst in jedem Programm von [DcBexter](https://dcbexter.g
 | `update` | `rust_bausteine::update` | [Updates, Zurückrollen und Über-Fenster](crates/egui-app-update/README.md) |
 | `window` | `rust_bausteine::window` | [Fenster öffnen, auch ohne Grafiktreiber, mit passender Titelleiste](crates/egui-window/README.md) |
 | `files` | `rust_bausteine::files` | [Ordner lesen, messen und sicher löschen](crates/files/README.md) |
+| `space` | `rust_bausteine::space` | [Speicherplatz: Laufwerke einlesen, durchsuchen, Duplikate finden](crates/space/README.md) |
+| `space-window` | `rust_bausteine::space_window` | [Ansicht dazu für egui, mit Kachelkarte](crates/space-window/README.md) |
+| `space-terminal` | `rust_bausteine::space_terminal` | [Ansicht dazu für das Terminal](crates/space-terminal/README.md) |
 
 Auch das Windows-Setup, die Linux-Pakete und der [Ablauf vom Prüfen bis zum Release](ablauf/README.md) kommen von hier.
 

@@ -17,3 +17,6 @@ egui-look = { path = "crates/egui-look" }
 egui-app-update = { path = "crates/egui-app-update" }
 egui-window = { path = "crates/egui-window" }
 files = { path = "crates/files" }
+space = { path = "crates/space" }
+space-terminal = { path = "crates/space-terminal" }
+space-window = { path = "crates/space-window" }

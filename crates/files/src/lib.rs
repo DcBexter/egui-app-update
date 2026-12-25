@@ -150,6 +150,39 @@ impl<'a> Entry<'a> {
         self.info.special
     }
 
+    /// The system keeps it out of sight: hidden or its own on Windows, a name that starts with a dot on Linux.
+    pub fn hidden(&self) -> bool {
+        self.info.hidden || (cfg!(not(windows)) && self.name.as_encoded_bytes().starts_with(b"."))
+    }
+
+    /// The number of this folder, as `within` of everything in it names it. Each is larger than that of the folder it
+    /// is in, and none is left out. Zero for everything `walk_with` does not go into by itself.
+    pub fn number(&self) -> u32 {
+        self.id
+    }
+
+    /// The number of the folder this entry is in, zero for the one `walk_with` started from.
+    pub fn within(&self) -> u32 {
+        self.within
+    }
+
+    /// This is not an entry of its own: the folder `within` stands for could not be opened, or not read to its end.
+    pub fn unread(&self) -> bool {
+        self.lost
+    }
+
+    /// What all names of one file have in common (hard links) and other files on its drive do not. `None` when the file
+    /// has only this name, or where files have no numbers. On Windows a listing does not say how many names a file has,
+    /// so there it is known of nearly every file.
+    pub fn file(&self) -> Option<u64> {
+        // On NTFS and Linux the first part is the same for the whole drive, so these stay as different as they were.
+        // Only the 128 bits of ReFS, and shares, are folded: two of a million files are taken for one once in 37
+        // million times.
+        let (volume, number) = self.info.file?;
+        let high = (number >> 64) as u64;
+        Some(number as u64 ^ high.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ volume.wrapping_mul(0xD6E8_FEB8_6659_FD93))
+    }
+
     /// `remove` does not ask about this entry again: when it is accepted now, it goes next. About files and links it
     /// asks twice, the first time while it lists the folder.
     pub fn last(&self) -> bool {
@@ -194,6 +227,23 @@ pub fn walk(folder: &Path, each: &(dyn Fn(&Entry) -> Go + Sync)) {
     crawl(folder, &AtomicBool::new(false), threads(), &|| (), &|_: &mut (), entry: &Entry| each(entry));
 }
 
+/// Like `walk`, for whoever builds something of their own from the entries: every thread keeps a state, begun by `init`,
+/// and all of them are returned. A thread reports one folder to its end before the next. `threads` at once, zero for
+/// one per core. `stop` ends it early.
+///
+/// On Windows this also goes into folders that are locked for administrators, as programs for backups do, while the
+/// program has switched on the right for that. Nothing else here does, `remove` least of all.
+pub fn walk_with<S: Send>(
+    folder: &Path,
+    stop: &AtomicBool,
+    threads: usize,
+    init: &(dyn Fn() -> S + Sync),
+    each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
+) -> Vec<S> {
+    let threads = if threads == 0 { pool::threads() } else { threads };
+    crawl_by(sys::open_to_look, folder, stop, threads, init, each)
+}
+
 /// Volume and number: what the names of one file have in common.
 pub(crate) type FileId = (u64, u128);
 
@@ -210,6 +260,8 @@ pub(crate) struct Info {
     /// The content is not on this computer: listing or reading it would fetch it.
     pub remote: bool,
     pub readonly: bool,
+    /// See `Entry::hidden`. On Linux only the name says so.
+    pub hidden: bool,
     pub bytes: u64,
     pub on_disk: u64,
     pub modified: i64,
@@ -232,6 +284,7 @@ impl Default for Info {
             cloud: false,
             remote: false,
             readonly: false,
+            hidden: false,
             bytes: 0,
             on_disk: 0,
             modified: 0,
@@ -277,10 +330,33 @@ pub(crate) fn crawl<S: Send>(
     init: &(dyn Fn() -> S + Sync),
     each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
 ) -> Vec<S> {
+    let open: Open = |parent, name| name.map_or_else(|| sys::reopen(parent), |name| sys::open_folder(parent, name));
+    crawl_by(open, folder, stop, threads, init, each)
+}
+
+/// Opens a subfolder for listing, or without a name the folder itself.
+type Open = fn(&sys::Handle, Option<&OsStr>) -> io::Result<sys::Handle>;
+
+/// What all threads of one `crawl` share.
+struct Crawl<'a> {
+    open: Open,
+    volume: sys::Volume,
+    ids: AtomicU32,
+    stop: &'a AtomicBool,
+}
+
+fn crawl_by<S: Send>(
+    open: Open,
+    folder: &Path,
+    stop: &AtomicBool,
+    threads: usize,
+    init: &(dyn Fn() -> S + Sync),
+    each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
+) -> Vec<S> {
     if stop.load(Relaxed) {
         return Vec::new();
     }
-    let root = match open_plain(folder).and_then(|root| sys::reopen(&root)) {
+    let root = match open_plain(folder).and_then(|root| open(&root, None)) {
         Ok(root) => root,
         Err(_) => {
             let mut state = init();
@@ -290,11 +366,10 @@ pub(crate) fn crawl<S: Send>(
         }
     };
     let _many = sys::many_handles();
-    let volume = sys::Volume::of(&root);
-    let ids = AtomicU32::new(1);
+    let job = Crawl { open, volume: sys::Volume::of(&root), ids: AtomicU32::new(1), stop };
     let root = Dir { path: folder.to_path_buf(), name: OsString::new(), from: From::Open(root), id: 0 };
     spread(vec![root], stop, threads, Start::Here, init, &|dir: Dir, state: &mut S, found: &mut Vec<Dir>| {
-        read(dir, &volume, &ids, stop, state, each, found)
+        read(&job, dir, state, each, found)
     })
 }
 
@@ -310,23 +385,15 @@ pub(crate) fn open_plain(folder: &Path) -> io::Result<sys::Handle> {
 }
 
 /// Lists one folder and reports its children. The folders to go into are added to `found`.
-fn read<S>(
-    dir: Dir,
-    volume: &sys::Volume,
-    ids: &AtomicU32,
-    stop: &AtomicBool,
-    state: &mut S,
-    each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
-    found: &mut Vec<Dir>,
-) {
+fn read<S>(job: &Crawl, dir: Dir, state: &mut S, each: &(dyn Fn(&mut S, &Entry) -> Go + Sync), found: &mut Vec<Dir>) {
     let opened = match dir.from {
         From::Open(handle) => Ok(handle),
-        From::Parent(parent) => sys::open_folder(&parent, &dir.name),
+        From::Parent(parent) => (job.open)(&parent, Some(&dir.name)),
     };
     let mut report = |entry: &Entry| {
         let go = each(state, entry);
         if matches!(go, Go::Stop) {
-            stop.store(true, Relaxed);
+            job.stop.store(true, Relaxed);
         }
         go
     };
@@ -338,8 +405,8 @@ fn read<S>(
             return;
         }
     };
-    let listed = sys::list(&handle, volume, &mut |name, info| {
-        if stop.load(Relaxed) {
+    let listed = sys::list(&handle, &job.volume, &mut |name, info| {
+        if job.stop.load(Relaxed) {
             return false;
         }
         let Some(info) = info else {
@@ -347,7 +414,7 @@ fn read<S>(
             return true;
         };
         let enter = info.enters();
-        let id = if enter { ids.fetch_add(1, Relaxed) } else { 0 };
+        let id = if enter { job.ids.fetch_add(1, Relaxed) } else { 0 };
         let go = report(&Entry { id, within: dir.id, ..Entry::new(&dir.path, name, info) });
         if enter && !info.remote && matches!(go, Go::Into) {
             let (path, name) = (dir.path.join(name), name.to_os_string());

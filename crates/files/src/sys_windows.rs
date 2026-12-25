@@ -19,9 +19,9 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_BASIC_INFORMATION, FILE_COMPRESSION_INFORMATION, FILE_DIRECTORY_FILE, FILE_FULL_DIR_INFORMATION,
     FILE_ID_INFORMATION, FILE_INFORMATION_CLASS, FILE_INTERNAL_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_BY_FILE_ID, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
-    FILE_STANDARD_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAttributeTagInformation, FileBasicInformation,
-    FileCompressionInformation, FileFullDirectoryInformation, FileIdExtdDirectoryInformation,
+    FILE_OPEN_BY_FILE_ID, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
+    FILE_RENAME_INFORMATION, FILE_STANDARD_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAttributeTagInformation,
+    FileBasicInformation, FileCompressionInformation, FileFullDirectoryInformation, FileIdExtdDirectoryInformation,
     FileIdFullDirectoryInformation, FileIdInformation, FileInternalInformation, FileRenameInformation,
     FileStandardInformation, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile, NtSetInformationFile,
 };
@@ -30,16 +30,17 @@ use windows_sys::Win32::Foundation::{
     STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_SUCCESS, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
-    FileRemoteProtocolInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-    MAXIMUM_REPARSE_DATA_BUFFER_SIZE, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
+    DELETE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileRemoteProtocolInfo, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, SYNCHRONIZE,
+    SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -150,6 +151,14 @@ pub(crate) fn reopen(folder: &Handle) -> io::Result<Handle> {
 /// Opens a subfolder for listing. If a link took its place, the link itself is opened, which holds nothing.
 pub(crate) fn open_folder(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
     open_child(parent, name, LIST, FILE_DIRECTORY_FILE)
+}
+
+/// Opens a subfolder, or without a name the folder itself, only to look at what is in it: locked ones as well, when
+/// the program has switched on the right for backups. The two above never do that, whatever is switched on: what the
+/// person may not even see must not be removed.
+pub(crate) fn open_to_look(parent: &Handle, name: Option<&OsStr>) -> io::Result<Handle> {
+    let options = FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT;
+    name.map_or_else(|| open_wide(parent, &[], LIST, options), |name| open_child(parent, name, LIST, options))
 }
 
 /// Opens `name` inside `parent`. Names with a separator or a colon (streams) and `.` or `..` are refused.
@@ -325,6 +334,7 @@ fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
         cloud,
         remote,
         readonly: has(FILE_ATTRIBUTE_READONLY),
+        hidden: has(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM),
         bytes: bytes.max(0) as u64,
         on_disk: on_disk.max(0) as u64,
         ..Info::default()
@@ -567,6 +577,15 @@ fn entry(rest: &[u64], class: FILE_INFORMATION_CLASS) -> Option<(FILE_FULL_DIR_I
 
 /// The name as an `OsStr`. Valid UTF-16 goes through `text`, which keeps its memory. Any other name is kept exactly.
 fn name_of<'a>(name: &[u16], text: &'a mut String, exact: &'a mut OsString) -> &'a OsStr {
+    // Nearly all names are plain ASCII. Letter by letter they take as long as everything else here, which counts in a
+    // folder with hundred thousands of entries: only one thread can list it.
+    if name.iter().fold(0, |all, unit| all | unit) < 128 {
+        let mut ascii = std::mem::take(text).into_bytes();
+        ascii.clear();
+        ascii.extend(name.iter().map(|&unit| unit as u8));
+        *text = String::from_utf8(ascii).unwrap_or_default();
+        return OsStr::new(text.as_str());
+    }
     text.clear();
     if char::decode_utf16(name.iter().copied()).all(|c| c.map(|c| text.push(c)).is_ok()) {
         return OsStr::new(text.as_str());

@@ -35,6 +35,7 @@ for skip in &gone.skipped {
 - **Sockets, Pipes, Geräte** und Arten, die nur ein anderes Programm kennt, meldet `special()`. Sie werden nicht gezählt und nie gelöscht.
 - **Eine Datei mit mehreren Namen** (Hardlink) zählt ihre Bytes einmal, auf NTFS, ReFS, Freigaben und unter Linux. Für eigene Summen über `walk` gibt es dafür `HardLinks`.
 - **Was sich nicht lesen lässt**, steht in `denied` und fehlt nicht einfach. Auch ein Ordner, den es nicht gibt, zählt dort als einer.
+- **Eigene Auswertung:** `walk_with` gibt jedem Thread einen eigenen Zustand und liefert am Ende alle. `number` und `within` sagen, welcher Eintrag in welchem Ordner liegt, `file`, welche Namen zu derselben Datei gehören. Hat das Programm unter Windows das Recht für Sicherungen eingeschaltet, liest `walk_with` auch gesperrte Ordner. `remove` tut das nie: Was gesperrt ist, bleibt liegen und steht in `skipped`.
 - `tree::build` liefert den ganzen Ordner als Baum mit Summen, `drives` alle Laufwerke mit ihrer Art, ohne auf Netzlaufwerke zu warten.
 
 ## Löschen

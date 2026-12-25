@@ -1,0 +1,19 @@
+[package]
+name = "space-window"
+description = "The view of space for programs with egui: drives, folders, files, duplicates and a map of tiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+egui.workspace = true
+egui-look.workspace = true
+serde = { version = "1", features = ["derive"] }
+space.workspace = true
+
+[dev-dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+egui_kittest.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
