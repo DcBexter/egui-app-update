@@ -1,5 +1,5 @@
 //! What the keyboard does in a [`dialog`](crate::dialog), and where it goes after dialogs and menus.
-use egui::{Context, Event, Id, InputState, Key, Popup, Response, Ui, ViewportId, text_edit::TextEditState};
+use egui::{Context, Event, Id, InputState, Key, Memory, Popup, Response, Ui, ViewportId, text_edit::TextEditState};
 
 /// What a block of a dialog is for.
 #[derive(Clone, Copy, PartialEq)]
@@ -163,9 +163,10 @@ pub(crate) fn end(ui: &Ui) {
             return;
         };
         let typing = dialog.held.filter(|id| is_text(ctx, *id));
+        let in_front = |memory: &Memory| memory.top_modal_layer() == Some(ui.layer_id());
         if let Some(id) = typing
             && ctx.input(enter)
-            && ctx.memory(|memory| memory.focused().is_none())
+            && ctx.memory(|memory| memory.focused().is_none() && in_front(memory))
         {
             ctx.memory_mut(|memory| memory.request_focus(id));
             dialog.enter_is_used = true;
@@ -502,6 +503,28 @@ mod tests {
         assert!(rig.get_by_label("Yes").is_focused());
         press(&mut rig, Key::Enter);
         assert!(!rig.state().open && rig.get_by_label("Open").is_focused());
+    }
+
+    /// Such as a window of the program that opens by itself.
+    #[test]
+    fn enter_is_for_the_window_in_front() {
+        let mut rig = rig(|ui, state| {
+            dialog(ui.ctx(), "Behind", 400.0, |ui| blocks(ui, state, "fm"));
+            if state.open {
+                egui::Modal::new(Id::unique("in front")).show(ui.ctx(), |ui| {
+                    modal_keyboard(ui);
+                    let free = ui.memory(|memory| memory.focused().is_none());
+                    state.open = !(free && ui.input(|input| input.key_pressed(Key::Enter)));
+                });
+            }
+        });
+        let field = focus(&rig);
+        rig.state_mut().open = true;
+        rig.run_steps(5);
+        assert_eq!(focus(&rig), None);
+        press(&mut rig, Key::Enter);
+        assert!(!rig.state().open && rig.state().pressed.is_empty());
+        assert_eq!((focus(&rig), field.is_some()), (field, true));
     }
 
     /// While something has the focus, the keys of a program without modifiers do nothing.
