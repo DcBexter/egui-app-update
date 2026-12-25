@@ -89,6 +89,7 @@ fn unlink(link: &Path) {
 fn every_kind_of_drive() {
     for base in places() {
         let dir = scratch_in(&base);
+        eprintln!("ZEIGE {base:?} {:?}", open(&dir).real());
         let sum = measure(&dir, &GO);
         assert_eq!((sum.files, sum.folders, sum.bytes, sum.denied), (3, 2, 9, 0), "{base:?}");
         assert!(sum.newest > 1_700_000_000, "{base:?}");
@@ -562,6 +563,7 @@ fn files_go_into_the_recycle_bin() {
     let real = open(&dir).real().to_path_buf();
     let mine: Vec<_> =
         trash::os_limited::list().unwrap().into_iter().filter(|i| i.original_parent.starts_with(&real)).collect();
+    eprintln!("ZEIGE bin {}", mine.len());
     assert_eq!(mine.len(), 202);
     trash::os_limited::purge_all(mine).unwrap();
 }
@@ -617,6 +619,7 @@ fn cloud_files_are_left_alone() {
     // SAFETY: the path ends with NUL
     unsafe { CfUnregisterSyncRoot(path.as_ptr()) };
     let clouds = clouds.into_inner().unwrap();
+    eprintln!("ZEIGE {clouds:?} {:?}", gone.skipped);
     let file = clouds.iter().find(|c| c.0 == "in-the-cloud.log").expect("the file is known as a cloud file");
     assert!(!file.1 && file.2 == 5_000_000 && file.3 < 100_000, "{file:?}");
     assert_eq!((sum.files, sum.bytes, sum.denied), (4, 5_000_009, 0));
