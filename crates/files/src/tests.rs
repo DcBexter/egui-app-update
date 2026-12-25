@@ -427,16 +427,16 @@ fn deeper_than_windows() {
 }
 
 /// A deep tree with something left to do on every level keeps many folders open, more than a program gets at first.
-/// Afterwards the limit is what it was.
+/// Afterwards the limit is what it was. In a process of its own, because the limit is for all tests at once.
 #[cfg(unix)]
 #[test]
 fn more_open_folders_than_usual() {
-    let dir = scratch();
-    let mut path = dir.to_path_buf();
-    for _ in 0..1500 {
-        path.push("d");
-        fs::create_dir(&path).unwrap();
-        fs::create_dir(path.with_file_name("e")).unwrap();
+    if std::env::var_os("FILES_FEW_HANDLES").is_none() {
+        let mut again = std::process::Command::new("sh");
+        again.args(["-c", "ulimit -Sn 1024 && exec \"$0\" --exact tests::more_open_folders_than_usual"]);
+        let done = again.arg(std::env::current_exe().unwrap()).env("FILES_FEW_HANDLES", "1").output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+        return;
     }
     let limit = || {
         let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -444,14 +444,19 @@ fn more_open_folders_than_usual() {
         assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut now) }, 0);
         now.rlim_cur
     };
-    assert_eq!((measure(&dir, &GO).folders, measure(&dir, &GO).denied), (3002, 0));
+    assert_eq!(limit(), 1024);
+    let dir = scratch();
+    let mut path = dir.to_path_buf();
+    for _ in 0..1500 {
+        path.push("d");
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(path.with_file_name("e")).unwrap();
+    }
+    let sum = measure(&dir, &GO);
+    assert_eq!((sum.folders, sum.denied), (3002, 0));
     let gone = clean(&dir, &|_| true);
     assert_eq!((gone.folders, gone.skipped.len()), (3002, 0));
-    // Other tests raise it at the same time.
-    assert!((0..600).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        limit() < 10_000
-    }));
+    assert_eq!(limit(), 1024);
 }
 
 /// Links are never counted and never followed: the target outside the place survives.
@@ -721,8 +726,13 @@ fn empty_from_bin(from: &Place) -> u64 {
     let mark: Vec<u8> = mark;
     let mut notes = Vec::new();
     #[cfg(windows)]
-    for user in fs::read_dir(from.real().ancestors().last().unwrap().join("$Recycle.Bin")).into_iter().flatten() {
-        notes.extend(fs::read_dir(user.unwrap().path()).into_iter().flatten().map(|note| note.unwrap().path()));
+    {
+        // One folder per user, on FAT one for all.
+        let bin = from.real().ancestors().last().unwrap().join("$Recycle.Bin");
+        let users = fs::read_dir(&bin).into_iter().flatten().map(|user| user.unwrap().path());
+        for folder in users.chain([bin]) {
+            notes.extend(fs::read_dir(folder).into_iter().flatten().map(|note| note.unwrap().path()));
+        }
         notes.retain(|note| note.file_name().unwrap().to_str().unwrap().starts_with("$I"));
     }
     #[cfg(unix)]
