@@ -1,7 +1,9 @@
 #!/bin/sh
-# Läuft als root in einem frischen Container, die Pakete liegen in /p: installieren, starten, entfernen,
-# danach dasselbe Programm aus dem Archiv, dessen Bibliotheken noch vom Paket da sind.
-# Danach das kleine Paket fürs Terminal (TERMINAL): ohne Fenster-Bibliotheken, startet mit --version, wird entfernt.
+# Läuft als root in einem frischen Container, die Pakete liegen in /p. Ein Container prüft jeweils einen Teil:
+#   TEIL=gross (Standard): das große Paket installieren, starten, entfernen, danach dasselbe Programm aus dem Archiv,
+#                          dessen Bibliotheken noch vom Paket da sind.
+#   TEIL=klein:            das Paket fürs Terminal (TERMINAL) in einem Container ohne das große Paket installieren,
+#                          prüfen, dass es keine Fenster-Bibliothek verlangt, mit --version starten und entfernen.
 # Ohne GUI=ja (RHEL 10 hat kein Xvfb) startet das Programm nur im Terminal.
 set -eux
 if command -v apt-get; then
@@ -25,14 +27,36 @@ else
   ext=rpm
 fi
 $install tar gzip >/dev/null
-# das große Paket und das kleine fürs Terminal liegen beide in /p, sie passen nicht zusammen
+# Das große Paket und das kleine fürs Terminal liegen beide in /p. Ein Muster ohne Treffer bliebe als Wort stehen,
+# daher nur vorhandene Dateien nehmen.
 big='' small='' archiv=''
 for file in /p/*."$ext"; do
+  [ -f "$file" ] || continue
   case $file in *-cli-*) small=$file ;; *) big=$file ;; esac
 done
 for file in /p/*.tar.gz; do
+  [ -f "$file" ] || continue
   case $file in *-cli-*) ;; *) archiv=$file ;; esac
 done
+
+if [ "${TEIL:-gross}" = klein ]; then
+  test -n "$small" || { echo 'Kein Paket fürs Terminal in /p' >&2; exit 1; }
+  $install "$small" >/dev/null
+  # kein Fenster: keine Bibliothek davon darf das Terminal-Programm verlangen
+  if ldd "/usr/bin/$TERMINAL" | grep -E 'libX11|libxcb|libwayland|libxkbcommon|libEGL|libGL|libxcursor|libXi'; then
+    echo 'Das Paket fürs Terminal verlangt eine Fenster-Bibliothek' >&2
+    exit 1
+  fi
+  "/usr/bin/$TERMINAL" --version
+  test "$(readlink "/usr/bin/$PROGRAMM")" = "$TERMINAL"
+  $remove "$TERMINAL"
+  test ! -e "/usr/bin/$TERMINAL"
+  test ! -e "/usr/bin/$PROGRAMM"
+  exit 0
+fi
+
+test -n "$big" || { echo 'Kein Paket des Programms in /p' >&2; exit 1; }
+test -n "$archiv" || { echo 'Kein Archiv des Programms in /p' >&2; exit 1; }
 if [ "${GUI:-}" = ja ]; then
   # 24 Bit: openSUSE nimmt sonst 8, damit findet das Programm keine Grafik
   # shellcheck disable=SC2086 # mehrere Pakete
@@ -62,16 +86,4 @@ if [ "${GUI:-}" = ja ]; then
   show "/tmp/archiv/bin/$PROGRAMM" /tmp/archiv.png
 elif [ -n "${TERMINAL:-}" ]; then
   "/tmp/archiv/bin/$TERMINAL" --version
-fi
-if [ -n "${TERMINAL:-}" ]; then
-  $install "$small" >/dev/null
-  # kein Fenster: keine Bibliothek davon darf das Terminal-Programm verlangen
-  if ldd "/usr/bin/$TERMINAL" | grep -E 'libX11|libxcb|libwayland|libxkbcommon|libEGL|libGL|libxcursor|libXi'; then
-    echo 'Das Paket fürs Terminal verlangt eine Fenster-Bibliothek' >&2
-    exit 1
-  fi
-  "/usr/bin/$TERMINAL" --version
-  test "$(readlink "/usr/bin/$PROGRAMM")" = "$TERMINAL"
-  $remove "$TERMINAL"
-  test ! -e "/usr/bin/$TERMINAL"
 fi

@@ -106,10 +106,7 @@ jobs:
       - name: Abbild zum Bauen (Linux)
         if: runner.os == 'Linux'
         run: |
-          docker build -q -t bauen-almalinux9 - <<'DOCKERFILE'
-          FROM almalinux:9
-          RUN dnf install -qy gcc gcc-c++ cmake make git perl-core && dnf clean all
-          DOCKERFILE
+          docker build -q -t bauen-almalinux9 .gemeinsam/ablauf/bauen
       - name: Bauen
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
@@ -274,8 +271,14 @@ jobs:
           TERMINAL: ${{ inputs.terminal }}
         run: |
           mkdir start
-          docker run --rm -e PROGRAMM -e ARGUMENTE -e TERMINAL -e GUI -v "$PWD/dist:/p:ro" -v "$PWD/packaging:/packaging:ro" \
-            -v "$PWD/.gemeinsam/ablauf:/ablauf:ro" -v "$PWD/start:/start" "$IMAGE" sh /ablauf/linux-probe.sh
+          # Jeder Teil in einem eigenen Container: das kleine Paket läuft ohne Reste vom großen
+          lauf() {
+            docker run --rm -e PROGRAMM -e ARGUMENTE -e TERMINAL -e GUI -e TEIL="$1" -v "$PWD/dist:/p:ro" \
+              -v "$PWD/packaging:/packaging:ro" -v "$PWD/.gemeinsam/ablauf:/ablauf:ro" -v "$PWD/start:/start" \
+              "$IMAGE" sh /ablauf/linux-probe.sh
+          }
+          lauf gross
+          if [ -n "$TERMINAL" ]; then lauf klein; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: start-${{ matrix.name }}

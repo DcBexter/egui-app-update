@@ -70,6 +70,16 @@ fn small_file(name: &str) -> String {
     }
 }
 
+/// `rpm -qf --queryformat %{NAME}` prints only the package name.
+fn rpm_owner_is_small(stdout: &[u8], small: &str) -> bool {
+    String::from_utf8_lossy(stdout).trim() == small
+}
+
+/// `dpkg-query -S` prints "package[:architecture]: path" per match. The package is the part before the first colon.
+fn dpkg_owner_is_small(stdout: &[u8], small: &str) -> bool {
+    String::from_utf8_lossy(stdout).split(':').next() == Some(small)
+}
+
 impl Kind {
     fn of(program: &Program, exe: &Path) -> Kind {
         let packaged = Path::new(program.packaged);
@@ -81,16 +91,13 @@ impl Kind {
         }
         // Debian can have `rpm` too, but there it knows of no package
         match Command::new("rpm").args(["-qf", "--queryformat", "%{NAME}"]).arg(exe).output() {
-            Ok(output) if output.status.success() => {
-                Kind::Rpm { small: String::from_utf8_lossy(&output.stdout).trim() == small }
-            }
+            Ok(output) if output.status.success() => Kind::Rpm { small: rpm_owner_is_small(&output.stdout, &small) },
             _ => {
-                let owner = Command::new("dpkg-query").arg("-S").arg(exe).output();
-                // a line reads "package[:architecture]: path"
-                let owned = owner.is_ok_and(|output| {
-                    let line = String::from_utf8_lossy(&output.stdout).into_owned();
-                    line.split(':').next() == Some(small.as_str())
-                });
+                let owned = Command::new("dpkg-query")
+                    .arg("-S")
+                    .arg(exe)
+                    .output()
+                    .is_ok_and(|output| dpkg_owner_is_small(&output.stdout, &small));
                 Kind::Deb { small: owned }
             }
         }
@@ -583,8 +590,16 @@ mod tests {
         // a name with "-Linux" inside keeps it; only the suffix before the architecture moves
         assert_eq!(small_file("Foo-Linux-Bar-Linux-amd64.deb"), "Foo-Linux-Bar-cli-Linux-amd64.deb");
         assert_eq!(small_name(&PROGRAM), "my-tool-cli");
-        // the name a package has in dpkg-query is the part before the colon
-        assert_eq!("my-tool-cli:amd64: /usr/bin/my-tool-cli".split(':').next(), Some(small_name(&PROGRAM).as_str()));
+    }
+
+    // The owner parsers run on every system, so the Linux branches of Kind::of are checked on Windows too.
+    #[test]
+    fn who_owns_the_file_is_read_from_the_tool_output() {
+        assert!(rpm_owner_is_small(b"my-tool-cli\n", "my-tool-cli"));
+        assert!(!rpm_owner_is_small(b"my-tool\n", "my-tool-cli"));
+        assert!(dpkg_owner_is_small(b"my-tool-cli:amd64: /usr/bin/my-tool-cli\n", "my-tool-cli"));
+        assert!(!dpkg_owner_is_small(b"my-tool:amd64: /usr/bin/my-tool\n", "my-tool-cli"));
+        assert!(!dpkg_owner_is_small(b"", "my-tool-cli"));
     }
 
     #[test]

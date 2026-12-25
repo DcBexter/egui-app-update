@@ -17,9 +17,9 @@ Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. 
 
 ## Terminal-Paket
 
-Gibt ein Programm `terminal: platzwart-cli` an, entstehen zusätzlich Pakete `platzwart-cli`: `.deb`, `.rpm` und `.tar.gz` mit `-cli-` im Namen. Sie enthalten nur das Terminalprogramm, den kurzen Befehl als Link und die Lizenzen, ohne Fenster-Bibliotheken. Das große Paket enthält das Terminalprogramm auch. Beide schließen einander aus: Das große ersetzt das kleine. Die Probe installiert das kleine in einem frischen Container, prüft mit `ldd` auf Fenster-Bibliotheken, startet es mit `--version` und entfernt es. Der Updater lädt das kleine, wenn das laufende Programm dazu gehört.
+Gibt ein Programm `terminal: platzwart-cli` an, entstehen zusätzlich Pakete `platzwart-cli`: `.deb`, `.rpm` und `.tar.gz` mit `-cli-` im Namen. Sie enthalten nur das Terminalprogramm, den kurzen Befehl als Link und die Lizenzen, ohne Fenster-Bibliotheken. Das große Paket enthält das Terminalprogramm auch. Beide schließen einander aus: Das große ersetzt das kleine. Die Probe installiert das kleine in einem eigenen, frischen Container (nicht nach dem großen Paket), prüft mit `ldd` auf Fenster-Bibliotheken, startet es mit `--version` und entfernt es. Der Updater lädt das kleine, wenn das laufende Programm dazu gehört.
 
-Linux-Pakete werden in einem AlmaLinux-9-Abbild gebaut (glibc 2.34), so laufen sie ab RHEL 9. Probiert werden Ubuntu, Debian, Fedora, openSUSE, AlmaLinux 9 und 10. AlmaLinux 10 hat kein Xvfb, dort startet nur das Terminalprogramm.
+Linux-Pakete werden in einem AlmaLinux-9-Abbild gebaut (glibc 2.34), so laufen sie ab RHEL 9. Probiert werden Ubuntu, Debian, Fedora, openSUSE, AlmaLinux 9 und 10. Das Abbild ist auf einen Digest gepinnt (`ablauf/bauen/Dockerfile`), Renovate hebt ihn an. AlmaLinux 10 hat kein Xvfb. Dort installiert und entfernt die Probe das große Paket nur, ein Programm startet nur mit `terminal`, und dann nur im Terminal, ohne Fenster. Ohne `terminal` startet auf AlmaLinux 10 also nichts.
 
 ## Nummer und Neuerungen
 
