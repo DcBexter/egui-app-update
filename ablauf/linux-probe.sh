@@ -4,6 +4,8 @@
 #                          dessen Bibliotheken noch vom Paket da sind.
 #   TEIL=klein:            das Paket fürs Terminal (TERMINAL) in einem Container ohne das große Paket installieren,
 #                          prüfen, dass es keine Fenster-Bibliothek verlangt, mit --help starten und entfernen.
+#   TEIL=wechsel:          erst das große Paket, dann das fürs Terminal, mit dpkg/rpm und dem Paketverwalter.
+#                          Danach gilt genau einer der beiden Zustände, kein halb installiertes System.
 # Ohne GUI=ja (RHEL 10 hat kein Xvfb) startet das Programm nur im Terminal.
 set -eux
 if command -v apt-get; then
@@ -52,6 +54,47 @@ if [ "${TEIL:-gross}" = klein ]; then
   $remove "$TERMINAL"
   test ! -e "/usr/bin/$TERMINAL"
   test ! -e "/usr/bin/$PROGRAMM"
+  exit 0
+fi
+
+if [ "${TEIL:-gross}" = wechsel ]; then
+  # Wer das große Programm hat und das Paket fürs Terminal nimmt, darf danach nicht mit kaputtem System dastehen:
+  # entweder ist das große Programm weg und das Terminal-Programm läuft, oder das große bleibt und das kleine fehlt.
+  test -n "$big" && test -n "$small" || { echo 'Pakete fehlen in /p' >&2; exit 1; }
+  installiert() { # $1 Paketname, Rückgabe 0 wenn installiert
+    if command -v dpkg >/dev/null 2>&1; then
+      dpkg -s "$1" 2>/dev/null | grep -q '^Status: install ok installed'
+    else
+      rpm -q "$1" >/dev/null 2>&1
+    fi
+  }
+  $install "$big" >/dev/null
+  test -x "/usr/bin/$PROGRAMM"
+  # Direkt mit dpkg oder rpm darf das kleine Paket das große nicht stillschweigend überschreiben
+  if command -v dpkg >/dev/null 2>&1; then low='dpkg -i'; else low='rpm -i'; fi
+  if $low "$small" >/dev/null 2>&1; then
+    echo "$low hat das Paket fürs Terminal neben dem großen installiert" >&2
+    exit 1
+  fi
+  installiert "$PROGRAMM" || { echo 'Das große Programm fehlt nach dem Fehlversuch' >&2; exit 1; }
+  test -x "/usr/bin/$PROGRAMM"
+  # Über den Paketverwalter: apt entfernt das große dabei (Conflicts), dnf und zypper brechen ab. Beides ist gültig,
+  # geprüft wird nur, dass danach genau einer der beiden Zustände gilt.
+  if $install "$small" >/dev/null 2>&1; then
+    if installiert "$PROGRAMM"; then
+      echo 'Das große Programm blieb neben dem Paket fürs Terminal installiert' >&2
+      exit 1
+    fi
+    installiert "$TERMINAL" || { echo 'Das Paket fürs Terminal fehlt nach dem Wechsel' >&2; exit 1; }
+    "/usr/bin/$TERMINAL" --help
+    test "$(readlink "/usr/bin/$PROGRAMM")" = "$TERMINAL"
+    test ! -e "/usr/share/applications/$PROGRAMM.desktop"
+    echo "Wechsel: das große Paket wurde entfernt, das Terminal-Programm läuft"
+  else
+    installiert "$PROGRAMM" || { echo 'Das große Programm fehlt nach abgelehntem Wechsel' >&2; exit 1; }
+    test -x "/usr/bin/$PROGRAMM"
+    echo 'Wechsel: der Paketverwalter hat abgebrochen, das große Programm läuft weiter'
+  fi
   exit 0
 fi
 
