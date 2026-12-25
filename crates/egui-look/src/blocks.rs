@@ -179,16 +179,19 @@ pub(crate) fn border(pal: &Pal) -> Color32 {
     pal.weak.gamma_multiply(0.7)
 }
 
-/// A label and what it is for beside it. All rows of a window have the same column for the labels.
+/// A label and what it is for beside it. All rows of a window have the same column for the labels. It may be empty for
+/// something with a text of its own, such as a checkbox.
 pub fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> Response) -> Response {
     let sizes = sizes(ui.ctx());
     ui.horizontal(|ui| {
         let size = vec2(sizes.label, sizes.height);
-        let label = ui.allocate_ui_with_layout(size, Layout::left_to_right(egui::Align::Center), |ui| {
+        let shown = ui.allocate_ui_with_layout(size, Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(size.x);
             ui.add(Label::new(label).wrap())
         });
-        add(ui).labelled_by(label.inner.id)
+        let response = add(ui);
+        // an empty one would take the place of its own name
+        if label.is_empty() { response } else { response.labelled_by(shown.inner.id) }
     })
     .inner
 }
@@ -568,6 +571,14 @@ mod tests {
             press(rig, egui::Key::Tab);
             assert!(focused(rig, "Check"));
         });
+    }
+
+    #[test]
+    fn without_a_label_a_row_keeps_the_name_of_what_is_in_it() {
+        rig(Density::Normal, |ui| {
+            row(ui, "", |ui| ui.checkbox(&mut false, "Look for updates"));
+        })
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Look for updates");
     }
 
     #[test]
