@@ -44,6 +44,8 @@ pub struct Updater {
     replaced: bool,
     /// what the keyboard reached last, see [`Updater::scroll_to_reached`]
     reached: Option<egui::Id>,
+    /// Until then a window that has come up by itself takes no keys: they are still meant for the program.
+    deaf_until: f64,
 }
 
 /// Works beside the window.
@@ -66,6 +68,7 @@ impl Updater {
             progress: Arc::default(),
             replaced: false,
             reached: None,
+            deaf_until: 0.0,
         }
     }
 
@@ -109,7 +112,7 @@ impl Updater {
 
     fn open(&mut self, window: Window) {
         if self.job.is_none() {
-            self.window = Some(window);
+            (self.window, self.deaf_until) = (Some(window), 0.0);
         }
     }
 
@@ -181,7 +184,7 @@ impl Updater {
             if let Answer::Looked(Ok(found)) = answer {
                 // once for each version; after that the button in the menu bar is enough
                 if found.as_ref().is_some_and(|(version, _)| *version != known) {
-                    self.window = Some(Window::Newer);
+                    (self.window, self.deaf_until) = (Some(Window::Newer), ctx.time() + 1.0);
                 }
                 note(found);
             }
@@ -230,6 +233,14 @@ impl Updater {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let Some(window) = self.window.take() else { return event };
+        let (now, esc) = (ctx.time(), egui::Key::Escape);
+        let deaf = now < self.deaf_until;
+        let typed =
+            |event: &mut egui::Event| matches!(event, egui::Event::Key { key, pressed: true, .. } if *key != esc);
+        // until nobody has typed for a second
+        if deaf && ctx.input_mut(|input| input.events.extract_if(.., typed).count()) > 0 {
+            self.deaf_until = now + 1.0;
+        }
         let (program, mut stay) = (self.program, true);
         let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(egui_look::dialog_frame(ctx));
         let response = modal.show(ctx, |ui| {
@@ -272,6 +283,9 @@ impl Updater {
                     }
                 });
                 self.scroll_to_reached(ui);
+                if let Some(id) = self.reached.filter(|_| deaf) {
+                    ui.memory_mut(|memory| memory.surrender_focus(id));
+                }
             });
         });
         if let Some(Event::Install(_)) = event {
@@ -1009,6 +1023,90 @@ mod tests {
         assert!(reads.query_by_label("Version 1.2.0 ist da").is_none());
         click(&mut reads, "Schließen");
         reads.get_by_label("Version 1.2.0 ist da");
+    }
+
+    /// What someone types while the window comes up by itself is not for the window, however long the text is.
+    #[test]
+    fn typing_on_installs_nothing() {
+        use egui::Key;
+        let start = |by_itself: bool| {
+            let (mut first, mut second) = (String::new(), String::new());
+            let draw = move |ui: &mut egui::Ui, state: &mut State| {
+                egui_look::field(ui, "Vorname", &mut first);
+                egui_look::field(ui, "Name", &mut second);
+                let State { updater, settings, events } = state;
+                events.extend(updater.as_mut().unwrap().show(ui.ctx(), Default::default(), settings));
+            };
+            let state = State { updater: Some(Updater::new(PROGRAM)), ..Default::default() };
+            let mut rig =
+                Harness::builder().with_size([700.0, 600.0]).with_step_dt(1.0 / 60.0).build_ui_state(draw, state);
+            rig.key_press(Key::Tab);
+            rig.run_steps(5);
+            let state = rig.state_mut();
+            let updater = state.updater.as_mut().unwrap();
+            if by_itself {
+                let (tx, rx) = channel();
+                tx.send(Answer::Looked(Ok(Some(("1.2.0".into(), "- x".into()))))).unwrap();
+                updater.unseen = Some(rx);
+            } else {
+                state.settings.found = "1.2.0".into();
+                updater.open_newer();
+            }
+            rig
+        };
+        let install = || Event::Install("1.2.0".into());
+        let type_in = |rig: &mut Harness<State>, keys: &[Key], steps: usize| {
+            for key in keys {
+                rig.key_press(*key);
+                rig.run_steps(steps);
+            }
+        };
+        let (a, tab) = (Key::A, Key::Tab);
+        // the last ones when the window has not been drawn yet, out of the first field and out of the last one
+        for (before, keys) in [
+            (3, &[a, a, tab, a, a, Key::Space, a, a][..]),
+            (3, &[a, tab, Key::Enter, tab, tab, Key::Enter]),
+            (0, &[tab, Key::Space, Key::Enter]),
+            (0, &[tab, tab, Key::Space, Key::Enter]),
+        ] {
+            for steps in [1, 2, 20, 50] {
+                let mut rig = start(true);
+                rig.run_steps(before);
+                type_in(&mut rig, keys, steps);
+                assert!(is_open(&rig) && rig.state().events == [Event::Save], "{keys:?}, {steps}");
+                // whoever stops and looks has the keyboard again
+                rig.run_steps(61);
+                assert_eq!(rig.ctx.memory(|memory| memory.focused()), None);
+                type_in(&mut rig, &[tab, Key::Enter], 2);
+                assert_eq!(rig.state().events, [Event::Save, install()], "{keys:?}, {steps}");
+            }
+        }
+        // several keys in one picture, as when the computer is busy
+        let mut rig = start(true);
+        rig.run_steps(3);
+        [tab, Key::Space].iter().for_each(|key| rig.key_press(*key));
+        rig.run_steps(3);
+        assert_eq!(rig.state().events, [Event::Save]);
+        // Esc, the mouse and screen readers need not wait, nor does anything in a window that a person has opened
+        rig.get_by_label("Jetzt installieren").click_accesskit();
+        rig.run_steps(2);
+        assert_eq!(rig.state().events, [Event::Save, install()]);
+        let mut rig = start(true);
+        rig.run_steps(3);
+        type_in(&mut rig, &[Key::Escape], 2);
+        assert!(!is_open(&rig));
+        rig.state_mut().updater.as_mut().unwrap().open_newer();
+        rig.run_steps(2);
+        type_in(&mut rig, &[tab, Key::Enter], 2);
+        assert_eq!(rig.state().events, [Event::Save, install()]);
+        let mut rig = start(true);
+        rig.run_steps(3);
+        click(&mut rig, "Jetzt installieren");
+        assert_eq!(rig.state().events, [Event::Save, install()]);
+        let mut rig = start(false);
+        rig.run_steps(3);
+        type_in(&mut rig, &[tab, Key::Enter], 2);
+        assert_eq!(rig.state().events, [install()]);
     }
 
     #[test]
