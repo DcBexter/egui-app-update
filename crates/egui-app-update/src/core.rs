@@ -455,6 +455,15 @@ fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
 
 fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
     let (new, old) = (with_ending(exe, ".neu"), with_ending(exe, ".alt"));
+    // Linux names a program that another window has replaced "… (deleted)"
+    if !exe.exists() {
+        return Err(IN_THE_WAY.into());
+    }
+    // before anything is touched. A window from before the last update runs from the old file, and Windows keeps that
+    match std::fs::remove_file(&old) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(IN_THE_WAY.into()),
+        _ => (),
+    }
     let write = || {
         // one left there may belong to someone else or be a link to another file: writing would go there
         if let Err(error) = std::fs::remove_file(&new)
@@ -472,7 +481,6 @@ fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
         #[cfg(unix)]
         std::fs::set_permissions(&new, std::fs::metadata(exe)?.permissions())?;
         // Windows lets a running file be renamed, but not overwritten
-        let _ = std::fs::remove_file(&old);
         again(|| {
             std::fs::rename(exe, &old)?;
             // back at once and not after the pauses: meanwhile there would be no program
@@ -745,6 +753,29 @@ mod tests {
         restore(&exe).unwrap();
         assert!(HELD.with_borrow(Option::is_none));
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_old_window_that_still_runs_is_named() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        std::fs::copy(Path::new(&std::env::var_os("WINDIR").unwrap()).join("System32/ping.exe"), &exe).unwrap();
+        let mut window = Command::new(&exe).args(["-t", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let updates = [replace(&exe, NEW), replace(&exe, b"MZ newer")];
+        window.kill().unwrap();
+        window.wait().unwrap();
+        assert!(updates[0].is_ok());
+        assert_eq!(updates[1].as_ref().unwrap_err().kind(), IN_THE_WAY);
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+        assert!(!with_ending(&exe, ".neu").exists());
+    }
+
+    #[test]
+    fn a_program_another_window_has_replaced_is_named() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(replace(&folder.path().join("my-tool (deleted)"), NEW).unwrap_err().kind(), IN_THE_WAY);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     }
 
     #[test]
