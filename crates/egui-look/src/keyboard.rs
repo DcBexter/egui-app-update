@@ -432,6 +432,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_dialog_over_another_gives_the_focus_back_to_it() {
+        let mut rig = rig(|ui, state| {
+            state.open |= ui.button("Open").clicked();
+            if state.open {
+                let first = dialog(ui.ctx(), "First", 400.0, |ui| {
+                    field(ui, "Name", &mut state.text);
+                    main_button(ui, "Save");
+                    if button(ui, "Remove").clicked() {
+                        state.step = 1;
+                    }
+                });
+                if state.step == 1 {
+                    let second = dialog(ui.ctx(), "Second", 400.0, |ui| blocks(ui, state, "do"));
+                    state.step = !second.should_close() as usize;
+                }
+                state.open = !first.should_close();
+            }
+        });
+        [Key::Tab, Key::Enter].iter().for_each(|key| press(&mut rig, *key));
+        // twice, as it has the same title each time
+        for tabs in [2, 0] {
+            (0..tabs).for_each(|_| press(&mut rig, Key::Tab));
+            assert!(rig.get_by_label("Remove").is_focused());
+            press(&mut rig, Key::Enter);
+            assert!(rig.get_by_label("Other").is_focused());
+            // on the danger button without pressing it
+            rig.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+            rig.run_steps(5);
+            assert!(rig.get_by_label("Delete").is_focused());
+            press(&mut rig, Key::Escape);
+            assert_eq!((rig.state().open, rig.state().step), (true, 0));
+        }
+        assert!(rig.state().pressed.is_empty() && rig.get_by_label("Remove").is_focused());
+        press(&mut rig, Key::Escape);
+        assert!(!rig.state().open && rig.get_by_label("Open").is_focused());
+    }
+
     /// While something has the focus, the keys of a program without modifiers do nothing.
     #[test]
     fn after_the_mouse_nothing_has_the_focus() {
