@@ -14,7 +14,9 @@ use std::time::Duration;
 const TRIES: u32 = 20;
 const PAUSE: Duration = Duration::from_millis(50);
 
-/// Files that are there but were not read: the program goes on with its defaults, which must not replace them.
+/// Files that are there but were not read: the program goes on with its defaults, which must not replace them. One stays
+/// here until it was read, was moved away as damaged, or was gone and a new one was written. Named by [`full`], which does
+/// not ask the disk: another name for the same file in between would lose the entry or keep it for ever.
 static UNREAD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 fn unread() -> MutexGuard<'static, BTreeSet<PathBuf>> {
@@ -65,24 +67,16 @@ pub fn load<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, Problem> {
 
 /// [`load`] for a format of the program's own. `parse` gives None for a damaged file.
 pub fn load_with<T>(file: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<Option<T>, Problem> {
-    // asked before: a damaged file is gone from its place afterwards
-    let place = real(file);
     let result = read(file, parse);
     match result {
         Err(Problem::Unreadable(_)) => _ = unread().insert(full(file)),
-        _ => unread().retain(|held| real(held) != place),
+        _ => _ = unread().remove(&full(file)),
     }
     result
 }
 
 fn full(file: &Path) -> PathBuf {
     std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf())
-}
-
-/// The same for every way to write the path: relative, with `..`, or through a link. Never kept but always asked anew:
-/// while the file is out of reach, such as on a lost network drive, it is only the path as written.
-fn real(file: &Path) -> PathBuf {
-    std::fs::canonicalize(file).unwrap_or_else(|_| full(file))
 }
 
 fn read<T>(file: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<Option<T>, Problem> {
@@ -120,16 +114,23 @@ pub fn save(file: &Path, settings: &impl Serialize) -> IoResult<()> {
 /// written directly, and a crash in that moment can damage it. Makes the folder when it is missing. A link stays a link.
 /// On Linux only the person can read the file. Two windows may save at once, the last one wins.
 pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
-    let file = real(file);
-    if unread().iter().any(|held| real(held) == file) && file.try_exists().unwrap_or(true) {
+    let file = full(file);
+    if unread().contains(&file) && file.try_exists().unwrap_or(true) {
         return Err(Error::other("the file could not be read before, so it is not replaced"));
     }
-    let folder = file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    replace(&std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone()), bytes)?;
+    // only now: after a save that failed, the one not read may come back, such as on a network drive
+    unread().remove(&file);
+    Ok(())
+}
+
+fn replace(file: &Path, bytes: &[u8]) -> IoResult<()> {
+    let folder = file.parent().unwrap_or(file);
     std::fs::create_dir_all(folder)?;
     let mut part = match tempfile::NamedTempFile::new_in(folder) {
         // no new file is allowed there, but this one may be written
         Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
-            return write_directly(&file, bytes);
+            return write_directly(file, bytes);
         }
         part => part?,
     };
@@ -138,12 +139,12 @@ pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
     part.as_file().sync_all()?;
     // not `fs::rename`: that keeps the mark of a temporary file, which backups under Windows leave out
     let mut part = part.into_temp_path();
-    let mut done = part.persist(&file);
+    let mut done = part.persist(file);
     for _ in 1..TRIES {
         let Err(failed) = done else { break };
         pause();
         part = failed.path;
-        done = part.persist(&file);
+        done = part.persist(file);
     }
     done.map_err(|failed| failed.error)
 }
@@ -253,20 +254,53 @@ mod tests {
         save(&file, &[8]).unwrap();
     }
 
+    /// Makes the file unreadable for one [`load`]. A folder in its place is that on every system.
+    fn not_read(file: &Path) {
+        fs::create_dir_all(file).unwrap();
+        assert!(matches!(load::<Numbers>(file), Err(Problem::Unreadable(_))));
+        fs::remove_dir(file).unwrap();
+    }
+
     #[test]
-    fn another_spelling_of_the_path_is_the_same_file() {
+    fn nothing_is_protected_longer_than_it_is_there() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("settings.json");
-        fs::create_dir(folder.path().join("sub")).unwrap();
-        let other = folder.path().join("sub").join("..").join("settings.json");
-        fs::create_dir(&file).unwrap();
-        assert!(matches!(load::<Numbers>(&other), Err(Problem::Unreadable(_))));
-        fs::remove_dir(&file).unwrap();
+        let saves_twice = || [[7], [8]].iter().all(|numbers| save(&file, numbers).is_ok());
+        not_read(&file);
+        fs::write(&file, "[1, 2").unwrap();
+        assert!(matches!(load::<Numbers>(&file), Err(Problem::Damaged { .. })));
+        assert!(saves_twice());
+        fs::remove_file(&file).unwrap();
+        // gone without a load
+        not_read(&file);
+        assert!(saves_twice());
+    }
+
+    /// The network drive is away while saving and comes back afterwards.
+    #[test]
+    fn a_save_that_failed_does_not_end_the_protection() {
+        let folder = tempfile::tempdir().unwrap();
+        let drive = folder.path().join("drive");
+        let file = drive.join("settings.json");
+        not_read(&file);
+        fs::remove_dir(&drive).unwrap();
+        fs::write(&drive, "").unwrap();
+        assert!(save(&file, &[7]).is_err());
+        fs::remove_file(&drive).unwrap();
+        fs::create_dir(&drive).unwrap();
         fs::write(&file, "[1]").unwrap();
         assert!(save(&file, &[7]).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
-        assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![1]));
-        save(&other, &[7]).unwrap();
+    }
+
+    #[test]
+    fn a_relative_path_is_the_same_file() {
+        let folder = tempfile::tempdir_in(".").unwrap();
+        let relative = Path::new(folder.path().file_name().unwrap()).join("settings.json");
+        not_read(&relative);
+        fs::write(&relative, "[1]").unwrap();
+        assert!(save(&std::env::current_dir().unwrap().join(&relative), &[7]).is_err());
+        assert_eq!(load::<Numbers>(&relative).unwrap(), Some(vec![1]));
     }
 
     /// A folder that leads to itself stands for a network drive that is away at the start and back later.
@@ -292,20 +326,6 @@ mod tests {
         fs::write(&file, "[1]").unwrap();
         assert!(save(&file, &[7]).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_link_and_its_target_are_the_same_file() {
-        let folder = tempfile::tempdir().unwrap();
-        let (real, link) = (folder.path().join("real.json"), folder.path().join("settings.json"));
-        fs::create_dir(&real).unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(matches!(load::<Numbers>(&link), Err(Problem::Unreadable(_))));
-        fs::remove_dir(&real).unwrap();
-        fs::write(&real, "[1]").unwrap();
-        assert!(save(&real, &[7]).is_err());
-        assert_eq!(fs::read_to_string(&real).unwrap(), "[1]");
     }
 
     #[cfg(windows)]
