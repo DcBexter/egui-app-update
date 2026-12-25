@@ -5,6 +5,7 @@
 - **Besser zu sehen und zu hören:** Eine geöffnete Auswahl behält ihren Rand, und Bildschirmleser nennen auch Kästchen in Zeilen ohne Beschriftung.
 - **Klarere Hinweise beim Update:** Hat GitHub selbst eine Störung, steht das jetzt da, statt nach der Internetverbindung zu fragen. Bricht eine Suche oder ein Update unerwartet ab, sagt das Fenster es verständlich statt nur „panic“.
 - **Fenster „Über“, „Was ist neu?“ und „Andere Version installieren“:** Sie zeigen immer einen Scrollbalken, wenn es noch mehr zu sehen gibt, und ragen in sehr kleinen Programmfenstern nicht mehr über den Rand.
+- **Einstellungen:** Sie werden auch dann gespeichert, wenn mehrere Fenster zugleich speichern und der Rechner stark ausgelastet ist.
 
 ## New
 
@@ -13,6 +14,7 @@
 - **Easier to see and hear:** An open choice keeps its border, and screen readers also name checkboxes in rows without a label.
 - **Clearer messages when updating:** When GitHub itself has a problem, the notice now says so instead of asking about the internet connection. If a search or an update breaks off unexpectedly, the window says so in plain words instead of just "panic".
 - **The windows "About", "What is new?" and "Install another version":** They always show a scroll bar when there is more to see, and in very small program windows they no longer reach beyond the edge.
+- **Settings:** They are saved even when several windows save at once on a very busy computer.
 
 ## Für Entwickler
 
