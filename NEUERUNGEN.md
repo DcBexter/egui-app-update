@@ -1,3 +1,16 @@
+## Neu in 0.4.8
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.8
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Ablauf: Auf geschütztem `main` versucht `rust-aufraeumen.yml` nicht mehr, seinen PR selbst zu mergen. Der Lauf endet grün und nennt den PR, den ein Mensch freigibt und mergt. `actions: write` braucht der Job nicht mehr.
+- Pakete: `.deb` und `.rpm` verlangen `libvulkan` nicht mehr, unter Linux zeichnen die Programme mit OpenGL.
+
 ## Neu in 0.4.7
 
 - Kleine Verbesserungen im Hintergrund
