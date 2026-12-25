@@ -75,6 +75,7 @@ pub struct Settings {
 
 /// Every text shown, in English and German; `{}` is filled in.
 pub const TEXTS: &[(&str, &str)] = &[
+    ("All versions on GitHub", "Alle Versionen auf GitHub"),
     ("Another version …", "Andere Version …"),
     ("Cancel", "Abbrechen"),
     ("Close", "Schließen"),
@@ -100,6 +101,7 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("Libraries", "Bibliotheken"),
     ("Licence", "Lizenz"),
     ("Loading the versions", "Versionen laden"),
+    ("Loading what is new", "Neuerungen laden"),
     ("Look for updates", "Nach Updates suchen"),
     ("Look for updates at start (every 6 hours at most)", "Beim Start nach Updates suchen (höchstens alle 6 Stunden)"),
     ("Looking for updates", "Suche nach Updates"),

@@ -165,12 +165,24 @@ pub fn find_newer_version(program: &Program) -> Result<Found, String> {
     Ok(Some((version, notes)))
 }
 
-/// The news of all versions after this one up to `to`, each under a heading.
+/// The news of all versions after this one up to `to`.
 fn whats_new(program: &Program, releases: &Value, to: &str) -> String {
+    news(program, releases, |version| is_newer(version, program.version) && !is_newer(version, to))
+}
+
+/// The news of all versions, the newest first.
+// ponytail: the newest 100, the link beside it leads to the rest
+pub fn all_news(program: &Program) -> Result<String, String> {
+    let text = news(program, &github_api(program, "releases?per_page=100")?, |version| is_newer(version, "0.0.0"));
+    if text.is_empty() { Err(program.text("No version has been published yet.", &[])) } else { Ok(text) }
+}
+
+/// The news of the versions `wanted`, each under a heading.
+fn news(program: &Program, releases: &Value, wanted: impl Fn(&str) -> bool) -> String {
     let mut text = String::new();
     for release in releases.as_array().into_iter().flatten() {
         let version = version_of(release);
-        if is_newer(version, program.version) && !is_newer(version, to) {
+        if wanted(version) {
             let heading = program.text("New in {}", &[version]);
             let notes = notes(text_of(release, "body"), version, &heading);
             if !notes.is_empty() {
@@ -546,6 +558,12 @@ mod tests {
             "## Nouveau dans 1.4.0\n- en1.4.0\n## Nouveau dans 1.3.0\n- en1.3.0\n"
         );
         assert_eq!(whats_new(&PROGRAM, &Value::Null, "1.4.0"), "");
+        // the installed one and those before it too
+        let every = news(&PROGRAM, &all, |_| true);
+        assert!(
+            every.starts_with("## Neu in 1.4.0\n") && every.ends_with("## Neu in 1.1.0\n- **A:** de1.1.0\n"),
+            "{every}"
+        );
     }
 
     #[test]
