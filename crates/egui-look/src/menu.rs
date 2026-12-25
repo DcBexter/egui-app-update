@@ -1,5 +1,6 @@
 //! Menus that stay beside their button, whatever the height of the window. In egui a menu that is too high covers the
 //! menu bar, and its last entries are below the window where nothing reaches them. These scroll instead.
+use crate::keyboard;
 use egui::containers::menu::{MenuButton, SubMenu, SubMenuButton, is_in_menu};
 use egui::{
     Button, Frame, Id, InnerResponse, IntoAtoms, PointerButton, Popup, Rect, Response, ScrollArea, Ui,
@@ -43,7 +44,7 @@ pub fn menu_button<'a, R>(
         let focused = ui.memory(|memory| memory.focused());
         let (response, inner) = MenuButton::new(atoms).ui(ui, |ui| menu_rows(ui, beside, content));
         if inner.is_some() && closed_by_keyboard(ui, &response) && ui.memory(|memory| memory.focused()) == focused {
-            response.request_focus();
+            keyboard::give_back(ui.ctx(), response.id);
         }
         (response, inner)
     };

@@ -1,59 +1,11 @@
 //! The building blocks. Each one brings its own distances and colours, whatever the [`Ui`] around it has set: in a
 //! `MenuBar`, for example, egui leaves two pixels beside the text of a button and takes its colour away.
+use crate::keyboard::{self, Kind};
 use crate::{CARD_CORNER, DIALOG_CORNER, Pal, pal, sizes, step, theme};
 use egui::{
     Atom, Button, Color32, Frame, Label, Layout, Margin, Modal, ModalResponse, Response, RichText, Stroke, Style,
     TextEdit, TextWrapMode, Ui, Widget, vec2,
 };
-
-/// Which block of a [`dialog`] the keyboard is on. Kept under the layer of the dialog, where only its blocks find it.
-#[derive(Clone, Copy)]
-struct Keyboard {
-    last_pass: u64,
-    just_opened: bool,
-    /// Something in the dialog has had the keyboard. From then on the dialog leaves it to the person.
-    given: bool,
-    /// A [`danger_button`] comes before the block that is drawn now.
-    after_danger: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Field,
-    Main,
-    Danger,
-    Other,
-}
-
-/// Like [`own`], and in a dialog with the rules for Enter: it opens on the first field or main button, or on the button
-/// after a danger button, and later Enter presses the main button if nothing else has the keyboard.
-fn with_keyboard(ui: &mut Ui, kind: Kind, change: impl FnOnce(&mut Style), widget: impl Widget) -> Response {
-    let key = ui.layer_id().id;
-    let Some(mut keyboard) = ui.data(|data| data.get_temp::<Keyboard>(key)) else {
-        return own(ui, change, widget);
-    };
-    let free = |ui: &Ui| ui.memory(|memory| memory.focused().is_none()) && !egui::Popup::is_any_open(ui.ctx());
-    // not the Enter that has opened the dialog
-    let enter = !keyboard.just_opened && ui.input(|input| input.key_pressed(egui::Key::Enter));
-    if kind == Kind::Main && enter && free(ui) {
-        // egui lets Enter press what has the focus, unless it is locked or behind another dialog
-        let button = ui.next_auto_id();
-        ui.memory_mut(|memory| memory.request_focus(button));
-    }
-    let response = own(ui, change, widget);
-    let starts_here = match kind {
-        Kind::Field | Kind::Main => true,
-        Kind::Other => keyboard.after_danger,
-        Kind::Danger => false,
-    };
-    if starts_here && !keyboard.given && response.enabled() && free(ui) {
-        response.request_focus();
-        keyboard.given = true;
-    }
-    keyboard.after_danger |= kind == Kind::Danger;
-    ui.data_mut(|data| data.insert_temp(key, keyboard));
-    response
-}
 
 /// Adds a widget with the style of [`crate::set_up`], changed by `change`, instead of that of the `Ui`.
 fn own(ui: &mut Ui, change: impl FnOnce(&mut Style), widget: impl Widget) -> Response {
@@ -93,7 +45,13 @@ pub fn main_button(ui: &mut Ui, text: &str) -> Response {
 
 /// Instead of [`main_button`] when something is lost for good. In a [`dialog`] Enter presses the button after it.
 pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
-    filled_button(ui, Kind::Danger, text, pal(ui).danger)
+    // An id of its own. egui counts them, and a main button that was in this place a moment ago would leave the focus
+    // to it: the next Enter would delete.
+    let own = egui::Id::unique(text).value() as usize;
+    ui.skip_ahead_auto_ids(own);
+    let response = filled_button(ui, Kind::Danger, text, pal(ui).danger);
+    ui.skip_ahead_auto_ids(own.wrapping_neg());
+    response
 }
 
 /// With its text in the middle, where egui follows the `Ui` around it, and never on two lines.
@@ -104,13 +62,13 @@ fn text_button(ui: &Ui, text: &str) -> Button<'static> {
 
 fn filled_button(ui: &mut Ui, kind: Kind, text: &str, fill: Color32) -> Response {
     let (pal, button) = (pal(ui), text_button(ui, text));
-    with_keyboard(ui, kind, |style| filled(style, pal, fill), button)
+    keyboard::block(ui, kind, |ui| own(ui, |style| filled(style, pal, fill), button))
 }
 
 /// Every other button.
 pub fn button(ui: &mut Ui, text: &str) -> Response {
     let button = text_button(ui, text);
-    with_keyboard(ui, Kind::Other, |_| {}, button)
+    keyboard::block(ui, Kind::Other, |ui| own(ui, |_| {}, button))
 }
 
 /// A button that is only a sign from [`crate::icon`]. `name` is what it does: for the tooltip and for programs that
@@ -200,7 +158,7 @@ pub fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> Response) -> R
 pub fn field(ui: &mut Ui, label: &str, text: &mut String) -> Response {
     row(ui, label, |ui| {
         let edit = TextEdit::singleline(text).desired_width(f32::INFINITY).align(egui::Align2::LEFT_CENTER);
-        with_keyboard(ui, Kind::Field, |_| {}, edit)
+        keyboard::block(ui, Kind::Field, |ui| own(ui, |_| {}, edit))
     })
 }
 
@@ -239,28 +197,11 @@ pub fn dialog<R>(ctx: &egui::Context, title: &str, width: f32, content: impl FnO
             ui.set_width(width.min(ctx.content_rect().width() - 2.0 * (sizes(ctx).dialog + step::S)));
             ui.heading(title);
             ui.add_space(step::S);
-            open_keyboard(ui);
-            content(ui)
+            keyboard::begin(ui);
+            let answer = content(ui);
+            keyboard::end(ui);
+            answer
         })
-}
-
-/// For each pass of a dialog, before its content.
-fn open_keyboard(ui: &Ui) {
-    let (key, pass) = (ui.layer_id().id, ui.ctx().cumulative_pass_nr());
-    let before = ui.data(|data| data.get_temp::<Keyboard>(key)).filter(|before| before.last_pass + 1 == pass);
-    let focused = ui.memory(|memory| memory.focused());
-    // what is behind the dialog would go on hearing the keys; a widget still to come has been chosen by the program
-    let behind = focused.filter(|id| before.is_none() && ui.ctx().read_response(*id).is_some());
-    if let Some(id) = behind {
-        ui.memory_mut(|memory| memory.surrender_focus(id));
-    }
-    let keyboard = Keyboard {
-        last_pass: pass,
-        just_opened: before.is_none(),
-        given: before.is_some_and(|before| before.given) || focused != behind,
-        after_danger: false,
-    };
-    ui.data_mut(|data| data.insert_temp(key, keyboard));
 }
 
 /// The last row of a dialog: first the main button, then the others, Cancel last.

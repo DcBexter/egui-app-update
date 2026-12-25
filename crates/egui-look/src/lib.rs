@@ -8,6 +8,7 @@
 //! ```
 mod blocks;
 pub mod check;
+mod keyboard;
 mod menu;
 
 pub use blocks::*;
