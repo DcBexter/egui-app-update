@@ -6,11 +6,13 @@
 //! egui_look::set_up(&ctx, egui_look::Density::Normal); // once at the start
 //! ctx.set_theme(egui::ThemePreference::System); // or what the settings say
 //! ```
+mod band;
 mod blocks;
 pub mod check;
 mod keyboard;
 mod menu;
 
+pub use band::*;
 pub use blocks::*;
 pub use egui_phosphor::regular as icon;
 pub use keyboard::modal_keyboard;
@@ -60,6 +62,8 @@ pub struct Sizes {
     pub button: f32,
     /// The column of the labels in front of fields.
     pub label: f32,
+    /// Lines of text below the sign of a [`BandButton`].
+    pub band_lines: usize,
 }
 
 impl Density {
@@ -77,6 +81,7 @@ impl Density {
                 dialog: L,
                 button: 72.0,
                 label: 120.0,
+                band_lines: 1,
             },
             Density::Normal => Sizes {
                 text: 14.0,
@@ -89,6 +94,7 @@ impl Density {
                 dialog: XL,
                 button: 88.0,
                 label: 140.0,
+                band_lines: 1,
             },
             Density::Large => Sizes {
                 text: 17.0,
@@ -101,6 +107,7 @@ impl Density {
                 dialog: XL,
                 button: 128.0,
                 label: 180.0,
+                band_lines: 2,
             },
         }
     }
@@ -402,6 +409,12 @@ mod tests {
             }
             for beside in [pal.card, pal.text] {
                 assert!(contrast(blocks::menu_box(pal), beside) >= 3.0, "{name}, checkbox in a menu");
+            }
+            assert!(contrast(pal.on_accent, pal.accent) >= 4.5, "{name}, check mark");
+            // of a mark in a menu and of a band, also below the pointer and where the arrow keys are
+            for back in [pal.card, pal.hover, pal.selected] {
+                assert!(contrast(pal.accent, back) >= 3.0, "{name}, mark that is on");
+                assert!(contrast(pal.weak, back) >= 3.0, "{name}, mark that is off");
             }
         }
     }
