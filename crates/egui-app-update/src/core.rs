@@ -154,16 +154,7 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
         .tls_config(tls)
         .build()
         .into();
-    let mut answer = agent.get(url).call().map_err(|error| match error {
-        ureq::Error::StatusCode(404) => program.text("No version has been published yet.", &[]),
-        ureq::Error::StatusCode(403 | 429) => {
-            program.text("GitHub takes no requests at the moment. Please try again later.", &[])
-        }
-        error => {
-            let text = program.text("No connection to GitHub. Is the computer connected to the internet?", &[]);
-            format!("{text} ({error})")
-        }
-    })?;
+    let mut answer = agent.get(url).call().map_err(|error| no_answer(program, &error))?;
     let mut body = answer.body_mut().with_config().limit(500 << 20).reader();
     let mut data = Vec::new();
     while !progress.stop.load(Relaxed) {
@@ -174,6 +165,20 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
         progress.loaded.store(data.len() as u64, Relaxed);
     }
     Err(String::new())
+}
+
+fn no_answer(program: &Program, error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::StatusCode(404) => program.text("No version has been published yet.", &[]),
+        // too many requests, or GitHub itself has a problem
+        ureq::Error::StatusCode(403 | 429 | 500..) => {
+            program.text("GitHub takes no requests at the moment. Please try again later.", &[])
+        }
+        error => {
+            let text = program.text("No connection to GitHub. Is the computer connected to the internet?", &[]);
+            format!("{text} ({error})")
+        }
+    }
 }
 
 fn github_api(program: &Program, what: &str) -> Result<Value, String> {
@@ -243,10 +248,12 @@ fn notes(body: &str, version: &str, heading: &str) -> String {
 }
 
 /// The archive for Linux. Where only the program for the terminal is swapped, the small one is enough, if the release has
-/// it. In that one lies what `ablauf/linux.sh` puts there: `bin/<program>-cli` and a link.
+/// it. In that one lies what `ablauf/linux.sh` puts there: `bin/<program>-cli` and a link. A lost companion counts as one
+/// beside it: it comes back before the swap and is then swapped too.
 fn archive<'a>(program: &Program, exe: &Path, release: &'a Value) -> Option<&'a Value> {
-    let alone =
-        program.in_archive == format!("bin/{}", small_package(program)) && companions_beside(program, exe).is_empty();
+    let alone = program.in_archive == format!("bin/{}", small_package(program))
+        && companions_beside(program, exe).is_empty()
+        && lost_companions(program, exe).next().is_none();
     let small = if alone { asset(release, &small_file(program.tar_gz)) } else { None };
     small.or_else(|| asset(release, program.tar_gz))
 }
@@ -307,8 +314,11 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     if let Some(Special { install, .. }) = special {
         return install(data);
     }
-    let mut swapped = Vec::new();
+    let (mut swapped, mut _alone) = (Vec::new(), None);
     if kind == Kind::Own {
+        // held until the new version runs or the one before is back
+        _alone = Some(alone(&exe).map_err(|error| not_replaced(program, &exe, &error))?);
+        bring_companions_back(program, &exe)?;
         let files = new_files(program, &exe, version, &release, &data, progress)?;
         replace_all(&files).map_err(|error| not_replaced(program, &exe, &error))?;
         swapped.extend(files.into_iter().map(|file| file.0));
@@ -323,7 +333,20 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
 }
 
 fn not_replaced(program: &Program, exe: &Path, error: &io::Error) -> String {
-    format!("{} {error}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
+    // the file that is missing now, this program first
+    let lost = if exe.exists() { lost_companions(program, exe).next() } else { None };
+    let exe = lost.as_deref().unwrap_or(exe);
+    let why = match error.kind() {
+        // Linux names a program that another window has replaced "… (deleted)"; the new one can be started
+        IN_THE_WAY if cfg!(unix) || exe.exists() => program.text(
+            "Another window of the program is in the way. Please close all its windows, start it again and try again.",
+            &[],
+        ),
+        _ if exe.exists() => error.to_string(),
+        // the one before could not come back: once this window is closed, there is nothing to start
+        _ => format!("{} ({error})", program.text("Please download the program again.", &[])),
+    };
+    format!("{} {why}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
 }
 
 /// This program and those beside it as they are in the release: where each belongs and its content.
@@ -355,19 +378,34 @@ fn new_files(
     Ok(files)
 }
 
-/// The other programs that lie beside this one: path, file of the release, place in the archive. A link is none: in the
-/// archive for the terminal the short command links to this program, and the one with windows must not take its place.
+/// The other programs that lie beside this one: path, file of the release, place in the archive.
 fn companions_beside(program: &Program, exe: &Path) -> Vec<(PathBuf, &'static str, &'static str)> {
+    companions(program, exe).filter(|companion| companion.0.is_file()).collect()
+}
+
+/// Also those that are not there. A link is none: in the archive for the terminal the short command links to this
+/// program, and the one with windows must not take its place.
+fn companions(program: &Program, exe: &Path) -> impl Iterator<Item = (PathBuf, &'static str, &'static str)> {
     let place = |&(name, in_archive): &(&'static str, &'static str)| {
         let here = if cfg!(windows) { name } else { in_archive.rsplit('/').next().unwrap_or(in_archive) };
         (exe.with_file_name(here), name, in_archive)
     };
-    program
-        .companions
-        .iter()
-        .map(place)
-        .filter(|companion| companion.0.is_file() && !companion.0.is_symlink())
-        .collect()
+    program.companions.iter().map(place).filter(|companion| !companion.0.is_symlink())
+}
+
+/// Those of which only the file before is left: a swap has failed and could not bring them back.
+fn lost_companions(program: &Program, exe: &Path) -> impl Iterator<Item = PathBuf> {
+    let is_lost = |path: &PathBuf| !path.exists() && with_ending(path, ".alt").exists();
+    companions(program, exe).map(|companion| companion.0).filter(is_lost)
+}
+
+/// Before the next swap, which would pass them over and still tell of success. One the person has deleted in the seconds
+/// after an update comes back too: better one too many than one missing.
+fn bring_companions_back(program: &Program, exe: &Path) -> Result<(), String> {
+    for path in lost_companions(program, exe) {
+        again(|| rename(&with_ending(&path, ".alt"), &path)).map_err(|error| not_replaced(program, exe, &error))?;
+    }
+    Ok(())
 }
 
 /// A package belongs to the system: its package manager installs it once the person gave the password.
@@ -429,6 +467,68 @@ fn with_ending(path: &Path, ending: &str) -> PathBuf {
     combined.into()
 }
 
+/// Another window of this program is installing, or still runs from a file that has to go.
+const IN_THE_WAY: io::ErrorKind = io::ErrorKind::ExecutableFileBusy;
+
+/// The same for all programs in a folder, since each swaps those beside it too. The name is not one a person would give:
+/// the file goes when the lock ends.
+#[cfg(windows)]
+const LOCK: &str = ".rust-bausteine.sperre";
+
+/// Only one window at a time may swap the files: two at once could leave no program at all. The lock ends with the
+/// file, also after a crash.
+// ponytail: a program that has nothing to do with this one cannot install in these seconds either, if it is in the same
+// folder. A lock for each set of programs would need a name all of them know, and on Linux a file that is taken away
+// safely and is not in the way after a crash.
+#[cfg(windows)]
+fn alone(exe: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    // a link of that name goes and not the file it leads to
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const HELD_BY_ANOTHER: i32 = 32;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).share_mode(0).custom_flags(DELETE_ON_CLOSE | OPEN_REPARSE_POINT);
+    options.open(exe.with_file_name(LOCK)).map_err(|error| match error.raw_os_error() {
+        Some(HELD_BY_ANOTHER) => IN_THE_WAY.into(),
+        _ => error,
+    })
+}
+
+/// See above. Linux can lock the folder itself; where the disk knows no locks it goes on without one.
+#[cfg(unix)]
+fn alone(exe: &Path) -> io::Result<std::fs::File> {
+    let folder = std::fs::File::open(exe.parent().unwrap_or(exe))?;
+    match folder.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Err(IN_THE_WAY.into()),
+        _ => Ok(folder),
+    }
+}
+
+/// Virus scanners hold a fresh file for some seconds, and Windows does not rename it then.
+fn again(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 1..20 {
+        match rename() {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => pause(),
+            done => return done,
+        }
+    }
+    rename()
+}
+
+fn pause() {
+    std::thread::sleep(if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(500) });
+    #[cfg(all(test, windows))]
+    tests::scanner::after_a_pause();
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)?;
+    #[cfg(all(test, windows))]
+    tests::scanner::after_a_rename(to);
+    Ok(())
+}
+
 /// Either all files are new afterwards or none is.
 fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
     for (index, (path, data)) in files.iter().enumerate() {
@@ -443,8 +543,27 @@ fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
 
 fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
     let (new, old) = (with_ending(exe, ".neu"), with_ending(exe, ".alt"));
+    // the one before comes back, if need be on the next try. It is not there when another window has replaced it on Linux
+    let is_there = || exe.exists() || again(|| rename(&old, exe)).is_ok();
+    if !is_there() {
+        return Err(IN_THE_WAY.into());
+    }
+    // before anything is touched. A window from before the last update runs from the old file, and Windows keeps that.
+    // Linux does not, there it is something else, such as missing rights
+    match std::fs::remove_file(&old) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(if cfg!(windows) { IN_THE_WAY.into() } else { error });
+        }
+        _ => (),
+    }
     let write = || {
-        let mut file = std::fs::File::create(&new)?;
+        // one left there may belong to someone else or be a link to another file: writing would go there
+        if let Err(error) = std::fs::remove_file(&new)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        let mut file = std::fs::File::create_new(&new)?;
         file.write_all(data)?;
         // without it a power cut can leave an empty file under the right name
         file.sync_all()
@@ -454,11 +573,21 @@ fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
         #[cfg(unix)]
         std::fs::set_permissions(&new, std::fs::metadata(exe)?.permissions())?;
         // Windows lets a running file be renamed, but not overwritten
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(exe, &old)?;
-        std::fs::rename(&new, exe).inspect_err(|_| _ = std::fs::rename(&old, exe))
+        again(|| {
+            // away already when the one before could not come back on the last try
+            if exe.exists() {
+                rename(exe, &old)?;
+            }
+            // back at once and not after the pauses: meanwhile there would be no program
+            rename(&new, exe).inspect_err(|_| _ = rename(&old, exe))
+        })
     });
-    done.inspect_err(|_| _ = std::fs::remove_file(&new))
+    done.inspect_err(|_| {
+        // without a program nothing is thrown away
+        if is_there() {
+            let _ = std::fs::remove_file(&new);
+        }
+    })
 }
 
 /// Brings the file before back.
@@ -468,8 +597,10 @@ fn restore(exe: &Path) -> io::Result<()> {
     std::fs::metadata(&old)?;
     // moved away and not deleted: if the one before cannot come back, there is still a program
     let bad = with_ending(exe, ".neu");
-    let _ = std::fs::rename(exe, &bad);
-    std::fs::rename(old, exe).inspect_err(|_| _ = std::fs::rename(&bad, exe))?;
+    again(|| {
+        let _ = rename(exe, &bad);
+        rename(&old, exe).inspect_err(|_| _ = rename(&bad, exe))
+    })?;
     let _ = std::fs::remove_file(bad);
     Ok(())
 }
@@ -485,8 +616,8 @@ fn start_or_restore(
 ) -> Result<(), String> {
     start(exe, program.start_args, tries, pause).map_err(|error| {
         // every file on its own: one that fails does not stop the others
-        let failed: Vec<String> =
-            swapped.iter().filter_map(|file| restore(file).err()).map(|error| error.to_string()).collect();
+        let restored = |file: &PathBuf| restore(file).map_err(|error| format!("{}: {error}", file.display()));
+        let failed: Vec<String> = swapped.iter().filter_map(|file| restored(file).err()).collect();
         // a package has no file before
         if failed.is_empty() && !swapped.is_empty() {
             return format!("{} ({error})", program.text("The version before stays.", &[]));
@@ -535,7 +666,11 @@ fn clean_up_beside(program: &Program, exe: &Path) {
     if old.is_empty() {
         return;
     }
-    let remove = move || old.iter().filter(|file| std::fs::remove_file(file).is_err() && file.exists()).count() == 0;
+    let remove = move || {
+        // a swap that has failed since then may have left nothing else of the program
+        let not_needed = old.iter().filter(|file| file.with_extension("").exists());
+        not_needed.filter(|file| std::fs::remove_file(file).is_err() && file.exists()).count() == 0
+    };
     if program.terminal {
         // Windows keeps the one that is running until the next start
         remove();
@@ -558,6 +693,50 @@ mod tests {
     use super::*;
     use crate::tests::PROGRAM;
     use serde_json::json;
+
+    /// A virus scanner, without the chance of a real one: it takes a file between two steps and lets it go at a pause.
+    #[cfg(windows)]
+    pub mod scanner {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+
+        thread_local! {
+            /// what it holds, and for how many pauses after the next one
+            static HELD: RefCell<Vec<(u32, std::fs::File)>> = const { RefCell::new(Vec::new()) };
+            /// so long it holds "….neu" and "….alt", from when the program is moved away
+            pub static SWAP: Cell<Option<[u32; 2]>> = const { Cell::new(None) };
+        }
+
+        /// Others may read the file, but not rename or delete it.
+        pub fn hold(file: &Path, pauses: u32) {
+            use std::os::windows::fs::OpenOptionsExt;
+            const SHARE_READ: u32 = 1;
+            let file = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(file).unwrap();
+            HELD.with_borrow_mut(|held| held.push((pauses, file)));
+        }
+
+        pub fn holds_nothing() -> bool {
+            HELD.with_borrow(Vec::is_empty)
+        }
+
+        pub fn let_go() {
+            HELD.take();
+        }
+
+        pub fn after_a_pause() {
+            HELD.with_borrow_mut(|held| {
+                held.retain(|(pauses, _)| *pauses > 0);
+                held.iter_mut().for_each(|(pauses, _)| *pauses -= 1);
+            });
+        }
+
+        pub fn after_a_rename(to: &Path) {
+            if let Some([new, old]) = SWAP.take() {
+                hold(&to.with_extension("neu"), new);
+                hold(to, old);
+            }
+        }
+    }
 
     const NEW: &[u8] = if cfg!(windows) { b"MZ new" } else { b"\x7fELF new" };
 
@@ -628,6 +807,9 @@ mod tests {
         // the one with windows lies beside it and is swapped too
         std::fs::write(&other, "window").unwrap();
         assert_eq!(name(&TERMINAL, &exe, &both), BIG);
+        // also when only the file before is left of it
+        std::fs::rename(&other, with_ending(&other, ".alt")).unwrap();
+        assert_eq!(name(&TERMINAL, &exe, &both), BIG);
     }
 
     #[test]
@@ -644,8 +826,14 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let exe = folder.path().join("my-tool");
         std::fs::write(&exe, "cli").unwrap();
-        std::os::unix::fs::symlink("my-tool", folder.path().join("my-tool-cli")).unwrap();
+        let link = folder.path().join("my-tool-cli");
+        std::os::unix::fs::symlink("my-tool", &link).unwrap();
         assert!(companions_beside(&PROGRAM, &exe).is_empty());
+        // not a lost one either while the program it leads to is away
+        std::fs::write(with_ending(&link, ".alt"), "old").unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        bring_companions_back(&PROGRAM, &exe).unwrap();
+        assert!(link.is_symlink());
     }
 
     #[test]
@@ -702,6 +890,17 @@ mod tests {
     }
 
     #[test]
+    fn a_problem_of_github_is_not_one_of_the_internet() {
+        for code in [403, 429, 500, 503] {
+            let error = no_answer(&PROGRAM, &ureq::Error::StatusCode(code));
+            assert!(error.starts_with("GitHub nimmt gerade keine Anfragen an."), "{code}: {error}");
+        }
+        // the reason helps where the internet works, such as with a wrong certificate
+        let error = no_answer(&PROGRAM, &ureq::Error::Tls("unknown issuer"));
+        assert!(error.starts_with("Keine Verbindung zu GitHub.") && error.contains("unknown issuer"), "{error}");
+    }
+
+    #[test]
     fn only_with_the_right_sum() {
         let want = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert!(checksum_matches(b"abc", want));
@@ -725,6 +924,183 @@ mod tests {
             assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         }
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_link_left_in_the_way_is_not_written_to() {
+        let folder = tempfile::tempdir().unwrap();
+        let (exe, other) = (folder.path().join("my-tool"), folder.path().join("other"));
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::write(&other, "keep").unwrap();
+        std::fs::hard_link(&other, with_ending(&exe, ".neu")).unwrap();
+        replace(&exe, NEW).unwrap();
+        assert_eq!((std::fs::read(&other).unwrap(), std::fs::read(&exe).unwrap()), (b"keep".to_vec(), NEW.to_vec()));
+    }
+
+    #[test]
+    fn only_one_window_installs_at_a_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "old").unwrap();
+        let first = alone(&exe).unwrap();
+        // the program beside it swaps the same files
+        let error = alone(&folder.path().join("my-tool-cli")).unwrap_err();
+        let text = not_replaced(&PROGRAM, &exe, &error);
+        assert!(text.contains("Bitte alle seine Fenster schließen"), "{text}");
+        drop(first);
+        drop(alone(&exe).unwrap());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_named_like_the_lock_does_not_cost_its_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let (exe, other) = (folder.path().join("my-tool.exe"), folder.path().join("other"));
+        std::fs::write(&other, "keep").unwrap();
+        let link = exe.with_file_name(LOCK);
+        const NOT_ALLOWED: i32 = 1314;
+        match std::os::windows::fs::symlink_file(&other, &link) {
+            // only administrators may, such as the runners on GitHub; a hard link would not show the mistake
+            Err(error) if error.raw_os_error() == Some(NOT_ALLOWED) => return eprintln!("skipped: {error}"),
+            made => made.unwrap(),
+        }
+        drop(alone(&exe).unwrap());
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_swap_waits_for_the_virus_scanner() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        std::fs::write(&exe, "old").unwrap();
+        scanner::hold(&exe, 0);
+        replace(&exe, NEW).unwrap();
+        assert!(scanner::holds_nothing());
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+        scanner::hold(&exe, 0);
+        restore(&exe).unwrap();
+        assert!(scanner::holds_nothing());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    }
+
+    /// A swap while the scanner holds "….neu" and "….alt" for so many pauses after the first.
+    #[cfg(windows)]
+    fn replace_while_held(exe: &Path, pauses: [u32; 2]) -> io::Result<()> {
+        std::fs::write(exe, "old").unwrap();
+        scanner::SWAP.set(Some(pauses));
+        let swapped = replace(exe, NEW);
+        assert_eq!(scanner::SWAP.take(), None, "nothing was held");
+        swapped
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_swap_goes_on_when_both_files_were_held() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        let swapped = replace_while_held(&exe, [0, 0]);
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+        swapped.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_program_before_comes_back_after_the_last_try() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        // longer than all tries to swap
+        let swapped = replace_while_held(&exe, [20, 20]);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        assert!(swapped.is_err());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn without_a_program_nothing_is_thrown_away() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        // the new one could be deleted at the end
+        let swapped = replace_while_held(&exe, [20, u32::MAX]);
+        assert!(!exe.exists());
+        for error in [swapped.unwrap_err(), replace(&exe, NEW).unwrap_err()] {
+            assert!([".neu", ".alt"].iter().all(|ending| with_ending(&exe, ending).exists()));
+            // nobody is told to close the only window left
+            let text = not_replaced(&PROGRAM, &exe, &error);
+            assert!(text.contains("Bitte das Programm neu herunterladen.") && !text.contains("schließen"), "{text}");
+        }
+        scanner::let_go();
+        clean_up_beside(&Program { terminal: true, ..PROGRAM }, &exe);
+        replace(&exe, NEW).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lost_companion_is_named_and_comes_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let (exe, other) = (folder.path().join("my-tool.exe"), folder.path().join("my-tool-cli.exe"));
+        for path in [&exe, &other] {
+            std::fs::write(path, "old").unwrap();
+        }
+        let files = || {
+            let beside = companions_beside(&PROGRAM, &exe).into_iter().map(|companion| companion.0);
+            beside.chain([exe.clone()]).map(|path| (path, NEW.to_vec())).collect::<Vec<_>>()
+        };
+        scanner::SWAP.set(Some([20, u32::MAX]));
+        let error = replace_all(&files()).unwrap_err();
+        assert!(exe.exists() && !other.exists());
+        for text in [not_replaced(&PROGRAM, &exe, &error), bring_companions_back(&PROGRAM, &exe).unwrap_err()] {
+            assert!(text.contains("Bitte das Programm neu herunterladen."), "{text}");
+            assert!(text.ends_with(&other.display().to_string()), "{text}");
+        }
+        scanner::let_go();
+        let clean_up = || clean_up_beside(&Program { terminal: true, ..PROGRAM }, &exe);
+        clean_up();
+        // also when the version chosen has no such file
+        bring_companions_back(&PROGRAM, &exe).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"old");
+        replace_all(&files()).unwrap();
+        assert_eq!([&exe, &other].map(|path| std::fs::read(path).unwrap()), [NEW, NEW]);
+        clean_up();
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_old_window_that_still_runs_is_named() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        std::fs::copy(Path::new(&std::env::var_os("WINDIR").unwrap()).join("System32/ping.exe"), &exe).unwrap();
+        let mut window = Command::new(&exe).args(["-t", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let updates = [replace(&exe, NEW), replace(&exe, b"MZ newer")];
+        window.kill().unwrap();
+        window.wait().unwrap();
+        assert!(updates[0].is_ok());
+        assert_eq!(updates[1].as_ref().unwrap_err().kind(), IN_THE_WAY);
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+        assert!(!with_ending(&exe, ".neu").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_file_that_cannot_go_is_no_window_in_the_way() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::create_dir(with_ending(&exe, ".alt")).unwrap();
+        assert_ne!(replace(&exe, NEW).unwrap_err().kind(), IN_THE_WAY);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_program_another_window_has_replaced_is_named() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(replace(&folder.path().join("my-tool (deleted)"), NEW).unwrap_err().kind(), IN_THE_WAY);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     }
 
     #[test]
@@ -772,6 +1148,10 @@ mod tests {
         // after a package there is nothing to bring back
         let error = start_or_restore(&PROGRAM, Path::new("no-such-my-tool"), &[], 1, Duration::ZERO).unwrap_err();
         assert!(error.starts_with("Bitte das Programm neu herunterladen."), "{error}");
+        // the message names the file that could not come back
+        let lost = [PathBuf::from("no-such-my-tool-cli")];
+        let error = start_or_restore(&PROGRAM, Path::new("no-such-my-tool"), &lost, 1, Duration::ZERO).unwrap_err();
+        assert!(error.contains("no-such-my-tool-cli: "), "{error}");
     }
 
     #[cfg(windows)]

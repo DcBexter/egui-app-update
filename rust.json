@@ -10,11 +10,11 @@
   "automergeType": "pr",
   "automergeStrategy": "squash",
   "platformAutomerge": false,
-  "vulnerabilityAlerts": { "enabled": true, "automerge": true, "schedule": ["at any time"], "minimumReleaseAge": null },
+  "vulnerabilityAlerts": { "enabled": true, "automerge": true, "schedule": ["at any time"], "minimumReleaseAge": null, "semanticCommitType": "fix" },
   "lockFileMaintenance": { "enabled": true, "automerge": true },
   "packageRules": [
     {
-      "description": "Der PR-Titel bestimmt die nächste Version: Fremde Bibliotheken allein geben keine",
+      "description": "Der PR-Titel bestimmt die nächste Version: Fremde Bibliotheken allein geben keine, außer sie schließen eine Sicherheitslücke (vulnerabilityAlerts)",
       "matchPackageNames": ["*"],
       "semanticCommitType": "chore",
       "semanticCommitScope": null
