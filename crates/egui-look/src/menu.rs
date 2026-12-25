@@ -1,7 +1,11 @@
 //! Menus that stay beside their button, whatever the height of the window. In egui a menu that is too high covers the
 //! menu bar, and its last entries are below the window where nothing reaches them. These scroll instead.
+use crate::{keyboard, pal};
 use egui::containers::menu::{MenuButton, SubMenu, SubMenuButton, is_in_menu};
-use egui::{Button, Frame, Id, InnerResponse, IntoAtoms, Popup, Rect, Response, ScrollArea, Ui, style::ScrollStyle};
+use egui::{
+    Button, Frame, Id, InnerResponse, IntoAtoms, PointerButton, Popup, Rect, Response, ScrollArea, Stroke, Ui,
+    style::ScrollStyle,
+};
 
 /// Instead of `ui.menu_button`, in menus too.
 pub fn menu_button<'a, R>(
@@ -37,9 +41,31 @@ pub fn menu_button<'a, R>(
     } else {
         // the menu opens after a click, so the button has been there before
         let beside = ui.ctx().read_response(ui.next_auto_id()).map(|button| button.rect);
-        MenuButton::new(atoms).ui(ui, |ui| menu_rows(ui, beside, content))
+        let focused = ui.memory(|memory| memory.focused());
+        let (response, inner) = MenuButton::new(atoms).ui(ui, |ui| menu_rows(ui, beside, content));
+        if closed_by_keyboard(ui, &response) && ui.memory(|memory| memory.focused()) == focused {
+            keyboard::give_back(ui.ctx(), response.id);
+        }
+        (response, inner)
     };
     InnerResponse::new(inner.map(|inner| inner.inner), response)
+}
+
+/// Whether a menu that was opened with the keyboard has just been closed with it. egui forgets the focus then, and Tab
+/// would start again at the top of the window. Only a button that had the focus gets it back: after the mouse or a click
+/// of a screen reader nothing may have it, or the keys of the program stay without effect.
+fn closed_by_keyboard(ui: &Ui, button: &Response) -> bool {
+    let key = button.id.with("opened with the keyboard");
+    let before = ui.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or_default();
+    let by_keyboard =
+        if button.clicked() { button.has_focus() && !button.clicked_by(PointerButton::Primary) } else { before };
+    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(button));
+    if open {
+        ui.data_mut(|data| data.insert_temp(key, by_keyboard));
+    }
+    // the pointer opens the next menu of a bar without a click
+    let other = Popup::is_any_open(ui.ctx());
+    !open && !other && by_keyboard && !ui.input(|input| input.pointer.any_click())
 }
 
 /// Instead of `response.context_menu`.
@@ -49,6 +75,11 @@ pub fn context_menu<R>(response: &Response, content: impl FnOnce(&mut Ui) -> R) 
 
 /// What is in a menu, for a [`Popup`] of the program's own. `beside` is the button it opens at, which it leaves free.
 pub fn menu_rows<R>(ui: &mut Ui, beside: Option<Rect>, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let pal = pal(ui);
+    // Menus of egui have no borders, and `selected` alone hardly stands out from the menu.
+    let visuals = ui.visuals_mut();
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, pal.text);
+    (visuals.selection.bg_fill, visuals.selection.stroke.color) = (pal.accent, pal.on_accent);
     let window = ui.ctx().content_rect();
     // a submenu starts at the upper or lower edge of its button, every other menu at the opposite one
     let room =
@@ -211,6 +242,125 @@ mod tests {
             // the scroll area rounds its width
             assert!((own.min - before.min).length() < 1.0 && (own.max - before.max).length() < 1.0, "{own} {before}");
         }
+    }
+
+    /// WCAG 2.1.1 and 2.4.3.
+    #[test]
+    fn menus_can_be_used_with_the_keyboard_alone() {
+        let search = Id::unique("search");
+        let mut pressed = String::new();
+        let mut rig = rig(Density::Normal, |ui| {
+            menu_bar(ui, |ui| {
+                menu_button(ui, "File", |ui| {
+                    rows(ui, 2, &mut pressed);
+                    menu_button(ui, "Sub", |ui| {
+                        if ui.button("Inside").clicked() {
+                            pressed = "Inside".into();
+                            ui.close();
+                        }
+                    });
+                    if ui.button("Search").clicked() {
+                        ui.memory_mut(|memory| memory.request_focus(search));
+                        ui.close();
+                    }
+                });
+                menu_button(ui, "Help", |ui| ui.button("About"));
+            });
+            let found = ui.interact(ui.max_rect(), search, egui::Sense::focusable_noninteractive());
+            found.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Found"));
+        });
+        let focus = |rig: &Harness| rig.ctx.memory(|memory| memory.focused());
+        let keys = |rig: &mut Harness, keys: &[Key]| {
+            for key in keys {
+                rig.key_press(*key);
+                rig.run_steps(5);
+            }
+        };
+        let is_open = |rig: &Harness| rig.query_by_label("Row 0").is_some();
+        let file = |rig: &Harness| rig.get_by_label("File").is_focused();
+        use Key::{ArrowDown, ArrowRight, ArrowUp, Enter, Escape, Tab};
+
+        keys(&mut rig, &[Tab, Enter]);
+        assert!(is_open(&rig));
+        keys(&mut rig, &[ArrowDown, ArrowDown, Enter]);
+        assert!(!is_open(&rig) && file(&rig));
+        keys(&mut rig, &[Enter, Escape]);
+        assert!(!is_open(&rig) && file(&rig));
+        keys(&mut rig, &[Enter, ArrowUp, ArrowUp, ArrowRight]);
+        assert!(rig.get_by_label("Inside").is_focused());
+        keys(&mut rig, &[Enter]);
+        assert!(!is_open(&rig) && file(&rig));
+        // an entry that puts the focus somewhere has the last word
+        keys(&mut rig, &[Enter, ArrowUp, Enter]);
+        assert_eq!((is_open(&rig), focus(&rig)), (false, Some(search)));
+
+        // opened with the mouse: afterwards the keys belong to the program again, as before
+        click(&mut rig, "File");
+        keys(&mut rig, &[Escape]);
+        assert_eq!((is_open(&rig), focus(&rig)), (false, None));
+        click(&mut rig, "File");
+        keys(&mut rig, &[ArrowDown, Enter]);
+        assert_eq!((is_open(&rig), focus(&rig)), (false, None));
+        rig.get_by_label("File").click_accesskit();
+        rig.run_steps(5);
+        assert!(is_open(&rig));
+        keys(&mut rig, &[Escape]);
+        assert_eq!((is_open(&rig), focus(&rig)), (false, None));
+        keys(&mut rig, &[Tab, Enter]);
+        click(&mut rig, "Row 1");
+        assert_eq!((is_open(&rig), focus(&rig)), (false, None));
+        drop(rig);
+        assert_eq!(pressed, "Row 1");
+    }
+
+    /// WCAG 1.4.11, as for the controls elsewhere.
+    #[test]
+    fn what_is_selected_or_reached_in_a_menu_can_be_seen() {
+        use crate::{pal, tests::contrast};
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let mut seen = [0.0; 3];
+            let mut rig = rig(Density::Normal, |ui| {
+                ui.ctx().set_theme(theme);
+                menu_bar(ui, |ui| {
+                    let in_bar = ui.visuals().widgets.active.bg_stroke.color;
+                    menu_button(ui, "File", |ui| {
+                        let (visuals, pal) = (ui.visuals(), pal(ui));
+                        let reached = visuals.widgets.active.bg_stroke.color;
+                        seen = [
+                            contrast(in_bar, pal.back),
+                            contrast(reached, pal.card),
+                            contrast(visuals.selection.bg_fill, pal.card),
+                        ];
+                        _ = ui.selectable_label(true, "Row");
+                    })
+                });
+            });
+            click(&mut rig, "File");
+            drop(rig);
+            assert!(seen.iter().all(|contrast| *contrast >= 3.0), "{theme:?}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_context_menu_follows_the_arrow_keys() {
+        let mut pressed = String::new();
+        let mut rig = rig(Density::Normal, |ui| {
+            let field = ui.allocate_response(vec2(600.0, 250.0), egui::Sense::click());
+            field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Picture"));
+            context_menu(&field, |ui| rows(ui, 3, &mut pressed));
+        });
+        for keys in [&[Key::Escape][..], &[Key::ArrowDown, Key::ArrowDown, Key::Enter]] {
+            rig.get_by_label("Picture").click_secondary();
+            rig.run_steps(5);
+            rig.get_by_label("Row 0");
+            for key in keys {
+                rig.key_press(*key);
+                rig.run_steps(5);
+            }
+            assert!(rig.query_by_label("Row 0").is_none());
+        }
+        drop(rig);
+        assert_eq!(pressed, "Row 1");
     }
 
     #[test]

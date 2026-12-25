@@ -29,11 +29,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      # dieselbe Action wie in den Programmen, hier aus diesem Commit: So fällt ein Fehler darin vor dem Release auf
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./ablauf/pruefen
+      # dieselbe Action wie in den Programmen, hier aus diesem Commit: So fällt ein Fehler darin vor dem Release auf.
+      # Mit „$/“ holt GitHub sie ohne Checkout, den macht sie selbst.
+      - uses: $/ablauf/pruefen
       # ohne Features bindet das Crate nichts ein
       - run: cargo clippy --locked -p rust-bausteine --all-features -- -D warnings
 
@@ -47,8 +45,9 @@ jobs:
           persist-credentials: false
       - run: python3 ablauf/test_neuerungen.py
       - run: python3 ablauf/test_version.py
+      - run: pwsh ablauf/test_sonar.ps1
       - run: shellcheck ablauf/*.sh
       - uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
         with:
-          # diese beiden Felder gibt es, actionlint kennt sie noch nicht
-          args: -color -ignore "property .workflow_(repository|sha). is not defined"
+          # diese beiden Felder und „$/“ gibt es, actionlint kennt sie noch nicht
+          args: -color -ignore "property .workflow_(repository|sha). is not defined" -ignore "ablauf/pruefen. in invalid format because ref is missing"
