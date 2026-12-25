@@ -5,7 +5,8 @@
 # Darf es geben, für das, was nur ein Programm hat:
 #   packaging/pakete.sh   läuft nach dem Bauen als „pakete.sh Windows“ und „pakete.sh Linux“, legt weitere Dateien für das Release nach dist
 #   packaging/pruefen.ps1 läuft als „pruefen.ps1 installiert <Ordner>“ und „pruefen.ps1 entfernt <Ordner>“
-#   packaging/pruefen.sh  dasselbe unter Linux, als root im Container und ohne Ordner
+#   packaging/pruefen.sh  dasselbe unter Linux, als root im Container und ohne Ordner, mit „terminal“ auch als „pruefen.sh gewechselt“
+#   packaging/entfernen.sh kommt in die Linux-Pakete und läuft dort beim Entfernen, siehe ablauf/README.md
 name: Rust-Pakete
 
 on:
@@ -51,6 +52,10 @@ on:
         default: ''
       terminal:
         description: Programmdatei fürs Terminal aus target/release, immer <programm>-cli. Sie kommt ins Paket und zusätzlich in ein eigenes ohne Fenster-Bibliotheken, für Server. Die Probe ruft sie mit --help auf, das muss sie kennen und dabei mit 0 enden.
+        type: string
+        default: ''
+      terminal-dateien:
+        description: Weitere Dateien des Pakets nur fürs Terminal, wie bei „dateien“
         type: string
         default: ''
 
@@ -198,6 +203,7 @@ jobs:
           RPM_RECOMMENDS: ${{ inputs.rpm-recommends }}
           DATEIEN: ${{ inputs.dateien }}
           TERMINAL: ${{ inputs.terminal }}
+          TERMINAL_DATEIEN: ${{ inputs.terminal-dateien }}
         run: |
           sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends rpm
           sh .gemeinsam/ablauf/linux.sh
