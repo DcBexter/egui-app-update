@@ -45,7 +45,7 @@ match updater.show(&ctx, logo, &mut conf.update) {
 TEXTS.iter().find(|text| text.0 == english).map_or(english, |text| text.1)
 ```
 
-**Zweites Programm:** Liegt eines aus `companions` neben dem Programm, werden beide zusammen getauscht, und beide kommen zurück, wenn es nicht klappt. Ließ sich eines nicht zurückholen und liegt nur noch als `….alt` da, nennt die Meldung es, und die nächste Installation holt es zurück. Ein Programm für das Terminal setzt `terminal` und ruft `find_newer_version`, `install` und `clean_up` selbst auf.
+**Zweites Programm:** Liegt eines aus `companions` neben dem Programm, werden beide zusammen getauscht, und beide kommen zurück, wenn es nicht klappt. Hält etwas die Dateien dabei länger fest, kann das zweite schon die neue Version sein oder nur noch als `….alt` daliegen. Fehlt es, nennt die Meldung es. Die nächste Installation bringt beide wieder auf denselben Stand. Ein Programm für das Terminal setzt `terminal` und ruft `find_newer_version`, `install` und `clean_up` selbst auf.
 
 **Mehr als eine Programmdatei:** Ein MSI oder ein ganzer Ordner geht über `special`. Suchen, Laden und Prüfen bleiben gleich, das Einsetzen und Starten übernimmt das Programm.
 

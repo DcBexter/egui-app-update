@@ -570,8 +570,8 @@ fn start_or_restore(
 ) -> Result<(), String> {
     start(exe, program.start_args, tries, pause).map_err(|error| {
         // every file on its own: one that fails does not stop the others
-        let failed: Vec<String> =
-            swapped.iter().filter_map(|file| restore(file).err()).map(|error| error.to_string()).collect();
+        let restored = |file: &PathBuf| restore(file).map_err(|error| format!("{}: {error}", file.display()));
+        let failed: Vec<String> = swapped.iter().filter_map(|file| restored(file).err()).collect();
         // a package has no file before
         if failed.is_empty() && !swapped.is_empty() {
             return format!("{} ({error})", program.text("The version before stays.", &[]));
@@ -1031,6 +1031,10 @@ mod tests {
         // after a package there is nothing to bring back
         let error = start_or_restore(&PROGRAM, Path::new("no-such-my-tool"), &[], 1, Duration::ZERO).unwrap_err();
         assert!(error.starts_with("Bitte das Programm neu herunterladen."), "{error}");
+        // the message names the file that could not come back
+        let lost = [PathBuf::from("no-such-my-tool-cli")];
+        let error = start_or_restore(&PROGRAM, Path::new("no-such-my-tool"), &lost, 1, Duration::ZERO).unwrap_err();
+        assert!(error.contains("no-such-my-tool-cli: "), "{error}");
     }
 
     #[cfg(windows)]
