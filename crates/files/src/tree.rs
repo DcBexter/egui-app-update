@@ -1,10 +1,11 @@
-//! The whole folder as a tree, for size views. Built on `walk`, so it never follows links.
+//! The whole folder as a tree, for size views. Built on one `walk`, so it never follows links.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use crate::{Sum, measure};
+use crate::{Sum, sums_by_folder};
 
 /// One folder with its totals and its child folders, largest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,18 +15,20 @@ pub struct Node {
     pub children: Vec<Node>,
 }
 
-/// Builds the tree down to `depth` levels. Each level is measured with `measure`.
+/// Builds the tree down to `depth` levels. The whole folder is walked once, not once per level.
+/// Recursion goes only as deep as `depth`, which the caller chooses.
 pub fn build(folder: &Path, depth: u32, stop: &AtomicBool) -> Node {
-    let name = folder.file_name().unwrap_or(folder.as_os_str()).to_os_string();
-    let sum = measure(folder, stop);
-    let mut children = Vec::new();
-    if let (true, Ok(read)) = (depth > 0, std::fs::read_dir(folder)) {
-        for item in read.flatten() {
-            if item.file_type().is_ok_and(|t| t.is_dir()) {
-                children.push(build(&item.path(), depth - 1, stop));
-            }
-        }
-    }
+    let (sums, kids) = sums_by_folder(folder, stop);
+    node(folder, depth, &sums, &kids)
+}
+
+fn node(path: &Path, depth: u32, sums: &HashMap<PathBuf, Sum>, kids: &HashMap<PathBuf, Vec<PathBuf>>) -> Node {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_os_string();
+    let sum = sums.get(path).copied().unwrap_or_default();
+    let mut children: Vec<Node> = match (depth, kids.get(path)) {
+        (0, _) | (_, None) => Vec::new(),
+        (_, Some(list)) => list.iter().map(|child| node(child, depth - 1, sums, kids)).collect(),
+    };
     children.sort_by_key(|c| std::cmp::Reverse(c.sum.bytes));
     Node { name, sum, children }
 }

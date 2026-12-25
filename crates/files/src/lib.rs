@@ -2,11 +2,11 @@
 //! First version: single-threaded and std-only. Threads and the raw
 //! Windows/Linux paths come in the next step, the signatures stay.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
@@ -23,11 +23,30 @@ pub struct Sum {
     pub denied: u32,
 }
 
+impl Sum {
+    fn add(&mut self, other: &Sum) {
+        self.files += other.files;
+        self.folders += other.folders;
+        self.bytes += other.bytes;
+        self.on_disk += other.on_disk;
+        self.newest = self.newest.max(other.newest);
+        self.denied += other.denied;
+    }
+}
+
 /// Counts everything below `folder`. Hard links count once (Unix only here).
+/// Links are not counted: their target is counted where it lives.
 pub fn measure(folder: &Path, stop: &AtomicBool) -> Sum {
     let mut sum = Sum::default();
     let mut seen = HashSet::new();
     walk_each(folder, stop, &mut |entry: &Entry| {
+        if entry.lost {
+            sum.denied += 1;
+            return Go::Over;
+        }
+        if entry.is_link {
+            return Go::Over;
+        }
         if entry.is_folder {
             sum.folders += 1;
         } else {
@@ -55,8 +74,11 @@ pub struct Entry<'a> {
     pub bytes: u64,
     pub on_disk: u64,
     pub modified: i64,
+    /// The attributes of this entry could not be read, or it could not be listed.
+    pub denied: bool,
+    /// Nothing about this entry could be read. It is only reported as denied.
+    pub(crate) lost: bool,
     pub(crate) inode: Option<(u64, u64, u64)>,
-    pub(crate) denied: bool,
 }
 
 impl Entry<'_> {
@@ -88,18 +110,40 @@ fn walk_each(folder: &Path, stop: &AtomicBool, each: &mut dyn FnMut(&Entry) -> G
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let Ok(read) = fs::read_dir(&dir) else {
-            continue;
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(_) => {
+                // The parent reported this folder already. Report it again as lost, so it is not silent.
+                let (parent, name) = match dir.parent() {
+                    Some(parent) => (parent, dir.file_name().unwrap_or(OsStr::new(""))),
+                    None => (dir.as_path(), OsStr::new("")),
+                };
+                each(&lost(parent, name));
+                continue;
+            }
         };
         for item in read {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let Ok(item) = item else { continue };
+            let Ok(item) = item else {
+                each(&lost(&dir, OsStr::new("")));
+                continue;
+            };
             let name = item.file_name();
             let (is_folder, is_link, bytes, on_disk, modified, inode, denied) = describe(&item);
-            let entry =
-                Entry { folder: &dir, name: &name, is_folder, is_link, bytes, on_disk, modified, inode, denied };
+            let entry = Entry {
+                folder: &dir,
+                name: &name,
+                is_folder,
+                is_link,
+                bytes,
+                on_disk,
+                modified,
+                denied,
+                lost: false,
+                inode,
+            };
             match each(&entry) {
                 Go::Stop => {
                     stop.store(true, Ordering::Relaxed);
@@ -109,6 +153,21 @@ fn walk_each(folder: &Path, stop: &AtomicBool, each: &mut dyn FnMut(&Entry) -> G
                 _ => {}
             }
         }
+    }
+}
+
+fn lost<'a>(folder: &'a Path, name: &'a OsStr) -> Entry<'a> {
+    Entry {
+        folder,
+        name,
+        is_folder: false,
+        is_link: false,
+        bytes: 0,
+        on_disk: 0,
+        modified: 0,
+        denied: true,
+        lost: true,
+        inode: None,
     }
 }
 
@@ -149,34 +208,72 @@ pub struct Place {
 }
 
 impl Place {
+    /// Opens `folder` for removal. The path is resolved once here, and removal works only below that
+    /// resolved path. `..` is refused before anything is resolved.
     pub fn open(folder: &Path) -> io::Result<Place> {
+        if folder.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "parent references are not allowed"));
+        }
         let meta = fs::symlink_metadata(folder)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain folder"));
         }
-        if folder.parent().is_none_or(|p| p.as_os_str().is_empty()) || is_protected(folder) {
+        let path = fs::canonicalize(folder)?;
+        // A drive or the Unix root: prefix and root only.
+        if path.components().count() <= 2 || is_protected(&path) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "protected folder"));
         }
-        Ok(Place { path: folder.to_path_buf() })
+        Ok(Place { path })
     }
 }
 
+/// Folder text for comparisons: resolved, without the verbatim prefix, lower case on Windows.
+fn comparable(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    let text = if cfg!(windows) { text.strip_prefix(r"\\?\").unwrap_or(text.as_str()).to_lowercase() } else { text };
+    let separators: &[char] = if cfg!(windows) { &['\\', '/'] } else { &['/'] };
+    text.trim_end_matches(separators).to_string()
+}
+
+fn resolved(value: std::ffi::OsString) -> String {
+    comparable(&fs::canonicalize(&value).unwrap_or_else(|_| PathBuf::from(value)))
+}
+
+/// True if `folder` is `root` or lies below it. `root` must be comparable text.
+fn below(folder: &str, root: &str) -> bool {
+    !root.is_empty() && folder.starts_with(root) && folder[root.len()..].starts_with(['\\', '/'])
+}
+
+/// The user's own places. Only the folder itself is refused: its contents (AppData, caches) are fair game.
+/// The libraries (Documents, Pictures …) are refused with everything below them.
 fn is_protected(folder: &Path) -> bool {
-    let mut refused: Vec<PathBuf> = Vec::new();
-    for var in ["USERPROFILE", "HOME", "WINDIR", "SystemRoot", "ProgramFiles", "ProgramData"] {
+    let here = comparable(folder);
+    let mut exact: Vec<String> = Vec::new();
+    let mut whole: Vec<String> = Vec::new();
+    for var in ["USERPROFILE", "HOME", "ProgramData"] {
         if let Some(value) = std::env::var_os(var) {
-            refused.push(PathBuf::from(value));
+            exact.push(resolved(value));
         }
     }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let home = PathBuf::from(home);
         for lib in ["Documents", "Pictures", "Music", "Videos", "Desktop", "Downloads"] {
-            refused.push(PathBuf::from(&home).join(lib));
+            whole.push(resolved(home.join(lib).into_os_string()));
         }
     }
-    for fixed in ["/usr", "/etc", "/bin", "/sbin", "/lib", "/boot", "/sys", "/proc", "/dev", "/home", "/root"] {
-        refused.push(PathBuf::from(fixed));
+    for var in ["WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(value) = std::env::var_os(var) {
+            whole.push(resolved(value));
+        }
     }
-    refused.iter().any(|r| r == folder)
+    for fixed in ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc", "/dev"] {
+        whole.push(comparable(Path::new(fixed)));
+    }
+    // The homes of all users are not refused as a whole: caches below a user's home are the point.
+    for fixed in ["/home", "/root"] {
+        exact.push(comparable(Path::new(fixed)));
+    }
+    exact.contains(&here) || whole.iter().any(|root| *root == here || below(&here, root))
 }
 
 /// How a file leaves the disk.
@@ -192,6 +289,8 @@ pub enum Why {
     ReadOnly,
     Locked,
     Denied,
+    /// A link: it is never followed and never removed here.
+    Link,
     Failed,
     Stopped,
 }
@@ -213,42 +312,47 @@ pub struct Gone {
 
 /// Removes the files below `place` that `which` accepts, then the folders that became empty.
 /// The folder `place` itself stays. Read-only and locked files are reported, not forced.
+/// Files are removed while the walk goes on, so no list of all matches is kept in memory.
 pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, stop: &AtomicBool) -> Gone {
     let mut gone = Gone::default();
-    let mut order: Vec<PathBuf> = Vec::new();
-    let mut matches: Vec<(PathBuf, u64)> = Vec::new();
+    let mut folders: Vec<PathBuf> = Vec::new();
     walk_each(&place.path, stop, &mut |entry: &Entry| {
-        if entry.is_folder && !entry.is_link {
-            order.push(entry.folder.join(entry.name));
-        } else if !entry.is_folder && which(entry) {
-            matches.push((entry.folder.join(entry.name), entry.bytes));
-        }
-        Go::Into
-    });
-    for (path, bytes) in matches {
-        if stop.load(Ordering::Relaxed) {
-            gone.skipped.push(Skip { path, why: Why::Stopped });
-            continue;
-        }
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.permissions().readonly()) {
-            gone.skipped.push(Skip { path, why: Why::ReadOnly });
-            continue;
-        }
-        match delete_file(&path, way) {
-            Ok(()) => {
-                gone.files += 1;
-                gone.bytes += bytes;
+        let path = entry.folder.join(entry.name);
+        if entry.lost {
+            gone.skipped.push(Skip { path, why: Why::Denied });
+        } else if entry.is_link {
+            if which(entry) {
+                gone.skipped.push(Skip { path, why: Why::Link });
             }
-            Err(e) => gone.skipped.push(Skip { path, why: why_of(&e) }),
+        } else if entry.is_folder {
+            folders.push(path);
+            return Go::Into;
+        } else if which(entry) {
+            remove_one(&path, entry.bytes, way, &mut gone);
         }
-    }
+        Go::Over
+    });
     // Deepest folders first, so a parent is empty when its turn comes.
-    for dir in order.into_iter().rev() {
+    for dir in folders.into_iter().rev() {
         if dir != place.path && fs::remove_dir(&dir).is_ok() {
             gone.folders += 1;
         }
     }
     gone
+}
+
+fn remove_one(path: &Path, bytes: u64, way: Way, gone: &mut Gone) {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+        gone.skipped.push(Skip { path: path.to_path_buf(), why: Why::ReadOnly });
+        return;
+    }
+    match delete_file(path, way) {
+        Ok(()) => {
+            gone.files += 1;
+            gone.bytes += bytes;
+        }
+        Err(e) => gone.skipped.push(Skip { path: path.to_path_buf(), why: why_of(&e) }),
+    }
 }
 
 fn delete_file(path: &Path, way: Way) -> io::Result<()> {
@@ -260,11 +364,11 @@ fn delete_file(path: &Path, way: Way) -> io::Result<()> {
 }
 
 fn why_of(e: &io::Error) -> Why {
-    match (e.kind(), e.raw_os_error()) {
-        (_, Some(32)) => Why::Locked,
-        (io::ErrorKind::PermissionDenied, _) => Why::Denied,
-        _ => Why::Failed,
+    // 32 is ERROR_SHARING_VIOLATION on Windows. On Unix it is EPIPE and means nothing here.
+    if cfg!(windows) && e.raw_os_error() == Some(32) {
+        return Why::Locked;
     }
+    if e.kind() == io::ErrorKind::PermissionDenied { Why::Denied } else { Why::Failed }
 }
 
 /// A drive or mount point.
@@ -286,9 +390,61 @@ pub fn drives() -> Vec<Drive> {
     }
 }
 
+/// Used by `tree`: every folder's own totals, from one walk, then moved up into its parent.
+pub(crate) fn sums_by_folder(
+    folder: &Path,
+    stop: &AtomicBool,
+) -> (HashMap<PathBuf, Sum>, HashMap<PathBuf, Vec<PathBuf>>) {
+    let mut own: HashMap<PathBuf, Sum> = HashMap::new();
+    let mut order: Vec<PathBuf> = vec![folder.to_path_buf()];
+    let mut kids: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    walk_each(folder, stop, &mut |e: &Entry| {
+        if !own.contains_key(e.folder) {
+            own.insert(e.folder.to_path_buf(), Sum::default());
+        }
+        let sum = own.get_mut(e.folder).expect("inserted above");
+        if e.lost {
+            sum.denied += 1;
+            return Go::Over;
+        }
+        if e.is_link {
+            return Go::Over;
+        }
+        sum.newest = sum.newest.max(e.modified);
+        if e.denied {
+            sum.denied += 1;
+        }
+        if e.is_folder {
+            sum.folders += 1;
+            let path = e.folder.join(e.name);
+            kids.entry(e.folder.to_path_buf()).or_default().push(path.clone());
+            order.push(path);
+            return Go::Into;
+        }
+        sum.files += 1;
+        sum.bytes += e.bytes;
+        sum.on_disk += e.on_disk;
+        Go::Over
+    });
+    // A child is always listed after its parent, so going backwards moves every total up once it is complete.
+    for dir in order.iter().rev().filter(|dir| dir.as_path() != folder) {
+        let Some(total) = own.get(dir).copied() else { continue };
+        if let Some(parent) = dir.parent() {
+            if !own.contains_key(parent) {
+                own.insert(parent.to_path_buf(), Sum::default());
+            }
+            if let Some(sum) = own.get_mut(parent) {
+                sum.add(&total);
+            }
+        }
+    }
+    (own, kids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("files-test-{name}-{}", std::process::id()));
@@ -300,10 +456,14 @@ mod tests {
         dir
     }
 
+    fn no_stop() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
     #[test]
     fn measure_counts_files_and_folders() {
         let dir = scratch("measure");
-        let sum = measure(&dir, &AtomicBool::new(false));
+        let sum = measure(&dir, &no_stop());
         assert_eq!((sum.files, sum.folders, sum.bytes), (3, 2, 9));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -312,16 +472,114 @@ mod tests {
     fn remove_takes_matches_and_empty_folders_but_keeps_place() {
         let dir = scratch("remove");
         let place = Place::open(&dir).unwrap();
-        let gone = remove(
-            &place,
-            &|e: &Entry| e.name.to_string_lossy().ends_with(".log"),
-            Way::ForGood,
-            &AtomicBool::new(false),
-        );
+        let gone = remove(&place, &|e: &Entry| e.name.to_string_lossy().ends_with(".log"), Way::ForGood, &no_stop());
         assert_eq!((gone.files, gone.bytes), (2, 8));
         assert!(!dir.join("sub/empty").exists());
         assert!(dir.exists());
         assert!(dir.join("sub/keep.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression for finding P1: `..` must not let removal leave the folder that was opened.
+    #[test]
+    fn parent_references_are_refused() {
+        let dir = scratch("dotdot");
+        let victim = dir.join("sub/keep.txt");
+        let through = dir.join("sub/empty/..");
+        assert!(Place::open(&through).is_err());
+        assert!(victim.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression for finding P2: system and user folders are refused, also in other spelling and below.
+    #[cfg(windows)]
+    #[test]
+    fn protected_folders_refused_in_any_spelling() {
+        let profile = std::env::var("USERPROFILE").unwrap();
+        let upper = PathBuf::from(profile.to_uppercase());
+        assert_eq!(Place::open(&upper).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+        let system = PathBuf::from(std::env::var("WINDIR").unwrap()).join("System32");
+        assert_eq!(Place::open(&system).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+        let temp = PathBuf::from(std::env::var("WINDIR").unwrap()).join("Temp");
+        assert_eq!(Place::open(&temp).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_folders_refused_below_system_trees() {
+        for path in ["/usr/lib", "/etc", "/", "/home"] {
+            assert!(Place::open(Path::new(path)).is_err(), "{path} must be refused");
+        }
+    }
+
+    /// Regression for finding P5: an unreadable folder is reported as denied, not silently skipped.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folder_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("denied");
+        let locked = dir.join("sub/empty");
+        fs::write(locked.join("hidden.log"), b"12345").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let sum = measure(&dir, &no_stop());
+        let place = Place::open(&dir).unwrap();
+        let gone = remove(&place, &|_: &Entry| true, Way::ForGood, &no_stop());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if sum.denied == 0 {
+            // Running as root reads everything: nothing to report here.
+        } else {
+            assert!(gone.skipped.iter().any(|s| s.path.ends_with("empty") && s.why == Why::Denied));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Links are never counted and never followed: the target outside the place survives.
+    #[test]
+    fn links_are_not_followed() {
+        let dir = scratch("links");
+        let outside = std::env::temp_dir().join(format!("files-test-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("victim.txt"), b"keep me").unwrap();
+        // Built with join, not "sub/link": mklink reads a "/" in the name as a switch.
+        let link = dir.join("sub").join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sum = measure(&dir, &no_stop());
+        assert_eq!(sum.files, 3, "the link itself is not counted");
+        let place = Place::open(&dir).unwrap();
+        let gone = remove(&place, &|_: &Entry| true, Way::ForGood, &no_stop());
+        assert!(outside.join("victim.txt").exists(), "the target outside the place must survive");
+        assert!(gone.skipped.iter().any(|s| s.why == Why::Link));
+        // Remove the junction itself, if it is still there, so the scratch folder can go.
+        let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// Regression for finding P7: 500 levels must not overflow, and the tree agrees with `measure`.
+    #[test]
+    fn deep_tree_and_totals_agree() {
+        let dir = scratch("deep");
+        let mut deep = dir.clone();
+        for _ in 0..500 {
+            deep.push("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("bottom.bin"), vec![0u8; 100]).unwrap();
+        let node = tree::build(&dir, 500, &no_stop());
+        assert_eq!(node.sum, measure(&dir, &no_stop()));
+        assert_eq!(node.sum.bytes, 9 + 100);
         let _ = fs::remove_dir_all(&dir);
     }
 }
