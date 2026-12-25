@@ -27,7 +27,7 @@ fi
 $install tar gzip >/dev/null
 # das große Paket und das kleine fürs Terminal liegen beide in /p, sie passen nicht zusammen
 big='' small='' archiv=''
-for file in /p/*.$ext; do
+for file in /p/*."$ext"; do
   case $file in *-cli-*) small=$file ;; *) big=$file ;; esac
 done
 for file in /p/*.tar.gz; do
