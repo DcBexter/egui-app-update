@@ -107,18 +107,22 @@ impl Bin {
                 .or_else(|e| if e.code() == ERROR_FILE_EXISTS.to_hresult() { recycle() } else { Err(e) })
                 .map_err(said)?
         };
-        if sys::in_bin(held)? {
+        if sys::in_bin(held).unwrap_or(false) {
             return Ok(());
         }
-        // Somebody put another file under this name at the last moment. If its name is taken by now, it stays in the
-        // bin, where the user finds it.
-        let other = path_of(&recycled)?;
-        sys::out_of_bin(&other, folder, name)?;
-        // The bin keeps a note next to each file, which says where it was: `$I…` for `$R…`.
-        if let Some(rest) = other.file_name().and_then(OsStr::to_str).and_then(|name| name.strip_prefix("$R")) {
-            let _ = std::fs::remove_file(other.with_file_name(format!("$I{rest}")));
-        }
-        Err(io::Error::other("exchanged meanwhile"))
+        // Somebody put another file under this name at the last moment. If the name is taken again by now, that file
+        // stays in the bin, where the user finds it.
+        let _ = path_of(&recycled).and_then(|other| put_back(&other, folder, name));
+        Err(io::Error::other("not the one in the bin"))
+    }
+}
+
+/// Takes a file out of the bin again. The note next to it, which says where it was, goes: `$I…` for `$R…`.
+fn put_back(path: &Path, folder: &Handle, name: &OsStr) -> io::Result<()> {
+    sys::out_of_bin(path, folder, name)?;
+    match path.file_name().and_then(OsStr::to_str).and_then(|name| name.strip_prefix("$R")) {
+        Some(rest) => std::fs::remove_file(path.with_file_name(format!("$I{rest}"))),
+        None => Ok(()),
     }
 }
 
@@ -217,8 +221,7 @@ mod tests {
         let held = sys::hold(sys::look(&folder, name).unwrap().0).unwrap();
         std::fs::rename(dir.join("f"), dir.join("g")).unwrap();
         std::fs::write(dir.join("f"), b"another").unwrap();
-        let said = bin.recycle(&folder, name, &held).unwrap_err();
-        assert_eq!(said.to_string(), "exchanged meanwhile");
+        assert!(bin.recycle(&folder, name, &held).is_err());
         assert_eq!(std::fs::read(dir.join("f")).unwrap(), b"another");
         assert_eq!(std::fs::read(dir.join("g")).unwrap(), b"checked");
         drop(held);

@@ -366,15 +366,10 @@ impl Job<'_> {
                 },
                 _ => match sys::delete_file(folder, name, &file) {
                     Err(e) if e.kind() == io::ErrorKind::InvalidFilename => {
+                        let (under, name, file) = (Some(node.name.clone()), name.clone(), sys::id(&file));
                         match &node.parent {
-                            Some(above) => lock(&above.late).push(Late {
-                                under: Some(node.name.clone()),
-                                name: name.clone(),
-                                info,
-                                file: sys::id(&file),
-                                linked,
-                            }),
-                            None => gone.failed(&node.path, name, &e),
+                            Some(above) => lock(&above.late).push(Late { under, name, info, file, linked }),
+                            None => gone.failed(&node.path, &name, &e),
                         }
                         continue;
                     }
