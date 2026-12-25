@@ -66,9 +66,13 @@ Die Pflichtprüfung (`ablauf/pruefen`) lehnt einen PR ab, wenn die Art im Titel 
      uses: DcBexter/rust-bausteine/.github/workflows/rust-aufraeumen.yml@<Commit> # vX.Y.Z
      with:
        tag: ${{ needs.version.outputs.tag }}
+     secrets:
+       app-key: ${{ secrets.ABLAUF_APP_KEY }}
    ```
 
-4. Einstellungen des Repos auf GitHub: Beim Squash gilt der Titel des PRs. Ist `main` geschützt, darf Actions PRs anlegen. Nach dem Release gibt ein Mensch die Prüfungen dieses PRs frei und mergt ihn, der Link steht am Lauf. Verlangt `main` auch Prüfungen, die nur ein PR auslöst (etwa „CodeQL“), bekommt `aufraeumen` dazu `pruefungen: ''`. Dann entsteht nur der Branch `neuerungen-<Tag>`, und ein Mensch legt den PR mit dem Befehl an, der am Lauf steht.
+4. Einstellungen des Repos auf GitHub: Beim Squash gilt der Titel des PRs. Ist `main` geschützt, übernimmt die GitHub-App „Rusty-Release-Ablauf“ den PR mit den Neuerungen: Sie legt ihn an und mergt ihn, sobald die Pflichtprüfungen grün sind. Dafür wird sie im Repo installiert, und ihr Schlüssel liegt dort als Secret `ABLAUF_APP_KEY`.
+
+   Ohne das Secret darf Actions PRs anlegen. Nach dem Release gibt dann ein Mensch die Prüfungen dieses PRs frei und mergt ihn, der Link steht am Lauf. Verlangt `main` auch Prüfungen, die nur ein PR auslöst (etwa „CodeQL“), bekommt `aufraeumen` dazu `pruefungen: ''`. Dann entsteht nur der Branch `neuerungen-<Tag>`, und ein Mensch legt den PR mit dem Befehl an, der am Lauf steht.
 
 ## Herkunft der Dateien nachweisen
 
