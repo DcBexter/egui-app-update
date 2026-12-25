@@ -9,3 +9,9 @@ pub use egui_look as look;
 pub use egui_window as window;
 #[cfg(feature = "files")]
 pub use files;
+#[cfg(feature = "space")]
+pub use space;
+#[cfg(feature = "space-terminal")]
+pub use space_terminal;
+#[cfg(feature = "space-window")]
+pub use space_window;

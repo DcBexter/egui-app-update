@@ -150,6 +150,39 @@ impl<'a> Entry<'a> {
         self.info.special
     }
 
+    /// The system keeps it out of sight: hidden or its own on Windows, a name that starts with a dot on Linux.
+    pub fn hidden(&self) -> bool {
+        self.info.hidden || (cfg!(not(windows)) && self.name.as_encoded_bytes().starts_with(b"."))
+    }
+
+    /// The number of this folder, as `within` of everything in it names it. Each is larger than that of the folder it
+    /// is in, and none is left out. Zero for everything `walk_with` does not go into by itself.
+    pub fn number(&self) -> u32 {
+        self.id
+    }
+
+    /// The number of the folder this entry is in, zero for the one `walk_with` started from.
+    pub fn within(&self) -> u32 {
+        self.within
+    }
+
+    /// This is not an entry of its own: the folder `within` stands for could not be opened, or not read to its end.
+    pub fn unread(&self) -> bool {
+        self.lost
+    }
+
+    /// What all names of one file have in common (hard links) and other files on its drive do not. `None` when the file
+    /// has only this name, or where files have no numbers. On Windows a listing does not say how many names a file has,
+    /// so there it is known of nearly every file.
+    pub fn file(&self) -> Option<u64> {
+        // On NTFS and Linux the first part is the same for the whole drive, so these stay as different as they were.
+        // Only the 128 bits of ReFS, and shares, are folded: two of a million files are taken for one once in 37
+        // million times.
+        let (volume, number) = self.info.file?;
+        let high = (number >> 64) as u64;
+        Some(number as u64 ^ high.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ volume.wrapping_mul(0xD6E8_FEB8_6659_FD93))
+    }
+
     /// `remove` does not ask about this entry again: when it is accepted now, it goes next. About files and links it
     /// asks twice, the first time while it lists the folder.
     pub fn last(&self) -> bool {
@@ -194,6 +227,19 @@ pub fn walk(folder: &Path, each: &(dyn Fn(&Entry) -> Go + Sync)) {
     crawl(folder, &AtomicBool::new(false), threads(), &|| (), &|_: &mut (), entry: &Entry| each(entry));
 }
 
+/// Like `walk`, for whoever builds something of their own from the entries: every thread keeps a state, begun by `init`,
+/// and all of them are returned. A thread reports one folder to its end before the next. `threads` at once, zero for
+/// one per core. `stop` ends it early.
+pub fn walk_with<S: Send>(
+    folder: &Path,
+    stop: &AtomicBool,
+    threads: usize,
+    init: &(dyn Fn() -> S + Sync),
+    each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
+) -> Vec<S> {
+    crawl(folder, stop, if threads == 0 { pool::threads() } else { threads }, init, each)
+}
+
 /// Volume and number: what the names of one file have in common.
 pub(crate) type FileId = (u64, u128);
 
@@ -210,6 +256,8 @@ pub(crate) struct Info {
     /// The content is not on this computer: listing or reading it would fetch it.
     pub remote: bool,
     pub readonly: bool,
+    /// See `Entry::hidden`. On Linux only the name says so.
+    pub hidden: bool,
     pub bytes: u64,
     pub on_disk: u64,
     pub modified: i64,
@@ -232,6 +280,7 @@ impl Default for Info {
             cloud: false,
             remote: false,
             readonly: false,
+            hidden: false,
             bytes: 0,
             on_disk: 0,
             modified: 0,
