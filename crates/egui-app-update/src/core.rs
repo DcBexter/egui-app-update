@@ -125,16 +125,7 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
         .tls_config(tls)
         .build()
         .into();
-    let mut answer = agent.get(url).call().map_err(|error| match error {
-        ureq::Error::StatusCode(404) => program.text("No version has been published yet.", &[]),
-        ureq::Error::StatusCode(403 | 429) => {
-            program.text("GitHub takes no requests at the moment. Please try again later.", &[])
-        }
-        error => {
-            let text = program.text("No connection to GitHub. Is the computer connected to the internet?", &[]);
-            format!("{text} ({error})")
-        }
-    })?;
+    let mut answer = agent.get(url).call().map_err(|error| no_answer(program, &error))?;
     let mut body = answer.body_mut().with_config().limit(500 << 20).reader();
     let mut data = Vec::new();
     while !progress.stop.load(Relaxed) {
@@ -145,6 +136,20 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
         progress.loaded.store(data.len() as u64, Relaxed);
     }
     Err(String::new())
+}
+
+fn no_answer(program: &Program, error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::StatusCode(404) => program.text("No version has been published yet.", &[]),
+        // too many requests, or GitHub itself has a problem
+        ureq::Error::StatusCode(403 | 429 | 500..) => {
+            program.text("GitHub takes no requests at the moment. Please try again later.", &[])
+        }
+        error => {
+            let text = program.text("No connection to GitHub. Is the computer connected to the internet?", &[]);
+            format!("{text} ({error})")
+        }
+    }
 }
 
 fn github_api(program: &Program, what: &str) -> Result<Value, String> {
@@ -596,6 +601,17 @@ mod tests {
         // nobody listens there
         let error = download(&program, "https://127.0.0.1:9", 1).unwrap_err();
         assert!(error.starts_with("Keine Verbindung zu GitHub."), "{error}");
+    }
+
+    #[test]
+    fn a_problem_of_github_is_not_one_of_the_internet() {
+        for code in [403, 429, 500, 503] {
+            let error = no_answer(&PROGRAM, &ureq::Error::StatusCode(code));
+            assert!(error.starts_with("GitHub nimmt gerade keine Anfragen an."), "{code}: {error}");
+        }
+        // the reason helps where the internet works, such as with a wrong certificate
+        let error = no_answer(&PROGRAM, &ureq::Error::Tls("unknown issuer"));
+        assert!(error.starts_with("Keine Verbindung zu GitHub.") && error.contains("unknown issuer"), "{error}");
     }
 
     #[test]
