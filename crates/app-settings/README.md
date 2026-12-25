@@ -40,7 +40,6 @@ settings::write(&file, new_text.as_bytes())?;
 ## Gut zu wissen
 
 - **Fehler beim Speichern zeigen:** Nach `Problem::Unreadable` lehnt `save` das Überschreiben ab. Wer den Fehler verschluckt, verschweigt, dass nichts gespeichert wird.
-- **Immer derselbe Pfad:** `load` und `save` brauchen ihn gleich geschrieben, sonst greift dieser Schutz nicht.
 - **Zweites Programm:** Wer die Datei eines anderen Programms nur mitliest, nimmt nicht `load`, denn das benennt eine beschädigte Datei um.
-- **Neue Felder:** Mit `#[serde(default)]` an der Struktur lassen sich ältere Dateien weiter laden. Kennt eine ältere Version einen Wert nicht, gilt die Datei dort als beschädigt und wird aufgehoben.
+- **Neue Felder:** Mit `#[serde(default)]` an der Struktur lassen sich ältere Dateien weiter laden. Eine ältere Version überliest ein neues Feld und speichert ohne es. Kennt sie dagegen den Wert eines Feldes nicht, etwa eine neue Auswahl, gilt die Datei dort als beschädigt und wird aufgehoben.
 - **Unter Linux** kann nur die Person selbst die Dateien lesen, auch die von `write`.

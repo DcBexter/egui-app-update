@@ -64,12 +64,24 @@ pub fn load<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, Problem> {
 
 /// [`load`] for a format of the program's own. `parse` gives None for a damaged file.
 pub fn load_with<T>(file: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<Option<T>, Problem> {
+    // asked before: a damaged file is gone from its place afterwards
+    let place = real(file);
     let result = read(file, parse);
     match result {
-        Err(Problem::Unreadable(_)) => _ = unread().insert(file.into()),
-        _ => _ = unread().remove(file),
+        Err(Problem::Unreadable(_)) => _ = unread().insert(full(file)),
+        _ => unread().retain(|held| real(held) != place),
     }
     result
+}
+
+fn full(file: &Path) -> PathBuf {
+    std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf())
+}
+
+/// The same for every way to write the path: relative, with `..`, or through a link. Never kept but always asked anew:
+/// while the file is out of reach, such as on a lost network drive, it is only the path as written.
+fn real(file: &Path) -> PathBuf {
+    std::fs::canonicalize(file).unwrap_or_else(|_| full(file))
 }
 
 fn read<T>(file: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<Option<T>, Problem> {
@@ -107,10 +119,10 @@ pub fn save(file: &Path, settings: &impl Serialize) -> IoResult<()> {
 /// written directly. Makes the folder when it is missing. A link
 /// stays a link. On Linux only the person can read the file. Two windows may save at once, the last one wins.
 pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
-    if unread().contains(file) && file.try_exists().unwrap_or(true) {
+    let file = real(file);
+    if unread().iter().any(|held| real(held) == file) && file.try_exists().unwrap_or(true) {
         return Err(Error::other("the file could not be read before, so it is not replaced"));
     }
-    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let folder = file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder)?;
     let mut part = match tempfile::NamedTempFile::new_in(folder) {
@@ -218,6 +230,61 @@ mod tests {
         assert!(load::<Numbers>(&file).is_err());
         fs::remove_dir(&file).unwrap();
         save(&file, &[8]).unwrap();
+    }
+
+    #[test]
+    fn another_spelling_of_the_path_is_the_same_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        fs::create_dir(folder.path().join("sub")).unwrap();
+        let other = folder.path().join("sub").join("..").join("settings.json");
+        fs::create_dir(&file).unwrap();
+        assert!(matches!(load::<Numbers>(&other), Err(Problem::Unreadable(_))));
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, "[1]").unwrap();
+        assert!(save(&file, &[7]).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
+        assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![1]));
+        save(&other, &[7]).unwrap();
+    }
+
+    /// A folder that leads to itself stands for a network drive that is away at the start and back later.
+    #[test]
+    fn what_was_out_of_reach_is_not_replaced_either() {
+        let folder = tempfile::tempdir().unwrap();
+        let drive = folder.path().join("drive");
+        let file = drive.join("settings.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&drive, &drive).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&drive, &drive])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(load::<Numbers>(&file), Err(Problem::Unreadable(_))));
+        if cfg!(windows) { fs::remove_dir(&drive) } else { fs::remove_file(&drive) }.unwrap();
+        fs::create_dir(&drive).unwrap();
+        fs::write(&file, "[1]").unwrap();
+        assert!(save(&file, &[7]).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_and_its_target_are_the_same_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let (real, link) = (folder.path().join("real.json"), folder.path().join("settings.json"));
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(matches!(load::<Numbers>(&link), Err(Problem::Unreadable(_))));
+        fs::remove_dir(&real).unwrap();
+        fs::write(&real, "[1]").unwrap();
+        assert!(save(&real, &[7]).is_err());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "[1]");
     }
 
     #[cfg(windows)]
