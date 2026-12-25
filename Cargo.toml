@@ -16,3 +16,4 @@ egui_kittest = "0.38.1"
 egui-look = { path = "crates/egui-look" }
 egui-app-update = { path = "crates/egui-app-update" }
 egui-window = { path = "crates/egui-window" }
+files = { path = "crates/files" }

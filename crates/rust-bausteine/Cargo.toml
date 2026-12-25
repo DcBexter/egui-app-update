@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+files = ["dep:files"]
 look = ["dep:egui-look"]
 settings = ["dep:app-settings"]
 update = ["dep:egui-app-update"]
@@ -14,6 +15,7 @@ window = ["dep:egui-window"]
 
 [dependencies]
 app-settings = { workspace = true, optional = true }
+files = { workspace = true, optional = true }
 egui-app-update = { workspace = true, optional = true }
 egui-look = { workspace = true, optional = true }
 egui-window = { workspace = true, optional = true }

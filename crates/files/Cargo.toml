@@ -1,0 +1,10 @@
+[package]
+name = "files"
+description = "Folders for cleaning tools: measure, walk, and remove without following links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+trash = "5.4.2"
