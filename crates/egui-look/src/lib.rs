@@ -321,7 +321,7 @@ fn set_style(style: &mut egui::Style, pal: &Pal, sizes: &Sizes) {
         (&mut widgets.inactive, pal.card, blocks::border(pal)),
         (&mut widgets.hovered, pal.hover, pal.accent),
         (&mut widgets.active, pal.selected, pal.accent),
-        (&mut widgets.open, pal.hover, pal.line),
+        (&mut widgets.open, pal.hover, blocks::border(pal)),
     ] {
         (widget.bg_fill, widget.weak_bg_fill, widget.expansion) = (fill, fill, 0.0);
         widget.bg_stroke = Stroke::new(1.0, line);
@@ -363,13 +363,19 @@ mod tests {
         assert_eq!((Density::Large.sizes().text, Density::Large.sizes().height), (17.0, 38.0));
     }
 
-    /// WCAG 2.2: 4.5 for text.
-    #[test]
-    fn text_can_be_read() {
+    /// Of WCAG: 1 for the same colour, 21 for black on white.
+    fn contrast(a: Color32, b: Color32) -> f32 {
         let light = |color: Color32| {
             let [r, g, b, _] = egui::Rgba::from(color).to_array();
             0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
         };
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    /// WCAG 2.2: 4.5 for text.
+    #[test]
+    fn text_can_be_read() {
         for (name, pal) in [("dark", &DARK), ("light", &LIGHT)] {
             for (what, front, back) in [
                 ("text", pal.text, pal.back),
@@ -386,21 +392,38 @@ mod tests {
                 ("warn", pal.warn, pal.card),
                 ("good", pal.good, pal.card),
             ] {
-                let (a, b) = (light(front), light(back));
-                let contrast = a.max(b) / a.min(b);
+                let contrast = contrast(front, back);
                 assert!(contrast >= 4.5, "{name}, {what}: {contrast:.2}");
             }
             for back in [pal.back, pal.card] {
-                let (a, b) = (light(blocks::rail(pal)), light(back));
-                assert!(a.max(b) / a.min(b) >= 3.0, "{name}, slider");
-            }
-            for back in [pal.back, pal.card, pal.field] {
-                let (a, b) = (light(back.blend(blocks::border(pal))), light(back));
-                assert!(a.max(b) / a.min(b) >= 3.0, "{name}, border of a checkbox or field");
+                assert!(contrast(blocks::rail(pal), back) >= 3.0, "{name}, slider");
             }
             for beside in [pal.card, pal.text] {
-                let (a, b) = (light(blocks::menu_box(pal)), light(beside));
-                assert!(a.max(b) / a.min(b) >= 3.0, "{name}, checkbox in a menu");
+                assert!(contrast(blocks::menu_box(pal), beside) >= 3.0, "{name}, checkbox in a menu");
+            }
+        }
+    }
+
+    /// WCAG 1.4.11: 3 for the border around fields, checkboxes and choices, in every state. Without it nobody would see
+    /// where they are; cards and windows can do without theirs.
+    #[test]
+    fn borders_of_controls_can_be_seen() {
+        let ctx = egui::Context::default();
+        set_up(&ctx, Density::Normal);
+        for theme in [Theme::Dark, Theme::Light] {
+            let (pal, visuals) = (pal_of(theme), &ctx.style_of(theme).visuals);
+            let widgets = &visuals.widgets;
+            for (state, border) in [
+                ("inactive", widgets.inactive.bg_stroke),
+                ("hovered", widgets.hovered.bg_stroke),
+                ("active", widgets.active.bg_stroke),
+                ("open", widgets.open.bg_stroke),
+                ("typing", visuals.selection.stroke),
+            ] {
+                for back in [pal.back, pal.card, pal.field] {
+                    let contrast = contrast(back.blend(border.color), back);
+                    assert!(contrast >= 3.0, "{theme:?}, {state}: {contrast:.2}");
+                }
             }
         }
     }
