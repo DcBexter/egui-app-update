@@ -408,9 +408,11 @@ const IN_THE_WAY: io::ErrorKind = io::ErrorKind::ExecutableFileBusy;
 fn alone(exe: &Path) -> io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    // a link of that name goes and not the file it leads to
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const HELD_BY_ANOTHER: i32 = 32;
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).share_mode(0).custom_flags(DELETE_ON_CLOSE);
+    options.write(true).create(true).share_mode(0).custom_flags(DELETE_ON_CLOSE | OPEN_REPARSE_POINT);
     options.open(with_ending(exe, ".sperre")).map_err(|error| match error.raw_os_error() {
         Some(HELD_BY_ANOTHER) => IN_THE_WAY.into(),
         _ => error,
@@ -765,6 +767,19 @@ mod tests {
         drop(first);
         drop(alone(&exe).unwrap());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_named_like_the_lock_does_not_cost_its_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let (exe, other) = (folder.path().join("my-tool.exe"), folder.path().join("other"));
+        std::fs::write(&other, "keep").unwrap();
+        // Windows allows a symbolic link only to administrators
+        std::fs::hard_link(&other, with_ending(&exe, ".sperre")).unwrap();
+        drop(alone(&exe).unwrap());
+        assert!(!with_ending(&exe, ".sperre").exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
     }
 
     #[cfg(windows)]
