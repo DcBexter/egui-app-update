@@ -15,6 +15,12 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 
 Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. Programme nennen den vollen Commit und dahinter die Version: `uses: DcBexter/rust-bausteine/ablauf/pruefen@<Commit> # v0.2.0`. So findet Renovate die nächste.
 
+## Terminal-Paket
+
+Gibt ein Programm `terminal: platzwart-cli` an, entstehen zusätzlich Pakete `platzwart-cli`: `.deb`, `.rpm` und `.tar.gz` mit `-cli-` im Namen. Sie enthalten nur das Terminalprogramm, den kurzen Befehl als Link und die Lizenzen, ohne Fenster-Bibliotheken. Das große Paket enthält das Terminalprogramm auch. Beide schließen einander aus: Das große ersetzt das kleine. Die Probe installiert das kleine in einem frischen Container, prüft mit `ldd` auf Fenster-Bibliotheken, startet es mit `--version` und entfernt es. Der Updater lädt das kleine, wenn das laufende Programm dazu gehört.
+
+Linux-Pakete werden in einem AlmaLinux-9-Abbild gebaut (glibc 2.34), so laufen sie ab RHEL 9. Probiert werden Ubuntu, Debian, Fedora, openSUSE, AlmaLinux 9 und 10. AlmaLinux 10 hat kein Xvfb, dort startet nur das Terminalprogramm.
+
 ## Nummer und Neuerungen
 
 Kein PR trägt eine Nummer ein, so nehmen sich zwei keine weg. Änderungen sammeln sich auf `main`, bis jemand das Release startet: `gh workflow run release.yml -f veroeffentlichen=true`. Dann zählt der Ablauf vom letzten Tag weiter: `feat:` erhöht die mittlere Zahl, `fix:` und `perf:` die letzte, `!` vor dem Doppelpunkt die erste (vor 1.0 die mittlere). Es gilt die größte Änderung, andere Titel zählen nicht.

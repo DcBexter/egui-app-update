@@ -46,28 +46,60 @@ impl Progress {
 enum Kind {
     /// a file of the person, which the program replaces itself
     Own,
-    Deb,
-    Rpm,
+    /// `small` is the package for the terminal, `<programm>-cli`, which has no windows libraries
+    Deb {
+        small: bool,
+    },
+    Rpm {
+        small: bool,
+    },
+}
+
+/// `<programm>-cli`: the package for the terminal. The short command links to it.
+fn small_name(program: &Program) -> String {
+    let name = Path::new(program.packaged).file_name().unwrap_or_default();
+    format!("{}-cli", name.to_string_lossy())
+}
+
+/// `My-Tool-Linux-amd64.deb` becomes `My-Tool-cli-Linux-amd64.deb`.
+fn small_file(name: &str) -> String {
+    name.replacen("-Linux", "-cli-Linux", 1)
 }
 
 impl Kind {
     fn of(program: &Program, exe: &Path) -> Kind {
-        if cfg!(windows) || exe != Path::new(program.packaged) {
+        let packaged = Path::new(program.packaged);
+        let small = small_name(program);
+        // the short name links to the terminal program, and Linux runs the file behind the link
+        let beside = packaged.with_file_name(&small);
+        if cfg!(windows) || (exe != packaged && exe != beside) {
             return Kind::Own;
         }
         // Debian can have `rpm` too, but there it knows of no package
-        match Command::new("rpm").arg("-qf").arg(exe).output() {
-            Ok(output) if output.status.success() => Kind::Rpm,
-            _ => Kind::Deb,
+        match Command::new("rpm").args(["-qf", "--queryformat", "%{NAME}"]).arg(exe).output() {
+            Ok(output) if output.status.success() => {
+                Kind::Rpm { small: String::from_utf8_lossy(&output.stdout).trim() == small }
+            }
+            _ => {
+                let owner = Command::new("dpkg-query").arg("-S").arg(exe).output();
+                // a line reads "package[:architecture]: path"
+                let owned = owner.is_ok_and(|output| {
+                    let line = String::from_utf8_lossy(&output.stdout).into_owned();
+                    line.split(':').next() == Some(small.as_str())
+                });
+                Kind::Deb { small: owned }
+            }
         }
     }
 
-    fn file_name(self, program: &Program) -> &'static str {
+    fn file_name(self, program: &Program) -> String {
         match self {
-            Kind::Own if cfg!(windows) => program.exe,
-            Kind::Own => program.tar_gz,
-            Kind::Deb => program.deb,
-            Kind::Rpm => program.rpm,
+            Kind::Own if cfg!(windows) => program.exe.into(),
+            Kind::Own => program.tar_gz.into(),
+            Kind::Deb { small: false } => program.deb.into(),
+            Kind::Deb { small: true } => small_file(program.deb),
+            Kind::Rpm { small: false } => program.rpm.into(),
+            Kind::Rpm { small: true } => small_file(program.rpm),
         }
     }
 }
@@ -223,11 +255,11 @@ fn parse_release(release: &Value, name: &str) -> Option<Release> {
 /// All versions for this system, the newest first.
 pub fn all_versions(program: &Program) -> Result<Vec<Release>, String> {
     let (name, oldest) = match (program.special)() {
-        Some(special) => (special.file, special.oldest),
+        Some(special) => (special.file.to_string(), special.oldest),
         None => (std::env::current_exe().map_or(Kind::Own, |exe| Kind::of(program, &exe)).file_name(program), ""),
     };
     let releases = github_api(program, "releases?per_page=100")?;
-    let releases = releases.as_array().into_iter().flatten().filter_map(|release| parse_release(release, name));
+    let releases = releases.as_array().into_iter().flatten().filter_map(|release| parse_release(release, &name));
     Ok(releases.filter(|release| !is_newer(oldest, &release.version)).collect())
 }
 
@@ -258,10 +290,10 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let kind = Kind::of(program, &exe);
     let special = (program.special)();
-    let name = special.as_ref().map_or(kind.file_name(program), |special| special.file);
+    let name = special.as_ref().map_or_else(|| kind.file_name(program), |special| special.file.to_string());
     let release = github_api(program, &format!("releases/tags/v{version}"))?;
     let main =
-        asset(&release, name).ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
+        asset(&release, &name).ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
     let data = load(program, main, progress)?;
     if let Some(Special { install, .. }) = special {
         return install(data);
@@ -330,7 +362,7 @@ fn install_package(program: &Program, kind: Kind, data: &[u8]) -> io::Result<()>
     std::fs::write(&file, data)?;
     let command: &[&str] = match kind {
         // Fedora refuses packages without a signature; the checksum from GitHub was compared before
-        Kind::Rpm => &["rpm", "-U", "--oldpackage", "--replacepkgs", "--nosignature"],
+        Kind::Rpm { .. } => &["rpm", "-U", "--oldpackage", "--replacepkgs", "--nosignature"],
         _ => &["apt-get", "install", "-y", "--allow-downgrades"],
     };
     // a terminal can ask for the password itself, also where there is no desktop
@@ -537,6 +569,16 @@ mod tests {
         assert_eq!(parse_release(&release, "My-Tool-Linux-amd64.deb"), None);
         assert_eq!(parse_release(&json!({ "message": "Not Found" }), "My-Tool.exe"), None);
         assert_eq!(Kind::of(&PROGRAM, Path::new("/home/a/my-tool")), Kind::Own);
+    }
+
+    #[test]
+    fn the_terminal_package_has_its_own_file() {
+        assert_eq!(Kind::Deb { small: false }.file_name(&PROGRAM), "My-Tool-Linux-amd64.deb");
+        assert_eq!(Kind::Deb { small: true }.file_name(&PROGRAM), "My-Tool-cli-Linux-amd64.deb");
+        assert_eq!(Kind::Rpm { small: true }.file_name(&PROGRAM), "My-Tool-cli-Linux-x86_64.rpm");
+        assert_eq!(small_name(&PROGRAM), "my-tool-cli");
+        // the name a package has in dpkg-query is the part before the colon
+        assert_eq!("my-tool-cli:amd64: /usr/bin/my-tool-cli".split(':').next(), Some(small_name(&PROGRAM).as_str()));
     }
 
     #[test]
