@@ -948,7 +948,8 @@ mod tests {
         let text = not_replaced(&PROGRAM, &exe, &error);
         assert!(text.contains("Bitte alle seine Fenster schließen"), "{text}");
         drop(first);
-        drop(alone(&exe).unwrap());
+        // on Linux a process another test starts at this moment has the lock too, until its own program runs
+        again(|| alone(&exe).map(drop)).unwrap();
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     }
 
