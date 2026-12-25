@@ -509,7 +509,7 @@ pub(crate) fn delete_folder(_: &Handle, _: &OsStr, folder: Handle) -> io::Result
 
 /// Removes the folder a place stands for, if it is empty.
 pub(crate) fn delete_place(place: Handle) -> io::Result<()> {
-    let folder = open_wide(&place, &[], DELETE | SYNCHRONIZE, FILE_DIRECTORY_FILE)?;
+    let folder = open_wide(&place, &[], DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_DIRECTORY_FILE)?;
     drop(place);
     delete(&folder)
 }
@@ -524,9 +524,9 @@ fn delete(handle: &Handle) -> io::Result<()> {
         Err(e) if !matches!(e.raw_os_error().map(|c| c as u32), Some(ERROR_ACCESS_DENIED | ERROR_DIR_NOT_EMPTY)) => {
             // FAT, exFAT and most shares only know the old way, which refuses what is read-only.
             let old = || set(handle, FileDispositionInfo, &FILE_DISPOSITION_INFO { DeleteFile: true });
-            old().or_else(|e| match writable(handle)? {
-                true => old(),
-                false => Err(e),
+            old().or_else(|e| match writable(handle) {
+                Ok(true) => old(),
+                _ => Err(e),
             })
         }
         done => done,
