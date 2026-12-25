@@ -47,7 +47,7 @@ if [ "${TEIL:-gross}" = klein ]; then
     echo 'Das Paket fürs Terminal verlangt eine Fenster-Bibliothek' >&2
     exit 1
   fi
-  "/usr/bin/$TERMINAL" --version
+  "/usr/bin/$TERMINAL" --help
   test "$(readlink "/usr/bin/$PROGRAMM")" = "$TERMINAL"
   $remove "$TERMINAL"
   test ! -e "/usr/bin/$TERMINAL"
@@ -73,7 +73,7 @@ own installiert
 if [ "${GUI:-}" = ja ]; then
   show "$PROGRAMM" /start/start.png
 elif [ -n "${TERMINAL:-}" ]; then
-  "$TERMINAL" --version
+  "$TERMINAL" --help
 fi
 # so aktualisieren sich die Programme selbst (crates/egui-app-update)
 if command -v rpm; then rpm -U --oldpackage --replacepkgs --nosignature "$big"; fi
@@ -85,5 +85,5 @@ tar -xzf "$archiv" -C /tmp/archiv
 if [ "${GUI:-}" = ja ]; then
   show "/tmp/archiv/bin/$PROGRAMM" /tmp/archiv.png
 elif [ -n "${TERMINAL:-}" ]; then
-  "/tmp/archiv/bin/$TERMINAL" --version
+  "/tmp/archiv/bin/$TERMINAL" --help
 fi
