@@ -4,11 +4,13 @@
 //! Needs Linux 5.6 or later (openat2); the target is glibc 2.34 with kernel 5.14, see linux.md.
 
 use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 use crate::Info;
 
@@ -60,18 +62,27 @@ fn openat2(dir: RawFd, path: &CStr, flags: i32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-/// Opens the root of a removal. It is listed, never deleted.
-pub(crate) fn open_root(path: &Path) -> io::Result<Handle> {
-    let text = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path with NUL"))?;
-    // SAFETY: `text` is NUL-terminated and lives through the call; the descriptor is new
-    let fd =
-        unsafe { libc::open(text.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
+/// The place of a removal, opened by its path. The last part is not followed when it is a link.
+pub(crate) fn open_place(path: &Path) -> io::Result<Handle> {
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)?;
+    Ok(OwnedFd::from(file))
+}
+
+/// Opens the folder of `place` once more, for listing: every descriptor has its own position in the listing.
+pub(crate) fn reopen(place: &Handle) -> io::Result<Handle> {
+    openat2(place.as_raw_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+}
+
+/// The path of an open file or folder as the kernel resolves it. Refused when it no longer leads there: the kernel
+/// then names a removed folder with an ending of its own.
+pub(crate) fn real_path(handle: &Handle) -> io::Result<PathBuf> {
+    let path = fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
+    let (there, here) = (fs::symlink_metadata(&path)?, fs::File::from(handle.try_clone()?).metadata()?);
+    if (there.dev(), there.ino()) == (here.dev(), here.ino()) {
+        Ok(path)
+    } else {
+        Err(io::Error::from(io::ErrorKind::NotFound))
     }
-    // SAFETY: the descriptor is new and owned here
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Opens one child of `parent` without following it. A link is opened itself and then reported as one.
@@ -83,8 +94,7 @@ pub(crate) fn open_entry(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
 /// Turns the handle of a folder from `open_entry` into one that can be listed: the folder is opened again through
 /// its own handle, confined the same way. A file or link cannot be listed and gets an error.
 pub(crate) fn listable(handle: Handle) -> io::Result<Handle> {
-    let dot = c".";
-    openat2(handle.as_raw_fd(), dot, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    reopen(&handle)
 }
 
 /// What the handle says about its file or folder right now. `fstat` on an `O_PATH` handle does not follow links.

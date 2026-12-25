@@ -402,34 +402,47 @@ fn lost<'a>(folder: &'a Path, name: &'a OsStr) -> Entry<'a> {
 }
 
 /// Where removal may happen. Opening it refuses drives, links and the folders of the system and the user.
+/// The folder stays open as long as the place lives, and removal works from that handle.
 pub struct Place {
-    path: PathBuf,
+    handle: sys::Handle,
+    real: PathBuf,
 }
 
 impl Place {
-    /// Opens `folder` for removal. The path is resolved once here, and removal works only below that
-    /// resolved path. `..` is refused before anything is resolved.
+    /// Opens `folder` for removal. A link in the middle of the path is followed once, here: ask `real` where that
+    /// led to. The last part must be a folder itself. `..` is refused before anything is resolved.
     pub fn open(folder: &Path) -> io::Result<Place> {
         if folder.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "parent references are not allowed"));
         }
-        let meta = fs::symlink_metadata(folder)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        let handle = sys::open_place(folder)?;
+        let info = sys::info(&handle)?;
+        if info.link || !info.folder {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain folder"));
         }
-        let path = fs::canonicalize(folder)?;
+        let real = sys::real_path(&handle)?;
         // A drive or the Unix root: prefix and root only.
-        if path.components().count() <= 2 || is_protected(&path) {
+        if real.components().count() <= 2 || is_protected(&real) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "protected folder"));
         }
-        Ok(Place { path })
+        Ok(Place { handle, real })
+    }
+
+    /// Where the folder really is, as the system names the opened handle: no link anywhere in it, and on Windows
+    /// without the `\\?\` prefix. It differs from the path given to `open` when a link was on the way.
+    pub fn real(&self) -> &Path {
+        &self.real
     }
 }
 
 /// Folder text for comparisons: resolved, without the verbatim prefix, lower case on Windows.
 fn comparable(path: &Path) -> String {
     let text = path.to_string_lossy().into_owned();
-    let text = if cfg!(windows) { text.strip_prefix(r"\\?\").unwrap_or(text.as_str()).to_lowercase() } else { text };
+    let text = match (cfg!(windows), text.strip_prefix(r"\\?\UNC\")) {
+        (true, Some(share)) => format!(r"\\{share}").to_lowercase(),
+        (true, None) => text.strip_prefix(r"\\?\").unwrap_or(text.as_str()).to_lowercase(),
+        (false, _) => text,
+    };
     let separators: &[char] = if cfg!(windows) { &['\\', '/'] } else { &['/'] };
     text.trim_end_matches(separators).to_string()
 }
@@ -515,13 +528,13 @@ pub struct Gone {
 /// change goes through that handle, never through a full path again.
 pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, stop: &AtomicBool) -> Gone {
     let mut total = Gone::default();
-    let Ok(root) = sys::open_root(&place.path) else {
-        total.skipped.push(Skip { path: place.path.clone(), why: Why::Denied });
+    let Ok(root) = sys::reopen(&place.handle) else {
+        total.skipped.push(Skip { path: place.real.clone(), why: Why::Denied });
         return total;
     };
     let root = Arc::new(Node {
         handle: root,
-        path: place.path.clone(),
+        path: place.real.clone(),
         name: OsString::new(),
         parent: None,
         todo: AtomicUsize::new(1),

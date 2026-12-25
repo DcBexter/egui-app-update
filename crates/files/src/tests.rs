@@ -236,3 +236,21 @@ fn swapped_links_during_removal_leave_outside_alone() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&outside);
 }
+
+/// A link in the middle of the path is resolved, and `real` says where it led to. The same folder opened directly
+/// names the same place.
+#[test]
+fn real_names_the_place_behind_a_link() {
+    let dir = scratch("real");
+    let link = dir.join("link");
+    assert!(point_at(&link, &dir.join("sub")));
+    let through = Place::open(&link.join("empty")).unwrap();
+    let direct = Place::open(&dir.join("sub").join("empty")).unwrap();
+    assert_eq!(through.real(), direct.real());
+    assert!(through.real().ends_with("sub/empty"), "{:?}", through.real());
+    assert!(!through.real().to_string_lossy().starts_with(r"\\?\"));
+    assert!(Place::open(&link).is_err(), "the link itself is not a place");
+    let _ = fs::remove_dir(&link);
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_dir_all(&dir);
+}

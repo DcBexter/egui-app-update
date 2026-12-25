@@ -30,8 +30,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_SPARSE_FILE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileDispositionInfoEx, SYNCHRONIZE, SetFileInformationByHandle,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx, GetFinalPathNameByHandleW, SYNCHRONIZE,
+    SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -141,13 +142,63 @@ pub(crate) fn names(dir: &Handle, each: &mut dyn FnMut(&OsStr)) -> bool {
     })
 }
 
-/// The root of a removal, opened by its path. Removal never deletes it.
-pub(crate) fn open_root(path: &Path) -> io::Result<Handle> {
+/// A folder opened by its path. The last part of the path is not followed when it is a link.
+fn open_root(path: &Path) -> io::Result<Handle> {
+    open_path(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+}
+
+/// The place of a removal, opened by its path, only to be asked about and to start from.
+pub(crate) fn open_place(path: &Path) -> io::Result<Handle> {
+    open_path(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+}
+
+fn open_path(path: &Path, access: u32) -> io::Result<Handle> {
     let file = OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .access_mode(access)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     Ok(OwnedHandle::from(file))
+}
+
+/// Opens the folder of `place` once more, for listing: every handle has its own position in the listing.
+pub(crate) fn reopen(place: &Handle) -> io::Result<Handle> {
+    open_wide(place, &[], FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_DIRECTORY_FILE)
+}
+
+/// The path of an open file or folder as Windows resolves it, without the `\\?\` prefix.
+pub(crate) fn real_path(handle: &Handle) -> io::Result<PathBuf> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: the buffer is writable for the length passed and the handle is open
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                handle.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Too small: `len` is the size needed, with the closing NUL. Otherwise it is the length without it.
+        if len >= buf.len() {
+            buf.resize(len + 1, 0);
+            continue;
+        }
+        return Ok(PathBuf::from(plain(&buf[..len])));
+    }
+}
+
+/// `\\?\C:\x` as `C:\x` and `\\?\UNC\server\share` as `\\server\share`.
+fn plain(path: &[u16]) -> OsString {
+    const VERBATIM: [u16; 4] = [0x5c, 0x5c, 0x3f, 0x5c];
+    const UNC: [u16; 4] = [0x55, 0x4e, 0x43, 0x5c];
+    let Some(rest) = path.strip_prefix(&VERBATIM) else { return OsString::from_wide(path) };
+    match rest.strip_prefix(&UNC) {
+        Some(share) => OsString::from_wide(&[&VERBATIM[..2], share].concat()),
+        None => OsString::from_wide(rest),
+    }
 }
 
 /// Opens one child of `parent` for removal. Links are opened themselves, never their target. The handle can be
@@ -201,7 +252,12 @@ fn open_at(parent: &Handle, name: &OsStr, access: u32, options: u32) -> io::Resu
     if name.is_empty() || name == "." || name == ".." || name.encode_wide().any(|c| matches!(c, 0x5c | 0x2f | 0x3a)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain name"));
     }
-    let len = (text.len() * 2) as u16;
+    open_wide(parent, &text, access, options)
+}
+
+/// Opens `text` relative to `parent`. Empty text opens `parent` itself again.
+fn open_wide(parent: &Handle, text: &[u16], access: u32, options: u32) -> io::Result<Handle> {
+    let len = u16::try_from(size_of_val(text)).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let object_name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: text.as_ptr().cast_mut() };
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
