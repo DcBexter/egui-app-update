@@ -43,6 +43,9 @@ impl Drop for Keeper {
 
 /// Windows calls this after a window has handled a message that was sent. That is before the window shows, and after
 /// winit gave it the colour of the system, so that one is never seen.
+///
+/// It also comes in the middle of a frame, when the program opens a window there. `colour` may read the context then:
+/// egui locks it only inside `ctx.input(|input| …)` and the like, where nobody opens a window.
 unsafe extern "system" fn after_message(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         // SAFETY: this is what `lparam` points to for WH_CALLWNDPROCRET, as long as the call lasts
@@ -132,6 +135,8 @@ mod tests {
             window.set_theme(Some(if dark { Theme::Light } else { Theme::Dark }));
             send(handle, WM_SETTINGCHANGE);
             assert_eq!(is_dark(handle), dark, "{choice:?} after the settings changed");
+            // a lock that is held during a frame would hang here
+            ctx.run_ui(Default::default(), |_| send(handle, WM_SHOWWINDOW)).textures_delta.clear();
         }
         for (choice, dark) in [(ThemePreference::Light, false), (ThemePreference::Dark, true)] {
             ctx.set_theme(choice);

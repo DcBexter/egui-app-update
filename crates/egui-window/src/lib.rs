@@ -100,6 +100,14 @@ mod tests {
         assert_eq!(tries, if cfg!(windows) { &["glow", "wgpu"][..] } else { &["glow"] });
     }
 
+    /// Our `wgpu` only switches this on in that of eframe while both are the same version.
+    #[cfg(windows)]
+    #[test]
+    fn the_second_try_has_directx() {
+        use eframe::wgpu::{Backends, Instance};
+        assert!(Instance::enabled_backend_features().contains(Backends::DX12));
+    }
+
     #[test]
     fn once_the_program_has_started_its_error_stays() {
         let mut tries = 0;

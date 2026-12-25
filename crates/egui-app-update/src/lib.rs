@@ -79,6 +79,10 @@ pub struct Settings {
 pub const TEXTS: &[(&str, &str)] = &[
     ("All versions on GitHub", "Alle Versionen auf GitHub"),
     ("Another version …", "Andere Version …"),
+    (
+        "Another window of the program is in the way. Please close all its windows, start it again and try again.",
+        "Ein anderes Fenster des Programms ist im Weg. Bitte alle seine Fenster schließen, es neu starten und es noch einmal versuchen.",
+    ),
     ("Cancel", "Abbrechen"),
     ("Close", "Schließen"),
     ("Download the licence texts", "Lizenztexte herunterladen"),
@@ -132,6 +136,10 @@ pub const TEXTS: &[(&str, &str)] = &[
         "Das Programm lädt die neue Version und startet dann von selbst neu. Alle Einstellungen bleiben erhalten.",
     ),
     ("The version before stays.", "Die bisherige Version bleibt installiert."),
+    (
+        "The work broke off unexpectedly. Please try again.",
+        "Die Arbeit ist unerwartet abgebrochen. Bitte noch einmal versuchen.",
+    ),
     ("Unexpected answer from GitHub:", "Unerwartete Antwort von GitHub:"),
     ("Up to date", "Alles aktuell"),
     ("Version {}", "Version {}"),
@@ -182,7 +190,17 @@ mod tests {
     #[test]
     fn every_text_is_listed() {
         let source = [include_str!("core.rs"), include_str!("window.rs")];
-        let code: String = source.iter().map(|file| file.split("#[cfg(test)]").next().unwrap()).collect();
+        let code: String = source
+            .iter()
+            .map(|file| {
+                file.split(
+                    "#[cfg(test)]
+mod tests",
+                )
+                .next()
+                .unwrap()
+            })
+            .collect();
         let after = |start: &str| code.split(start).skip(1).map(str::trim_start).map(String::from).collect::<Vec<_>>();
         let used: Vec<String> = after(".text(")
             .iter()

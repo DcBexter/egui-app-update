@@ -11,9 +11,14 @@ use std::time::Duration;
 
 /// A virus scanner or another window holds a file only for a moment.
 const TRIES: u32 = 5;
+/// Reading never had to wait for windows that save, but these for each other: on a busy computer four of them needed up
+/// to nine tries. Where it can never work this takes a second, on a busy computer several.
+const TRIES_TO_REPLACE: u32 = 20;
 const PAUSE: Duration = Duration::from_millis(50);
 
-/// Files that are there but were not read: the program goes on with its defaults, which must not replace them.
+/// Files that are there but were not read: the program goes on with its defaults, which must not replace them. One stays
+/// here until it was read, was moved away as damaged, or was gone and a new one was written. Named by [`full`], which does
+/// not ask the disk: another name for the same file in between would lose the entry or keep it for ever.
 static UNREAD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 fn unread() -> MutexGuard<'static, BTreeSet<PathBuf>> {
@@ -66,10 +71,14 @@ pub fn load<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, Problem> {
 pub fn load_with<T>(file: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<Option<T>, Problem> {
     let result = read(file, parse);
     match result {
-        Err(Problem::Unreadable(_)) => _ = unread().insert(file.into()),
-        _ => _ = unread().remove(file),
+        Err(Problem::Unreadable(_)) => _ = unread().insert(full(file)),
+        _ => _ = unread().remove(&full(file)),
     }
     result
+}
+
+fn full(file: &Path) -> PathBuf {
+    std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf())
 }
 
 fn read<T>(file: &Path, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<Option<T>, Problem> {
@@ -104,19 +113,26 @@ pub fn save(file: &Path, settings: &impl Serialize) -> IoResult<()> {
 }
 
 /// Writes a file whole or not at all, by way of a second one beside it. Only where the folder allows no new files is it
-/// written directly. Makes the folder when it is missing. A link
-/// stays a link. On Linux only the person can read the file. Two windows may save at once, the last one wins.
+/// written directly, and a crash in that moment can damage it. Makes the folder when it is missing. A link stays a link.
+/// On Linux only the person can read the file. Two windows may save at once, the last one wins.
 pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
-    if unread().contains(file) && file.try_exists().unwrap_or(true) {
+    let file = full(file);
+    if unread().contains(&file) && file.try_exists().unwrap_or(true) {
         return Err(Error::other("the file could not be read before, so it is not replaced"));
     }
-    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let folder = file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    replace(&std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone()), bytes)?;
+    // only now: after a save that failed, the one not read may come back, such as on a network drive
+    unread().remove(&file);
+    Ok(())
+}
+
+fn replace(file: &Path, bytes: &[u8]) -> IoResult<()> {
+    let folder = file.parent().unwrap_or(file);
     std::fs::create_dir_all(folder)?;
     let mut part = match tempfile::NamedTempFile::new_in(folder) {
         // no new file is allowed there, but this one may be written
         Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
-            return std::fs::write(&file, bytes);
+            return write_directly(file, bytes);
         }
         part => part?,
     };
@@ -125,31 +141,51 @@ pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
     part.as_file().sync_all()?;
     // not `fs::rename`: that keeps the mark of a temporary file, which backups under Windows leave out
     let mut part = part.into_temp_path();
-    let mut done = part.persist(&file);
-    for _ in 1..TRIES {
+    let mut done = part.persist(file);
+    for _ in 1..TRIES_TO_REPLACE {
         let Err(failed) = done else { break };
-        std::thread::sleep(PAUSE);
+        pause();
         part = failed.path;
-        done = part.persist(&file);
+        done = part.persist(file);
     }
     done.map_err(|failed| failed.error)
+}
+
+/// Not `fs::write`: that empties the file first, and a power cut or a full disk would leave it so.
+fn write_directly(file: &Path, bytes: &[u8]) -> IoResult<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(file)?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    file.sync_all()
 }
 
 /// Tries again when a file is held by someone else. One that is missing stays missing.
 fn again<T>(mut work: impl FnMut() -> IoResult<T>) -> IoResult<T> {
     for _ in 1..TRIES {
         match work() {
-            Err(error) if error.kind() != ErrorKind::NotFound => std::thread::sleep(PAUSE),
+            Err(error) if error.kind() != ErrorKind::NotFound => pause(),
             done => return done,
         }
     }
     work()
 }
 
+fn pause() {
+    std::thread::sleep(PAUSE);
+    #[cfg(test)]
+    tests::HELD.take();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::fs;
+
+    thread_local! {
+        /// Held by someone else until the first pause, not for a time: on a busy computer that can be longer than all tries.
+        pub static HELD: RefCell<Option<fs::File>> = const { RefCell::new(None) };
+    }
 
     type Numbers = Vec<u32>;
 
@@ -220,6 +256,80 @@ mod tests {
         save(&file, &[8]).unwrap();
     }
 
+    /// Makes the file unreadable for one [`load`]. A folder in its place is that on every system.
+    fn not_read(file: &Path) {
+        fs::create_dir_all(file).unwrap();
+        assert!(matches!(load::<Numbers>(file), Err(Problem::Unreadable(_))));
+        fs::remove_dir(file).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_protected_longer_than_it_is_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        let saves_twice = || [[7], [8]].iter().all(|numbers| save(&file, numbers).is_ok());
+        not_read(&file);
+        fs::write(&file, "[1, 2").unwrap();
+        assert!(matches!(load::<Numbers>(&file), Err(Problem::Damaged { .. })));
+        assert!(saves_twice());
+        fs::remove_file(&file).unwrap();
+        // gone without a load
+        not_read(&file);
+        assert!(saves_twice());
+    }
+
+    /// The network drive is away while saving and comes back afterwards.
+    #[test]
+    fn a_save_that_failed_does_not_end_the_protection() {
+        let folder = tempfile::tempdir().unwrap();
+        let drive = folder.path().join("drive");
+        let file = drive.join("settings.json");
+        not_read(&file);
+        fs::remove_dir(&drive).unwrap();
+        fs::write(&drive, "").unwrap();
+        assert!(save(&file, &[7]).is_err());
+        fs::remove_file(&drive).unwrap();
+        fs::create_dir(&drive).unwrap();
+        fs::write(&file, "[1]").unwrap();
+        assert!(save(&file, &[7]).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
+    }
+
+    #[test]
+    fn a_relative_path_is_the_same_file() {
+        let folder = tempfile::tempdir_in(".").unwrap();
+        let relative = Path::new(folder.path().file_name().unwrap()).join("settings.json");
+        not_read(&relative);
+        fs::write(&relative, "[1]").unwrap();
+        assert!(save(&std::env::current_dir().unwrap().join(&relative), &[7]).is_err());
+        assert_eq!(load::<Numbers>(&relative).unwrap(), Some(vec![1]));
+    }
+
+    /// A folder that leads to itself stands for a network drive that is away at the start and back later.
+    #[test]
+    fn what_was_out_of_reach_is_not_replaced_either() {
+        let folder = tempfile::tempdir().unwrap();
+        let drive = folder.path().join("drive");
+        let file = drive.join("settings.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&drive, &drive).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&drive, &drive])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(load::<Numbers>(&file), Err(Problem::Unreadable(_))));
+        if cfg!(windows) { fs::remove_dir(&drive) } else { fs::remove_file(&drive) }.unwrap();
+        fs::create_dir(&drive).unwrap();
+        fs::write(&file, "[1]").unwrap();
+        assert!(save(&file, &[7]).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_file_is_not_marked_as_temporary() {
@@ -238,19 +348,14 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("settings.json");
         save(&file, &[1]).unwrap();
-        let hold = || {
-            let held = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
-            std::thread::spawn(move || {
-                std::thread::sleep(PAUSE);
-                drop(held);
-            })
-        };
-        let holder = hold();
+        let hold = || HELD.set(Some(fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap()));
+        let was_let_go = || HELD.with_borrow(Option::is_none);
+        hold();
         assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![1]));
-        holder.join().unwrap();
-        let holder = hold();
+        assert!(was_let_go());
+        hold();
         save(&file, &[2]).unwrap();
-        holder.join().unwrap();
+        assert!(was_let_go());
         assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![2]));
     }
 
@@ -277,6 +382,16 @@ mod tests {
         let numbers = load::<Numbers>(&file).unwrap().unwrap();
         assert!(numbers.len() == 5000 && numbers.iter().all(|number| *number == numbers[0]));
         assert_eq!(names(folder.path()), ["settings.json"]);
+    }
+
+    #[test]
+    fn a_shorter_text_leaves_nothing_of_the_one_before() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        for text in ["[1, 2, 3]", "[4]"] {
+            write_directly(&file, text.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
     }
 
     #[cfg(unix)]
