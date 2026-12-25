@@ -1210,7 +1210,9 @@ dependencies = [
 name = "files"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "trash",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

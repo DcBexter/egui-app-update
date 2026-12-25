@@ -1,17 +1,32 @@
 //! Folders: measure, walk and remove them. Links are never followed.
-//! `measure` and `walk` read several folders at once; `remove` runs on one thread, in walk order.
-//! Still std-only: the raw Windows/Linux calls (NTFS table, getdents64, openat2) come in the next step.
+//! Windows and Linux reach every folder and file from the handle of its parent (see `sys_windows` and
+//! `sys_linux`), so a link swapped in below a folder cannot send a call somewhere else. Removal runs on several
+//! threads; a folder is deleted only after everything in it is gone.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 pub mod tree;
+
+#[cfg(windows)]
+mod sys_windows;
+#[cfg(windows)]
+use sys_windows as sys;
+#[cfg(windows)]
+use sys_windows::{Pending as Dir, read as read_folder, root as root_of};
+#[cfg(target_os = "linux")]
+mod sys_linux;
+#[cfg(target_os = "linux")]
+use sys_linux as sys;
+#[cfg(all(unix, not(target_os = "linux")))]
+compile_error!("files: removal needs Windows or Linux");
+#[cfg(unix)]
+use path_read::{Dir, read as read_folder, root as root_of};
 
 /// Totals of a folder. `denied` counts entries that could not be read.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -109,89 +124,144 @@ pub fn walk(folder: &Path, each: &(dyn Fn(&Entry) -> Go + Sync)) {
     crawl(folder, &AtomicBool::new(false), threads(), &|| (), &|_: &mut (), entry: &Entry| each(entry));
 }
 
-/// How many threads read folders at once. Reading one folder is a few system calls, so more threads
-/// than cores only wait on each other.
+/// How many threads read or delete folders at once. As in Platzwart: at least four, at most 64, one per core.
 fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 64))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Folders still to read, and how many threads are reading one now.
-struct Queue {
-    dirs: Vec<PathBuf>,
+/// What the system says about one child: kind, size and time. Links are reported as links, never entered.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Info {
+    pub folder: bool,
+    pub link: bool,
+    pub readonly: bool,
+    pub bytes: u64,
+    pub on_disk: u64,
+    pub modified: i64,
+}
+
+/// Work shared between threads: items no thread holds yet, how many threads hold work, and how many sleep.
+struct Queue<D> {
+    items: Vec<D>,
     busy: usize,
+    waiting: usize,
 }
 
-struct Shared {
-    queue: Mutex<Queue>,
+struct Shared<D> {
+    queue: Mutex<Queue<D>>,
     ready: Condvar,
+    /// Mirrors `Queue::waiting`, so a busy thread can see whether to share its work without taking the lock.
+    waiting_now: AtomicUsize,
 }
 
-impl Shared {
-    /// Next folder to read, or None when nothing is left or the walk was stopped.
-    fn take(&self, stop: &AtomicBool) -> Option<PathBuf> {
+/// Items a thread takes from the shared queue at once.
+const BATCH: usize = 16;
+
+impl<D> Shared<D> {
+    /// Moves a batch of items into `local`. Waits while others may still add work. False when no work can come.
+    fn refill(&self, local: &mut Vec<D>, stop: &AtomicBool) -> bool {
         let mut queue = lock(&self.queue);
         loop {
             if stop.load(Ordering::Relaxed) {
-                return None;
+                self.ready.notify_all();
+                return false;
             }
-            if let Some(dir) = queue.dirs.pop() {
+            if !queue.items.is_empty() {
+                let from = queue.items.len().saturating_sub(BATCH);
+                local.extend(queue.items.drain(from..));
                 queue.busy += 1;
-                return Some(dir);
+                return true;
             }
             if queue.busy == 0 {
                 self.ready.notify_all();
-                return None;
+                return false;
             }
+            queue.waiting += 1;
+            self.waiting_now.store(queue.waiting, Ordering::Relaxed);
             queue = self.ready.wait(queue).unwrap_or_else(PoisonError::into_inner);
+            queue.waiting -= 1;
+            self.waiting_now.store(queue.waiting, Ordering::Relaxed);
         }
     }
 
-    /// Hands back a folder that was read, with the folders found in it.
-    fn finish(&self, found: &mut Vec<PathBuf>) {
+    /// The calling thread has no work left and no longer counts as busy.
+    fn idle(&self) {
         let mut queue = lock(&self.queue);
         queue.busy -= 1;
-        queue.dirs.append(found);
-        drop(queue);
-        self.ready.notify_all();
+        if queue.busy == 0 && queue.items.is_empty() {
+            self.ready.notify_all();
+        }
+    }
+
+    /// Gives the older half of a thread's items to the others, when some of them sleep.
+    fn share(&self, local: &mut Vec<D>) {
+        if local.len() < 2 || self.waiting_now.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut queue = lock(&self.queue);
+        let give = local.len() / 2;
+        queue.items.extend(local.drain(..give));
+        for _ in 0..give.min(queue.waiting) {
+            self.ready.notify_one();
+        }
     }
 }
 
-/// Lists every folder below `folder` and calls `each` for every child, with the state of the thread
-/// that sees it. With one thread everything runs on the calling thread, depth first.
-/// Returns one state per thread.
-fn crawl<S: Send>(
-    folder: &Path,
+/// Runs `work` on every item and on what `work` finds, on `threads` threads. Each thread has its own state, which
+/// is returned. Each thread works depth first on its own items and shares some of them. With one thread everything
+/// runs on the calling thread, depth first.
+fn spread<S: Send, D: Send>(
+    roots: Vec<D>,
     stop: &AtomicBool,
     threads: usize,
     init: &(dyn Fn() -> S + Sync),
-    each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
+    work: &(dyn Fn(D, &mut S, &mut Vec<D>) + Sync),
 ) -> Vec<S> {
     if threads <= 1 {
         let mut state = init();
-        let mut stack = vec![folder.to_path_buf()];
-        while let Some(dir) = stack.pop() {
+        let mut stack = roots;
+        while let Some(item) = stack.pop() {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            list(&dir, stop, &mut state, each, &mut stack);
+            work(item, &mut state, &mut stack);
         }
         return vec![state];
     }
-    let shared =
-        Shared { queue: Mutex::new(Queue { dirs: vec![folder.to_path_buf()], busy: 0 }), ready: Condvar::new() };
+    let shared = Shared {
+        queue: Mutex::new(Queue { items: roots, busy: 0, waiting: 0 }),
+        ready: Condvar::new(),
+        waiting_now: AtomicUsize::new(0),
+    };
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
                     let mut state = init();
+                    let mut local = Vec::new();
                     let mut found = Vec::new();
-                    while let Some(dir) = shared.take(stop) {
-                        list(&dir, stop, &mut state, each, &mut found);
-                        shared.finish(&mut found);
+                    let mut holding = false;
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Some(item) = local.pop() {
+                            work(item, &mut state, &mut found);
+                            local.append(&mut found);
+                            shared.share(&mut local);
+                            continue;
+                        }
+                        if holding {
+                            shared.idle();
+                        }
+                        if !shared.refill(&mut local, stop) {
+                            break;
+                        }
+                        holding = true;
                     }
                     state
                 })
@@ -201,59 +271,121 @@ fn crawl<S: Send>(
     })
 }
 
-/// Reads one folder and reports its children. Folders found are added to `found`.
-fn list<S>(
-    dir: &Path,
+/// Lists every folder below `folder` and calls `each` for every child, with the state of the thread
+/// that sees it. Returns one state per thread.
+fn crawl<S: Send>(
+    folder: &Path,
     stop: &AtomicBool,
-    state: &mut S,
+    threads: usize,
+    init: &(dyn Fn() -> S + Sync),
     each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
-    found: &mut Vec<PathBuf>,
-) {
-    let read = match fs::read_dir(dir) {
-        Ok(read) => read,
-        Err(_) => {
-            // The parent reported this folder already. Report it again as lost, so it is not silent.
-            let (parent, name) = match dir.parent() {
-                Some(parent) => (parent, dir.file_name().unwrap_or(OsStr::new(""))),
-                None => (dir, OsStr::new("")),
-            };
-            each(state, &lost(parent, name));
-            return;
-        }
-    };
-    for item in read {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let Ok(item) = item else {
-            each(state, &lost(dir, OsStr::new("")));
-            continue;
-        };
-        let name = item.file_name();
-        let (is_folder, is_link, bytes, on_disk, modified, inode, denied) = describe(&item);
-        let entry = Entry {
-            folder: dir,
-            name: &name,
-            is_folder,
-            is_link,
-            bytes,
-            on_disk,
-            modified,
-            denied,
-            lost: false,
-            inode,
-        };
-        match each(state, &entry) {
-            Go::Stop => {
-                stop.store(true, Ordering::Relaxed);
-                return;
-            }
-            Go::Into if is_folder && !is_link => found.push(dir.join(&name)),
-            _ => {}
-        }
-    }
+) -> Vec<S> {
+    spread(vec![root_of(folder)], stop, threads, init, &|dir: Dir, state: &mut S, found: &mut Vec<Dir>| {
+        read_folder(dir, stop, state, each, found)
+    })
 }
 
+/// Lists a folder by its path. Used on Unix for `measure` and `walk`: `std` resolves the path for each call.
+#[cfg(unix)]
+mod path_read {
+    use super::*;
+
+    pub(crate) type Dir = PathBuf;
+
+    pub(crate) fn root(folder: &Path) -> Dir {
+        folder.to_path_buf()
+    }
+
+    pub(crate) fn read<S>(
+        dir: Dir,
+        stop: &AtomicBool,
+        state: &mut S,
+        each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
+        found: &mut Vec<Dir>,
+    ) {
+        list(&dir, stop, state, each, found);
+    }
+
+    /// Reads one folder and reports its children. Folders found are added to `found`.
+    fn list<S>(
+        dir: &Path,
+        stop: &AtomicBool,
+        state: &mut S,
+        each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
+        found: &mut Vec<PathBuf>,
+    ) {
+        let read = match fs::read_dir(dir) {
+            Ok(read) => read,
+            Err(_) => {
+                // The parent reported this folder already. Report it again as lost, so it is not silent.
+                let (parent, name) = match dir.parent() {
+                    Some(parent) => (parent, dir.file_name().unwrap_or(OsStr::new(""))),
+                    None => (dir, OsStr::new("")),
+                };
+                each(state, &lost(parent, name));
+                return;
+            }
+        };
+        for item in read {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(item) = item else {
+                each(state, &lost(dir, OsStr::new("")));
+                continue;
+            };
+            let name = item.file_name();
+            let (is_folder, is_link, bytes, on_disk, modified, inode, denied) = describe(&item);
+            let entry = Entry {
+                folder: dir,
+                name: &name,
+                is_folder,
+                is_link,
+                bytes,
+                on_disk,
+                modified,
+                denied,
+                lost: false,
+                inode,
+            };
+            match each(state, &entry) {
+                Go::Stop => {
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+                Go::Into if is_folder && !is_link => found.push(dir.join(&name)),
+                _ => {}
+            }
+        }
+    }
+
+    /// What `walk` reports for one child: folder, link, bytes, on disk, modified, inode, denied.
+    type Facts = (bool, bool, u64, u64, i64, Option<(u64, u64, u64)>, bool);
+
+    /// Reads what `walk` reports for one child. `DirEntry::metadata` does not follow links.
+    fn describe(item: &fs::DirEntry) -> Facts {
+        let Ok(kind) = item.file_type() else {
+            return (false, false, 0, 0, 0, None, true);
+        };
+        let Ok(meta) = item.metadata() else {
+            return (kind.is_dir(), kind.is_symlink(), 0, 0, 0, None, true);
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let (on_disk, inode) = allocation(&meta);
+        (kind.is_dir(), kind.is_symlink(), meta.len(), on_disk, modified, inode, false)
+    }
+
+    #[cfg(unix)]
+    fn allocation(meta: &fs::Metadata) -> (u64, Option<(u64, u64, u64)>) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.blocks() * 512, Some((meta.dev(), meta.ino(), meta.nlink())))
+    }
+}
+/// The name of a child that could not be read, reported as denied.
 fn lost<'a>(folder: &'a Path, name: &'a OsStr) -> Entry<'a> {
     Entry {
         folder,
@@ -267,37 +399,6 @@ fn lost<'a>(folder: &'a Path, name: &'a OsStr) -> Entry<'a> {
         lost: true,
         inode: None,
     }
-}
-
-type Facts = (bool, bool, u64, u64, i64, Option<(u64, u64, u64)>, bool);
-
-/// Reads what `walk` reports for one child. `DirEntry::metadata` does not follow links.
-fn describe(item: &fs::DirEntry) -> Facts {
-    let Ok(kind) = item.file_type() else {
-        return (false, false, 0, 0, 0, None, true);
-    };
-    let Ok(meta) = item.metadata() else {
-        return (kind.is_dir(), kind.is_symlink(), 0, 0, 0, None, true);
-    };
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    let (on_disk, inode) = allocation(&meta);
-    (kind.is_dir(), kind.is_symlink(), meta.len(), on_disk, modified, inode, false)
-}
-
-#[cfg(unix)]
-fn allocation(meta: &fs::Metadata) -> (u64, Option<(u64, u64, u64)>) {
-    use std::os::unix::fs::MetadataExt;
-    (meta.blocks() * 512, Some((meta.dev(), meta.ino(), meta.nlink())))
-}
-
-#[cfg(not(unix))]
-fn allocation(meta: &fs::Metadata) -> (u64, Option<(u64, u64, u64)>) {
-    // Std does not expose the allocated size on Windows: round up to the 4 KiB cluster.
-    (meta.len().div_ceil(4096) * 4096, None)
 }
 
 /// Where removal may happen. Opening it refuses drives, links and the folders of the system and the user.
@@ -410,61 +511,149 @@ pub struct Gone {
 
 /// Removes the files below `place` that `which` accepts, then the folders that became empty.
 /// The folder `place` itself stays. Read-only and locked files are reported, not forced.
-/// Files are removed while the walk goes on, so no list of all matches is kept in memory.
+/// Several threads work on different folders. Each folder is held open while it is worked on, and every
+/// change goes through that handle, never through a full path again.
 pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, stop: &AtomicBool) -> Gone {
-    // One thread: deletion order is the walk order, and the folders come after their files.
-    let (mut gone, folders) = crawl(
-        &place.path,
+    let mut total = Gone::default();
+    let Ok(root) = sys::open_root(&place.path) else {
+        total.skipped.push(Skip { path: place.path.clone(), why: Why::Denied });
+        return total;
+    };
+    let root = Arc::new(Node {
+        handle: root,
+        path: place.path.clone(),
+        name: OsString::new(),
+        parent: None,
+        todo: AtomicUsize::new(1),
+    });
+    let parts = spread(
+        vec![root],
         stop,
-        1,
-        &|| (Gone::default(), Vec::<PathBuf>::new()),
-        &|(gone, folders): &mut (Gone, Vec<PathBuf>), entry: &Entry| {
-            let path = entry.folder.join(entry.name);
-            if entry.lost {
-                gone.skipped.push(Skip { path, why: Why::Denied });
-            } else if entry.is_link {
-                if which(entry) {
-                    gone.skipped.push(Skip { path, why: Why::Link });
-                }
-            } else if entry.is_folder {
-                folders.push(path);
-                return Go::Into;
-            } else if which(entry) {
-                remove_one(&path, entry.bytes, way, gone);
+        threads(),
+        &Gone::default,
+        &|node: Arc<Node>, gone: &mut Gone, found: &mut Vec<Arc<Node>>| sweep(node, which, way, stop, gone, found),
+    );
+    for part in parts {
+        total.files += part.files;
+        total.folders += part.folders;
+        total.bytes += part.bytes;
+        total.skipped.extend(part.skipped);
+    }
+    total
+}
+
+/// A folder during removal. It is deleted when `todo` falls to zero: its listing is done and every subfolder
+/// below it is gone. The parent is kept alive by this node, so its handle is open until then.
+struct Node {
+    handle: sys::Handle,
+    path: PathBuf,
+    name: OsString,
+    parent: Option<Arc<Node>>,
+    /// One for the listing of this folder, one for each subfolder not yet deleted.
+    todo: AtomicUsize,
+}
+
+/// Empties one folder: removes the files that `which` takes, hands the subfolders on, and lets go of the folder.
+fn sweep(
+    node: Arc<Node>,
+    which: &(dyn Fn(&Entry) -> bool + Sync),
+    way: Way,
+    stop: &AtomicBool,
+    gone: &mut Gone,
+    found: &mut Vec<Arc<Node>>,
+) {
+    let mut names = Vec::new();
+    if !sys::names(&node.handle, &mut |name: &OsStr| names.push(name.to_os_string())) {
+        gone.skipped.push(Skip { path: node.path.clone(), why: Why::Denied });
+    }
+    for name in &names {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let path = node.path.join(name);
+        let child = match sys::open_entry(&node.handle, name) {
+            Ok(child) => child,
+            Err(e) => {
+                gone.skipped.push(Skip { path, why: why_of(&e) });
+                continue;
             }
-            Go::Over
-        },
-    )
-    .pop()
-    .unwrap_or_default();
-    // Deepest folders first, so a parent is empty when its turn comes.
-    for dir in folders.into_iter().rev() {
-        if dir != place.path && fs::remove_dir(&dir).is_ok() {
-            gone.folders += 1;
+        };
+        let Ok(info) = sys::info(&child) else {
+            gone.skipped.push(Skip { path, why: Why::Failed });
+            continue;
+        };
+        if info.link {
+            if which(&entry_of(&node.path, name, &info)) {
+                gone.skipped.push(Skip { path, why: Why::Link });
+            }
+            continue;
+        }
+        if info.folder {
+            match sys::listable(child) {
+                Ok(handle) => {
+                    node.todo.fetch_add(1, Ordering::AcqRel);
+                    found.push(Arc::new(Node {
+                        handle,
+                        path,
+                        name: name.clone(),
+                        parent: Some(node.clone()),
+                        todo: AtomicUsize::new(1),
+                    }));
+                }
+                Err(e) => gone.skipped.push(Skip { path, why: why_of(&e) }),
+            }
+            continue;
+        }
+        // The file is checked again on the handle just opened, not on what the listing said.
+        if !which(&entry_of(&node.path, name, &info)) {
+            continue;
+        }
+        if info.readonly {
+            gone.skipped.push(Skip { path, why: Why::ReadOnly });
+            continue;
+        }
+        let done = match way {
+            Way::ForGood => sys::delete(&node.handle, name, &child, false),
+            // Known gap: the recycle bin takes a path, so this one step still goes through the full path.
+            Way::Bin => trash::delete(&path).map_err(|e| io::Error::other(e.to_string())),
+        };
+        match done {
+            Ok(()) => {
+                gone.files += 1;
+                gone.bytes += info.bytes;
+            }
+            Err(e) => gone.skipped.push(Skip { path, why: why_of(&e) }),
         }
     }
-    gone
+    release(node, stop, gone);
 }
 
-fn remove_one(path: &Path, bytes: u64, way: Way, gone: &mut Gone) {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.permissions().readonly()) {
-        gone.skipped.push(Skip { path: path.to_path_buf(), why: Why::ReadOnly });
-        return;
-    }
-    match delete_file(path, way) {
-        Ok(()) => {
-            gone.files += 1;
-            gone.bytes += bytes;
+/// Marks one part of a folder done. The last part removes the folder, then its parent is looked at the same way.
+fn release(mut node: Arc<Node>, stop: &AtomicBool, gone: &mut Gone) {
+    while node.todo.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let Some(parent) = node.parent.clone() else { return };
+        if !stop.load(Ordering::Relaxed) {
+            match sys::delete(&parent.handle, &node.name, &node.handle, true) {
+                Ok(()) => gone.folders += 1,
+                Err(e) => gone.skipped.push(Skip { path: node.path.clone(), why: why_of(&e) }),
+            }
         }
-        Err(e) => gone.skipped.push(Skip { path: path.to_path_buf(), why: why_of(&e) }),
+        node = parent;
     }
 }
 
-fn delete_file(path: &Path, way: Way) -> io::Result<()> {
-    match way {
-        Way::Bin => trash::delete(path).map_err(|e| io::Error::other(e.to_string())),
-        // Plain std call for now. Handle-based, link-safe removal comes with the next step.
-        Way::ForGood => fs::remove_file(path),
+fn entry_of<'a>(folder: &'a Path, name: &'a OsStr, info: &Info) -> Entry<'a> {
+    Entry {
+        folder,
+        name,
+        is_folder: info.folder,
+        is_link: info.link,
+        bytes: info.bytes,
+        on_disk: info.on_disk,
+        modified: info.modified,
+        denied: false,
+        lost: false,
+        inode: None,
     }
 }
 
@@ -554,178 +743,4 @@ pub(crate) fn sums_by_folder(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicBool;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("files-test-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("sub/empty")).unwrap();
-        fs::write(dir.join("a.log"), b"12345").unwrap();
-        fs::write(dir.join("sub/b.log"), b"123").unwrap();
-        fs::write(dir.join("sub/keep.txt"), b"1").unwrap();
-        dir
-    }
-
-    fn no_stop() -> AtomicBool {
-        AtomicBool::new(false)
-    }
-
-    #[test]
-    fn measure_counts_files_and_folders() {
-        let dir = scratch("measure");
-        let sum = measure(&dir, &no_stop());
-        assert_eq!((sum.files, sum.folders, sum.bytes), (3, 2, 9));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn remove_takes_matches_and_empty_folders_but_keeps_place() {
-        let dir = scratch("remove");
-        let place = Place::open(&dir).unwrap();
-        let gone = remove(&place, &|e: &Entry| e.name.to_string_lossy().ends_with(".log"), Way::ForGood, &no_stop());
-        assert_eq!((gone.files, gone.bytes), (2, 8));
-        assert!(!dir.join("sub/empty").exists());
-        assert!(dir.exists());
-        assert!(dir.join("sub/keep.txt").exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Regression for finding P1: `..` must not let removal leave the folder that was opened.
-    #[test]
-    fn parent_references_are_refused() {
-        let dir = scratch("dotdot");
-        let victim = dir.join("sub/keep.txt");
-        let through = dir.join("sub/empty/..");
-        assert!(Place::open(&through).is_err());
-        assert!(victim.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Regression for finding P2: system and user folders are refused, also in other spelling and below.
-    #[cfg(windows)]
-    #[test]
-    fn protected_folders_refused_in_any_spelling() {
-        let profile = std::env::var("USERPROFILE").unwrap();
-        let upper = PathBuf::from(profile.to_uppercase());
-        assert_eq!(Place::open(&upper).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
-        let system = PathBuf::from(std::env::var("WINDIR").unwrap()).join("System32");
-        assert_eq!(Place::open(&system).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
-        let temp = PathBuf::from(std::env::var("WINDIR").unwrap()).join("Temp");
-        assert_eq!(Place::open(&temp).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn protected_folders_refused_below_system_trees() {
-        for path in ["/usr/lib", "/etc", "/", "/home"] {
-            assert!(Place::open(Path::new(path)).is_err(), "{path} must be refused");
-        }
-    }
-
-    /// Regression for finding P5: an unreadable folder is reported as denied, not silently skipped.
-    #[cfg(unix)]
-    #[test]
-    fn unreadable_folder_is_reported() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("denied");
-        let locked = dir.join("sub/empty");
-        fs::write(locked.join("hidden.log"), b"12345").unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let sum = measure(&dir, &no_stop());
-        let place = Place::open(&dir).unwrap();
-        let gone = remove(&place, &|_: &Entry| true, Way::ForGood, &no_stop());
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-        if sum.denied == 0 {
-            // Running as root reads everything: nothing to report here.
-        } else {
-            assert!(gone.skipped.iter().any(|s| s.path.ends_with("empty") && s.why == Why::Denied));
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Links are never counted and never followed: the target outside the place survives.
-    #[test]
-    fn links_are_not_followed() {
-        let dir = scratch("links");
-        let outside = std::env::temp_dir().join(format!("files-test-outside-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&outside);
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("victim.txt"), b"keep me").unwrap();
-        // Built with join, not "sub/link": mklink reads a "/" in the name as a switch.
-        let link = dir.join("sub").join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        #[cfg(windows)]
-        assert!(
-            std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&link)
-                .arg(&outside)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let sum = measure(&dir, &no_stop());
-        assert_eq!(sum.files, 3, "the link itself is not counted");
-        let place = Place::open(&dir).unwrap();
-        let gone = remove(&place, &|_: &Entry| true, Way::ForGood, &no_stop());
-        assert!(outside.join("victim.txt").exists(), "the target outside the place must survive");
-        assert!(gone.skipped.iter().any(|s| s.why == Why::Link));
-        // Remove the junction itself, if it is still there, so the scratch folder can go.
-        let _ = fs::remove_dir(&link);
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&outside);
-    }
-
-    /// Several threads must count exactly what one thread counts.
-    #[test]
-    fn parallel_crawl_counts_like_one_thread() {
-        let dir = scratch("parallel");
-        for i in 0..20 {
-            let sub = dir.join(format!("many{i}"));
-            fs::create_dir_all(sub.join("inner")).unwrap();
-            for j in 0..10 {
-                fs::write(sub.join(format!("f{j}.bin")), vec![0u8; 10]).unwrap();
-                fs::write(sub.join("inner").join(format!("g{j}.bin")), vec![0u8; 3]).unwrap();
-            }
-        }
-        let count = |threads: usize| {
-            let parts = crawl(&dir, &no_stop(), threads, &|| 0u64, &|n: &mut u64, e: &Entry| {
-                if !e.is_folder {
-                    *n += e.bytes;
-                }
-                Go::Into
-            });
-            parts.iter().sum::<u64>()
-        };
-        assert_eq!(count(1), count(4));
-        // The 9 bytes of the shared scratch folder come on top.
-        assert_eq!(count(4), 9 + 20 * (10 * 10 + 10 * 3));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stopped_walk_counts_nothing() {
-        let dir = scratch("stopped");
-        assert_eq!(measure(&dir, &AtomicBool::new(true)), Sum::default());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Regression for finding P7: 500 levels must not overflow, and the tree agrees with `measure`.
-    #[test]
-    fn deep_tree_and_totals_agree() {
-        let dir = scratch("deep");
-        let mut deep = dir.clone();
-        for _ in 0..500 {
-            deep.push("d");
-        }
-        fs::create_dir_all(&deep).unwrap();
-        fs::write(deep.join("bottom.bin"), vec![0u8; 100]).unwrap();
-        let node = tree::build(&dir, 500, &no_stop());
-        assert_eq!(node.sum, measure(&dir, &no_stop()));
-        assert_eq!(node.sum.bytes, 9 + 100);
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+mod tests;
