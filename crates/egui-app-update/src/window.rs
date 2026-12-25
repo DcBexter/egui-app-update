@@ -434,7 +434,10 @@ fn downloading(program: &Program, ui: &mut egui::Ui, progress: &Progress) {
     let (loaded, size) = (progress.loaded.load(Relaxed), progress.size.load(Relaxed));
     if size > 0 && !progress.is_loaded() {
         let text = format!("{} / {} MB", loaded >> 20, size >> 20);
-        ui.add(egui::ProgressBar::new(loaded as f32 / size as f32).text(text));
+        let bar = ui.add(egui::ProgressBar::new(loaded as f32 / size as f32).text(text)).rect;
+        // what is still missing has the colour of the window
+        let border = ui.visuals().widgets.inactive.bg_stroke;
+        ui.painter().rect_stroke(bar, bar.height() / 2.0, border, egui::StrokeKind::Inside);
         if button(ui, &program.text("Cancel", &[])) {
             progress.stop.store(true, Relaxed);
         }
