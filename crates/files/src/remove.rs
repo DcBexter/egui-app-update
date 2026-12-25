@@ -57,7 +57,8 @@ impl Place {
 /// How a file leaves the disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Way {
-    /// Into the recycle bin. Where there is none (network drives), the file stays and is reported.
+    /// Into the recycle bin. Where there is none (network drives), the file stays and is reported. So does one whose
+    /// path has more than 259 characters on Windows: its bin does not take longer ones.
     Bin,
     ForGood,
 }
@@ -119,8 +120,8 @@ impl Gone {
 /// The folder `place` itself stays.
 ///
 /// Files that say they are read-only go, and of an accepted link only the link. Locked files and cloud files are
-/// reported, not forced. Linux locks nothing: there a file goes although a program has it open, so the caller has to
-/// know which programs run.
+/// reported, not forced. Many programs open files in a way that lets others remove them, and Linux locks nothing: then
+/// a file goes although a program has it open. So the caller has to know which programs run.
 ///
 /// Several threads work at once. Each folder is held open while it is worked on, and every file is checked once more
 /// right before it goes. `Way::Bin` is for files: folders are empty by then and links hold nothing, so they simply go.

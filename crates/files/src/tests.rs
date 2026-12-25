@@ -493,21 +493,19 @@ fn deeper_and_longer_than_any_path() {
 #[test]
 fn deeper_than_windows() {
     // Windows counts the path from the root of the drive. One folder ends at each of these places.
-    for end in 32_740..=32_780 {
+    for end in 32_735..=32_775 {
         let dir = scratch();
         let before =
             fs::canonicalize(&*dir).unwrap().as_os_str().len() - r"\\?\C:".len() + r"\top".len() + 100 * 201 + 1;
         deep(&dir, &"n".repeat(200), 200, &"o".repeat((end - before - 1) % 201 + 1));
-        let sum = measure(&dir, &GO);
-        assert_eq!((sum.files, sum.folders, sum.denied), (205, 204, 0), "{end}");
-        let gone = clean(&dir, &|_| true);
-        assert_eq!(
-            (gone.files, gone.folders, gone.skipped.len()),
-            (205, 204, 0),
-            "{end}: {:?}",
-            gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>()
-        );
-        open(&dir).remove_empty().unwrap();
+        let (sum, gone) = (measure(&dir, &GO), clean(&dir, &|_| true));
+        // On some computers a driver puts the name of the drive in front (`\Device\HarddiskVolume12`) and then refuses
+        // what would only fit without it. Nothing leads there, so it is reported.
+        let refused = sum.denied > 0 && (32_740..=32_767).contains(&end);
+        assert_eq!((sum.files, sum.folders, sum.denied) == (205, 204, 0), !refused, "{end}: {sum:?}");
+        assert_eq!((gone.files, gone.folders) == (205, 204), !refused, "{end}: {} {}", gone.files, gone.folders);
+        assert_eq!(gone.skipped.is_empty(), !refused, "{end}: {:?}", gone.skipped.first().map(|s| s.why));
+        assert!(refused || open(&dir).remove_empty().is_ok());
     }
     // Other file systems may not reach everything there. What they miss is reported.
     for base in places().into_iter().filter(|base| base.components().count() == 2) {
@@ -824,8 +822,13 @@ fn files_go_into_the_recycle_bin() {
         let left = measure(&dir, &GO).files - 1;
         assert_eq!((gone.files + left, gone.skipped.len() as u64), (203, left), "{base:?}: {:?}", gone.skipped.first());
         assert_eq!(empty_from_bin(&open(&dir)), gone.files, "{base:?}");
-        // A share is the only place here without a bin.
-        assert_eq!(left, if base.to_string_lossy().starts_with(r"\\") { 203 } else { 0 }, "{:?}", gone.skipped.first());
+        // A share is the only place here without a bin. In that of Windows no path has more than 259 characters.
+        let expected = match () {
+            () if base.to_string_lossy().starts_with(r"\\") => 203,
+            () => u64::from(cfg!(windows)),
+        };
+        assert_eq!(left, expected, "{base:?}: {:?}", gone.skipped.first());
+        assert!(!cfg!(windows) || long.join("long.log").exists());
     }
 }
 

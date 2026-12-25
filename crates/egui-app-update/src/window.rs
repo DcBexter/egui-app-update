@@ -44,6 +44,8 @@ pub struct Updater {
     replaced: bool,
     /// what the keyboard reached last, see [`Updater::scroll_to_reached`]
     reached: Option<egui::Id>,
+    /// Until then a window that has come up by itself takes no keys: they are still meant for the program.
+    deaf_until: f64,
 }
 
 /// Works beside the window.
@@ -66,6 +68,7 @@ impl Updater {
             progress: Arc::default(),
             replaced: false,
             reached: None,
+            deaf_until: 0.0,
         }
     }
 
@@ -109,7 +112,7 @@ impl Updater {
 
     fn open(&mut self, window: Window) {
         if self.job.is_none() {
-            self.window = Some(window);
+            (self.window, self.deaf_until) = (Some(window), 0.0);
         }
     }
 
@@ -181,7 +184,7 @@ impl Updater {
             if let Answer::Looked(Ok(found)) = answer {
                 // once for each version; after that the button in the menu bar is enough
                 if found.as_ref().is_some_and(|(version, _)| *version != known) {
-                    self.window = Some(Window::Newer);
+                    (self.window, self.deaf_until) = (Some(Window::Newer), ctx.time() + 1.0);
                 }
                 note(found);
             }
@@ -189,7 +192,10 @@ impl Updater {
         let answer = match self.job.as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => return event,
             Some(Ok(answer)) => answer,
-            Some(Err(TryRecvError::Disconnected)) => Answer::Installed(Err("panic".into())),
+            // the work panicked, whichever it was
+            Some(Err(TryRecvError::Disconnected)) => {
+                Answer::Installed(Err(self.program.text("The work broke off unexpectedly. Please try again.", &[])))
+            }
         };
         self.job = None;
         match answer {
@@ -227,39 +233,42 @@ impl Updater {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let Some(window) = self.window.take() else { return event };
-        let (program, mut stay) = (self.program, true);
+        let (now, esc) = (ctx.time(), egui::Key::Escape);
+        let deaf = now < self.deaf_until;
+        let typed =
+            |event: &mut egui::Event| matches!(event, egui::Event::Key { key, pressed: true, .. } if *key != esc);
+        // until nobody has typed for a second
+        if deaf && ctx.input_mut(|input| input.events.extract_if(.., typed).count()) > 0 {
+            self.deaf_until = now + 1.0;
+        }
+        let mut stay = true;
         let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(egui_look::dialog_frame(ctx));
         let response = modal.show(ctx, |ui| {
+            // not `dialog`: this window can open by itself, and an Enter on its way elsewhere would install the version
+            egui_look::modal_keyboard(ui);
             let space = ctx.content_rect().size() - vec2(80.0, 80.0);
             // room for the same text where the program writes larger than egui does by itself
             let larger = (egui::TextStyle::Body.resolve(ui.style()).size / 13.0).max(1.0);
-            let width = if matches!(window, Window::News(_)) { 760.0 } else { 460.0 };
+            let width = if matches!(window, Window::News(_)) { 760.0 } else { 480.0 };
             ui.set_width(space.x.min(width * larger));
             // in a small window everything can still be reached; by itself egui takes 400 at most
             let height = space.y.max(100.0);
             ui.set_max_height(height);
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                match &window {
-                    Window::About => stay = self.about(ui, logo, settings, &mut event),
-                    Window::Newer => stay = self.newer_window(ui, settings, &mut event),
-                    // the heading, the row with the button and the distances need the rest
-                    Window::News(news) => stay = news_window(&program, ui, news, height - 130.0 * larger),
-                    Window::Versions(versions) => stay = list(&program, ui, versions, &mut event),
-                    Window::Message(title, text) => {
-                        ui.heading(title);
-                        ui.label(text);
-                        ui.add_space(step::S);
-                        stay = !main_button(ui, &program.text("OK", &[])) && !enter(ui);
-                    }
-                    Window::Busy(title) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(title);
-                        });
-                        downloading(&program, ui, &self.progress);
-                    }
-                }
+            // a floating bar is only there while the mouse moves, and then nobody knows that there is more
+            let handle = &mut ui.spacing_mut().scroll.dormant_handle_opacity;
+            *handle = handle.max(0.6);
+            // sideways only for what cannot wrap, such as a long link; it would push the window over its edges
+            egui::ScrollArea::both().max_height(height).show(ui, |ui| {
+                // with ids of its own, or a button gets the focus of the one that was in its place in the window before,
+                // and the next Enter installs a version
+                let own = egui::IdSalt::new((std::mem::discriminant(&window), &settings.found));
+                // the heading, the row with the button and the distances need the rest
+                let news_height = height - 130.0 * larger;
+                stay = ui.push_id(own, |ui| self.content(ui, &window, logo, news_height, settings, &mut event)).inner;
                 self.scroll_to_reached(ui);
+                if let Some(id) = self.reached.filter(|_| deaf) {
+                    ui.memory_mut(|memory| memory.surrender_focus(id));
+                }
             });
         });
         if let Some(Event::Install(_)) = event {
@@ -274,6 +283,39 @@ impl Updater {
         event
     }
 
+    /// What stands in the window. `false` closes it.
+    fn content(
+        &mut self,
+        ui: &mut egui::Ui,
+        window: &Window,
+        logo: egui::TextureId,
+        news_height: f32,
+        settings: &mut Settings,
+        event: &mut Option<Event>,
+    ) -> bool {
+        let program = self.program;
+        match window {
+            Window::About => self.about(ui, logo, settings, event),
+            Window::Newer => self.newer_window(ui, settings, event),
+            Window::News(news) => news_window(&program, ui, news, news_height),
+            Window::Versions(versions) => list(&program, ui, versions, event),
+            Window::Message(title, text) => {
+                ui.heading(title);
+                ui.label(text);
+                ui.add_space(step::S);
+                !main_button(ui, &program.text("OK", &[])) && !enter(ui)
+            }
+            Window::Busy(title) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(title);
+                });
+                downloading(&program, ui, &self.progress);
+                true
+            }
+        }
+    }
+
     /// egui does not scroll to what the keyboard reaches, and the links and the checkbox are its own. A click has no
     /// direction and leaves the content where it is.
     fn scroll_to_reached(&mut self, ui: &egui::Ui) {
@@ -281,8 +323,6 @@ impl Updater {
             ui.memory(|memory| memory.focused().filter(|_| memory.focused_via() != Some(egui::FocusDirection::None)));
         if reached != self.reached
             && let Some(widget) = reached.and_then(|id| ui.ctx().read_response(id))
-            // right after opening, the focus can still be on a button of the program behind it
-            && widget.layer_id == ui.layer_id()
         {
             widget.scroll_to_me(None);
         }
@@ -333,7 +373,9 @@ impl Updater {
         ui.label(
             program.text("Everyone may use, change and pass on the program free of charge. There is no warranty.", &[]),
         );
-        ui.collapsing(program.text("Show the licence text", &[]), |ui| {
+        // without a background nobody sees that the keyboard has reached it
+        let licence = egui::CollapsingHeader::new(program.text("Show the licence text", &[])).show_background(true);
+        licence.show(ui, |ui| {
             let area = egui::ScrollArea::vertical().id_salt("licence").max_height(180.0);
             area.show(ui, |ui| ui.label(program.licence));
         });
@@ -427,7 +469,10 @@ fn downloading(program: &Program, ui: &mut egui::Ui, progress: &Progress) {
     let (loaded, size) = (progress.loaded.load(Relaxed), progress.size.load(Relaxed));
     if size > 0 && !progress.is_loaded() {
         let text = format!("{} / {} MB", loaded >> 20, size >> 20);
-        ui.add(egui::ProgressBar::new(loaded as f32 / size as f32).text(text));
+        let bar = ui.add(egui::ProgressBar::new(loaded as f32 / size as f32).text(text)).rect;
+        // what is still missing has the colour of the window
+        let border = ui.visuals().widgets.inactive.bg_stroke;
+        ui.painter().rect_stroke(bar, bar.height() / 2.0, border, egui::StrokeKind::Inside);
         if button(ui, &program.text("Cancel", &[])) {
             progress.stop.store(true, Relaxed);
         }
@@ -443,7 +488,9 @@ fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut 
             .text("If a new version causes trouble, an earlier one can be installed here. All settings are kept.", &[]),
     );
     ui.add_space(step::S);
-    egui::ScrollArea::vertical().id_salt("versions").max_height(320.0).show(ui, |ui| {
+    // as wide as the window, or the bar lies on the buttons
+    let area = egui::ScrollArea::vertical().id_salt("versions").max_height(320.0).auto_shrink([false, true]);
+    area.show(ui, |ui| {
         egui::Grid::new("versions").num_columns(3).striped(true).spacing([step::XL, step::S]).show(ui, |ui| {
             for release in versions {
                 ui.strong(&release.version);
@@ -551,6 +598,19 @@ mod tests {
         let state = State { updater: Some(updater), settings, events: Vec::new() };
         Harness::builder().with_size([700.0, 600.0]).build_ui_state(draw, state)
     }
+
+    const WINDOWS: [fn() -> Window; 7] = [
+        || Window::About,
+        || Window::Newer,
+        || {
+            let release = |version: &str| Release { version: version.into(), date: "02.01.2027".into() };
+            Window::Versions(["1.1.0", "1.0.0", "0.9.0"].map(release).into())
+        },
+        || Window::News(Ok("- x".into())),
+        || Window::News(Err("x".into())),
+        || Window::Message("x".into(), "x".into()),
+        || Window::Busy("x".into()),
+    ];
 
     fn is_open(rig: &Harness<State>) -> bool {
         rig.state().updater.as_ref().unwrap().is_open()
@@ -685,7 +745,62 @@ mod tests {
                     let place = rig.get_by_label(label).rect().x_range();
                     assert!(place.min >= 0.0 && place.max <= size[0], "{density:?}, {label}: {place:?}");
                 }
+                // the 40 of `space` stay: a long link does not push the window over the edges
+                let left = rig.get_by_label(labels[0]).rect().left();
+                assert!(left > 39.0, "{density:?}, {}: {left}", labels[0]);
             }
+        }
+    }
+
+    #[test]
+    fn the_buttons_about_the_program_are_in_one_row() {
+        for density in [Density::Compact, Density::Normal] {
+            let mut rig = rig(Updater::open_about, Settings::default());
+            egui_look::set_up(&rig.ctx, density);
+            rig.set_size([900.0, 900.0].into());
+            rig.run_steps(3);
+            let [first, last] = ["Schließen", "Was ist neu?"].map(|label| rig.get_by_label(label).rect().top());
+            assert_eq!(first, last, "{density:?}");
+        }
+    }
+
+    #[test]
+    fn the_enter_that_opens_a_window_in_the_menu_does_not_close_it() {
+        for window in [|| Window::About, || Window::News(Ok("- x".into()))] {
+            let draw = move |ui: &mut egui::Ui, state: &mut State| {
+                let updater = state.updater.as_mut().unwrap();
+                egui_look::menu_bar(ui, |ui| {
+                    egui_look::menu_button(ui, "Hilfe", |ui| {
+                        if ui.button("Öffnen").clicked() {
+                            updater.open(window());
+                        }
+                    })
+                });
+                updater.show(ui.ctx(), Default::default(), &mut state.settings);
+            };
+            let state = State { updater: Some(Updater::new(PROGRAM)), ..Default::default() };
+            let mut rig = Harness::builder().with_size([700.0, 600.0]).build_ui_state(draw, state);
+            for key in [egui::Key::Tab, egui::Key::Enter, egui::Key::ArrowDown] {
+                rig.key_press(key);
+                rig.run_steps(5);
+            }
+            // down and never up again: egui takes all but the first for what the system repeats
+            let enter = |pressed| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for _ in 0..12 {
+                rig.event(enter(true));
+                rig.run_steps(1);
+            }
+            assert!(is_open(&rig) && rig.query_by_label("Öffnen").is_none());
+            rig.event(enter(false));
+            rig.key_press(egui::Key::Enter);
+            rig.run_steps(5);
+            assert!(!is_open(&rig) && rig.get_by_label("Hilfe").is_focused());
         }
     }
 
@@ -702,6 +817,44 @@ mod tests {
             let reached = rig.ctx.memory(|memory| memory.focused()).and_then(|id| rig.ctx.read_response(id)).unwrap();
             let (seen, whole) = (reached.interact_rect.height(), reached.rect.height());
             assert!(seen > whole - 1.0, "Tab {step}: {seen} of {whole}");
+        }
+    }
+
+    /// WCAG 2.4.7 as well.
+    #[test]
+    fn everything_the_keyboard_reaches_looks_different() {
+        let shapes = |rig: &Harness<State>| -> Vec<(egui::Rect, String)> {
+            let shapes = rig.output().shapes.iter();
+            shapes.map(|shape| (shape.shape.visual_bounding_rect(), format!("{:?}", shape.shape))).collect()
+        };
+        for theme in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+            let mut count = 0;
+            for window in WINDOWS {
+                let mut rig = rig(|updater| updater.window = Some(window()), Settings::default());
+                rig.state().updater.as_ref().unwrap().progress.size.store(9 << 20, Relaxed);
+                egui_look::set_up(&rig.ctx, Density::Normal);
+                rig.ctx.set_theme(theme);
+                rig.set_size([900.0, 900.0].into());
+                rig.run_steps(10);
+                let (before, mut seen) = (shapes(&rig), Vec::new());
+                loop {
+                    rig.key_press(egui::Key::Tab);
+                    rig.run_steps(10);
+                    let Some(id) = rig.ctx.memory(|memory| memory.focused()).filter(|id| !seen.contains(id)) else {
+                        break;
+                    };
+                    seen.push(id);
+                    let place = rig.ctx.read_response(id).unwrap().rect.expand(3.0);
+                    let there = |shapes: Vec<(egui::Rect, String)>| {
+                        shapes.into_iter().filter(|(rect, _)| place.contains_rect(*rect)).collect::<Vec<_>>()
+                    };
+                    let (before, now) = (there(before.clone()), there(shapes(&rig)));
+                    assert!(!before.is_empty() && before != now, "{theme:?}: {before:?}");
+                }
+                count += seen.len();
+            }
+            // 10 about the program, 3 for a newer version, 3 versions, 2 times 2 for the news, 1 message, 1 to cancel
+            assert_eq!(count, 22);
         }
     }
 
@@ -751,6 +904,111 @@ mod tests {
     }
 
     #[test]
+    fn work_that_panics_says_so_in_the_language_of_the_person() {
+        let open = |updater: &mut Updater| {
+            updater.window = Some(Window::Busy("…".into()));
+            updater.job = Some(channel().1);
+        };
+        let mut rig = rig(open, Settings::default());
+        rig.get_by_label("Die Arbeit ist unerwartet abgebrochen. Bitte noch einmal versuchen.");
+        click(&mut rig, "OK");
+        assert!(!is_open(&rig));
+    }
+
+    /// Closed with the keyboard, so that typing goes on where it was. After the mouse the keys belong to the program.
+    #[test]
+    fn the_focus_goes_back_to_what_is_behind_the_window() {
+        for (window, by_mouse) in [(Updater::open_about as fn(&mut Updater), false), (Updater::open_newer, false)]
+            .into_iter()
+            .chain([(Updater::open_about as fn(&mut Updater), true)])
+        {
+            let mut text = String::new();
+            let draw = move |ui: &mut egui::Ui, state: &mut State| {
+                egui_look::field(ui, "Name", &mut text);
+                state.events.extend(state.updater.as_mut().unwrap().show(
+                    ui.ctx(),
+                    Default::default(),
+                    &mut state.settings,
+                ));
+            };
+            let settings = Settings { found: "1.2.0".into(), notes: "- x".into(), ..Default::default() };
+            let state = State { updater: Some(Updater::new(PROGRAM)), settings, events: Vec::new() };
+            let mut rig = Harness::builder().with_size([700.0, 600.0]).build_ui_state(draw, state);
+            rig.key_press(egui::Key::Tab);
+            rig.run_steps(2);
+            let name = rig.ctx.memory(|memory| memory.focused());
+            assert!(name.is_some());
+            // it opens by itself, and what was still on its way there does nothing
+            window(rig.state_mut().updater.as_mut().unwrap());
+            rig.run_steps(3);
+            assert_eq!(rig.ctx.memory(|memory| memory.focused()), None);
+            if by_mouse {
+                click(&mut rig, "Schließen");
+            } else {
+                rig.key_press(egui::Key::Escape);
+            }
+            rig.run_steps(5);
+            assert!(!is_open(&rig) && rig.state().events.is_empty());
+            assert_eq!(rig.ctx.memory(|memory| memory.focused()), name.filter(|_| !by_mouse));
+        }
+    }
+
+    /// Otherwise Enter in "Close" and once more would install a version that has just come into its place.
+    #[test]
+    fn no_window_inherits_the_focus_from_the_one_before() {
+        use egui::Key;
+        let windows = WINDOWS;
+        let focus = |rig: &Harness<State>| rig.ctx.memory(|memory| memory.focused());
+        let press = |rig: &mut Harness<State>, key: Key| {
+            rig.key_press(key);
+            rig.run_steps(3);
+        };
+        for (from, to) in (0..windows.len()).flat_map(|from| (0..windows.len()).map(move |to| (from, to))) {
+            // the only one that may follow itself, with a version that is newer still
+            if from == to && !matches!(windows[to](), Window::Newer) {
+                continue;
+            }
+            let mut text = String::new();
+            let draw = |ui: &mut egui::Ui, state: &mut State| {
+                egui_look::field(ui, "Name", &mut text);
+                let State { updater, settings, events } = state;
+                events.extend(updater.as_mut().unwrap().show(ui.ctx(), Default::default(), settings));
+            };
+            let settings = Settings { found: "1.2.0".into(), ..Default::default() };
+            let state = State { updater: Some(Updater::new(PROGRAM)), settings, events: Vec::new() };
+            let mut rig = Harness::builder().with_size([900.0, 900.0]).build_ui_state(draw, state);
+            press(&mut rig, Key::Tab);
+            let name = focus(&rig);
+            for tabs in 1..=4 {
+                let updater = rig.state_mut().updater.as_mut().unwrap();
+                updater.progress.size.store(9 << 20, Relaxed);
+                updater.window = Some(windows[from]());
+                rig.run_steps(3);
+                (0..tabs).for_each(|_| press(&mut rig, Key::Tab));
+                let state = rig.state_mut();
+                state.updater.as_mut().unwrap().window = Some(windows[to]());
+                if matches!(windows[to](), Window::Newer) {
+                    state.settings.found = "1.3.0".into();
+                }
+                rig.run_steps(3);
+                assert_eq!(focus(&rig), None, "{from} -> {to}, {tabs} times Tab");
+                press(&mut rig, Key::Enter);
+                assert_eq!(rig.state().events, [], "{from} -> {to}, {tabs} times Tab");
+                // back to where the person was before all of them
+                rig.state_mut().settings.found = "1.2.0".into();
+                if matches!(windows[to](), Window::Busy(_)) {
+                    rig.state_mut().updater.as_mut().unwrap().window = None;
+                } else if is_open(&rig) {
+                    rig.key_press(Key::Escape);
+                }
+                rig.run_steps(5);
+                assert!(!is_open(&rig) && name.is_some());
+                assert_eq!(focus(&rig), name, "{from} -> {to}, {tabs} times Tab");
+            }
+        }
+    }
+
+    #[test]
     fn the_look_at_start_tells_of_each_version_once() {
         let start = |found: Found, known: &str, about: bool| {
             let (tx, rx) = channel();
@@ -781,6 +1039,90 @@ mod tests {
         assert!(reads.query_by_label("Version 1.2.0 ist da").is_none());
         click(&mut reads, "Schließen");
         reads.get_by_label("Version 1.2.0 ist da");
+    }
+
+    /// What someone types while the window comes up by itself is not for the window, however long the text is.
+    #[test]
+    fn typing_on_installs_nothing() {
+        use egui::Key;
+        let start = |by_itself: bool| {
+            let (mut first, mut second) = (String::new(), String::new());
+            let draw = move |ui: &mut egui::Ui, state: &mut State| {
+                egui_look::field(ui, "Vorname", &mut first);
+                egui_look::field(ui, "Name", &mut second);
+                let State { updater, settings, events } = state;
+                events.extend(updater.as_mut().unwrap().show(ui.ctx(), Default::default(), settings));
+            };
+            let state = State { updater: Some(Updater::new(PROGRAM)), ..Default::default() };
+            let mut rig =
+                Harness::builder().with_size([700.0, 600.0]).with_step_dt(1.0 / 60.0).build_ui_state(draw, state);
+            rig.key_press(Key::Tab);
+            rig.run_steps(5);
+            let state = rig.state_mut();
+            let updater = state.updater.as_mut().unwrap();
+            if by_itself {
+                let (tx, rx) = channel();
+                tx.send(Answer::Looked(Ok(Some(("1.2.0".into(), "- x".into()))))).unwrap();
+                updater.unseen = Some(rx);
+            } else {
+                state.settings.found = "1.2.0".into();
+                updater.open_newer();
+            }
+            rig
+        };
+        let install = || Event::Install("1.2.0".into());
+        let type_in = |rig: &mut Harness<State>, keys: &[Key], steps: usize| {
+            for key in keys {
+                rig.key_press(*key);
+                rig.run_steps(steps);
+            }
+        };
+        let (a, tab) = (Key::A, Key::Tab);
+        // the last ones when the window has not been drawn yet, out of the first field and out of the last one
+        for (before, keys) in [
+            (3, &[a, a, tab, a, a, Key::Space, a, a][..]),
+            (3, &[a, tab, Key::Enter, tab, tab, Key::Enter]),
+            (0, &[tab, Key::Space, Key::Enter]),
+            (0, &[tab, tab, Key::Space, Key::Enter]),
+        ] {
+            for steps in [1, 2, 20, 50] {
+                let mut rig = start(true);
+                rig.run_steps(before);
+                type_in(&mut rig, keys, steps);
+                assert!(is_open(&rig) && rig.state().events == [Event::Save], "{keys:?}, {steps}");
+                // whoever stops and looks has the keyboard again
+                rig.run_steps(61);
+                assert_eq!(rig.ctx.memory(|memory| memory.focused()), None);
+                type_in(&mut rig, &[tab, Key::Enter], 2);
+                assert_eq!(rig.state().events, [Event::Save, install()], "{keys:?}, {steps}");
+            }
+        }
+        // several keys in one picture, as when the computer is busy
+        let mut rig = start(true);
+        rig.run_steps(3);
+        [tab, Key::Space].iter().for_each(|key| rig.key_press(*key));
+        rig.run_steps(3);
+        assert_eq!(rig.state().events, [Event::Save]);
+        // Esc, the mouse and screen readers need not wait, nor does anything in a window that a person has opened
+        rig.get_by_label("Jetzt installieren").click_accesskit();
+        rig.run_steps(2);
+        assert_eq!(rig.state().events, [Event::Save, install()]);
+        let mut rig = start(true);
+        rig.run_steps(3);
+        type_in(&mut rig, &[Key::Escape], 2);
+        assert!(!is_open(&rig));
+        rig.state_mut().updater.as_mut().unwrap().open_newer();
+        rig.run_steps(2);
+        type_in(&mut rig, &[tab, Key::Enter], 2);
+        assert_eq!(rig.state().events, [Event::Save, install()]);
+        let mut rig = start(true);
+        rig.run_steps(3);
+        click(&mut rig, "Jetzt installieren");
+        assert_eq!(rig.state().events, [Event::Save, install()]);
+        let mut rig = start(false);
+        rig.run_steps(3);
+        type_in(&mut rig, &[tab, Key::Enter], 2);
+        assert_eq!(rig.state().events, [install()]);
     }
 
     #[test]

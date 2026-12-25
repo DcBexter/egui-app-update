@@ -80,7 +80,7 @@ Dafür ruft `rust-pakete.yml` diese Dateien auf, wenn es sie gibt:
 | `packaging/pruefen.ps1 installiert <Ordner>` und `entfernt <Ordner>` | nach dem Installieren und nach dem Entfernen des Setups | Plugins, Dateitypen, PATH |
 | `packaging/pruefen.sh installiert` und `entfernt` | dasselbe unter Linux, als root im Container | zweites Programm im Paket |
 
-Eigene Schriften und Symbole: Ihre Lizenz liegt als `packaging/<Name>-LICENSE.txt` im Programm und kommt von selbst in `LIZENZEN.txt`.
+Eigene Schriften und Symbole: Ihre Lizenz liegt als `<Name>-LICENSE.txt` in `packaging` oder `assets` des Programms und kommt von selbst in `LIZENZEN.txt`.
 
 ## SonarQube
 
