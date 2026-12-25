@@ -59,6 +59,9 @@ pub(crate) fn give_back(ctx: &Context, to: Id) {
 /// For an [`egui::Modal`] of the program's own, in every pass and before its content: what is behind it no longer hears
 /// the keys, open menus close, and Enter held down counts once. After it is closed with the keyboard, the focus goes
 /// back to where it was. Unlike in [`dialog`](crate::dialog) nothing has the focus at first, and Enter presses nothing.
+///
+/// Draw each row of a list whose buttons open it in [`Ui::push_id`]. egui counts the buttons otherwise, and when the row
+/// is deleted, the focus goes to the button that has taken its number.
 pub fn modal_keyboard(ui: &Ui) {
     begin(ui, false);
 }

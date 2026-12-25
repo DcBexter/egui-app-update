@@ -186,7 +186,8 @@ pub fn dialog_frame(ctx: &egui::Context) -> Frame {
 ///
 /// It opens with the keyboard on the first [`field`], or else on the [`main_button`], but after a [`danger_button`] on
 /// the button behind that, Cancel. Enter presses the main button, from a field too; so a program does not look for
-/// Enter itself. What the program gives the focus to keeps it.
+/// Enter itself. What the program gives the focus to keeps it. After it is closed with the keyboard, the focus goes back
+/// to where it was; for the rows of a list see [`modal_keyboard`](crate::modal_keyboard).
 ///
 /// `should_close` of the answer is true after Esc and after a click beside it; whoever may lose what was typed only
 /// looks at Esc.
