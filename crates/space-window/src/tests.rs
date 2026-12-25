@@ -202,13 +202,197 @@ fn signs_lead_to_the_program() {
     rig.get_by_role_and_label(Role::Button, "Kann weg, 5,0 MB").click();
     rig.run_steps(3);
     assert_eq!(std::mem::take(&mut rig.state_mut().asked), [Action::Mark(42)]);
-    // and by way of the menu, for whoever has no mouse on it
+    // the folder above it says so as well, as long as it is closed
+    let deep = Mark { path: PathBuf::from("X:/gross/tief"), text: "Kann weg".into(), bytes: 3 << 20, id: 43 };
+    rig.state_mut().view.session.set_marks(vec![deep]);
+    rig.run_steps(2);
+    let says = |rig: &Rig| {
+        rig.get_all_by_role(Role::Row)
+            .any(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Darin: Kann weg, 3,0 MB")))
+    };
+    assert!(says(&rig));
+    for k in [Key::ArrowDown, Key::ArrowRight] {
+        key(&mut rig, Modifiers::NONE, k);
+    }
+    assert!(!says(&rig));
+    let mark = Mark { path: PathBuf::from("X:").join("gross"), text: "Kann weg".into(), bytes: 5 << 20, id: 42 };
+    rig.state_mut().view.session.set_marks(vec![mark]);
+    rig.run_steps(2);
+    // and by way of the menu
     let at = row(&rig, "gross").left_center() + vec2(60.0, 0.0);
     click(&mut rig, at, egui::PointerButton::Secondary);
     assert_eq!(rig.state().view.sel.sum.0, 1, "a right click chooses");
     rig.get_by_label_contains("Kann weg: 5,0 MB").click();
     rig.run_steps(3);
     assert_eq!(rig.state().asked, [Action::Mark(42)]);
+}
+
+/// Everything in the menu of a row without a mouse: also the sign of the program, and what the page has no button for.
+#[test]
+fn the_menu_opens_with_the_keyboard() {
+    let mut rig = shown(sample(), vec2(1000.0, 700.0));
+    let mark = Mark { path: PathBuf::from("X:").join("gross"), text: "Kann weg".into(), bytes: 5 << 20, id: 42 };
+    rig.state_mut().view.session.set_marks(vec![mark]);
+    key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    for (m, k) in [(Modifiers::NONE, Key::Menu), (Modifiers::SHIFT, Key::F10)] {
+        key(&mut rig, m, k);
+        let (menu, row) = (rig.get_by_label_contains("Kann weg: 5,0 MB").rect(), row(&rig, "gross"));
+        assert!(menu.top() >= row.bottom() - 1.0 && menu.top() < row.bottom() + 40.0, "{menu:?} at {row:?}");
+        key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+        key(&mut rig, Modifiers::NONE, Key::Enter);
+        assert!(!egui::Popup::is_any_open(&rig.ctx));
+        assert_eq!(std::mem::take(&mut rig.state_mut().asked), [Action::Mark(42)], "{k:?}");
+    }
+    // closed again, the keys are for the list as before; at the lower edge the menu still fits
+    key(&mut rig, Modifiers::NONE, Key::End);
+    key(&mut rig, Modifiers::NONE, Key::Menu);
+    let last = rig.get_all_by_label_contains("Pfad kopieren").map(|n| n.rect().bottom()).fold(0.0, f32::max);
+    assert!(egui::Popup::is_any_open(&rig.ctx) && last < 700.0, "{last}");
+    key(&mut rig, Modifiers::NONE, Key::Escape);
+    key(&mut rig, Modifiers::NONE, Key::Home);
+    assert_eq!(rig.state().view.sel.cur, 0);
+}
+
+/// Everything a view can delete must be seen in the list in front.
+#[test]
+fn what_is_not_in_the_list_is_not_chosen() {
+    let mut rig = shown(sample(), vec2(1000.0, 700.0));
+    rig.state_mut().view.settings.ask_bin = false;
+    let nothing = |rig: &mut Rig, when: &str| {
+        for m in [Modifiers::NONE, Modifiers::SHIFT] {
+            key(rig, m, Key::Delete);
+            std::thread::sleep(Duration::from_millis(30));
+            rig.run_steps(3);
+        }
+        let view = &rig.state().view;
+        assert!(view.session.question().is_none() && rig.state().asked.is_empty(), "{when}");
+        assert!(rig.query_all_by_label_contains("in den Papierkorb").next().is_none(), "{when}");
+    };
+    // the folder is in no list of files
+    key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    rig.get_by_role_and_label(Role::Tab, "Dateien").click();
+    rig.run_steps(3);
+    nothing(&mut rig, "another tab");
+    until(&mut rig, |v| v.files.rx.is_none() && v.files.hits.found == 43);
+    // a.bin is, until the search is for something else
+    rig.ctx.memory_mut(|m| m.stop_text_input());
+    key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(rig.state().view.sel.sum.0, 1);
+    key(&mut rig, Modifiers::COMMAND, Key::F);
+    rig.event(egui::Event::Text("text".into()));
+    rig.run_steps(1);
+    until(&mut rig, |v| v.files.rx.is_none() && v.files.hits.found == 1);
+    rig.ctx.memory_mut(|m| m.stop_text_input());
+    nothing(&mut rig, "another search");
+    // what lies in a folder that is closed
+    let file = rig.state().view.session.tree().unwrap().find(&["X:/gross/a.bin".into()])[0].unwrap();
+    rig.state_mut().view.todo.push(Do::Show(file));
+    rig.run_steps(2);
+    assert_eq!(rig.state().view.sel.sum.0, 1);
+    rig.state_mut().view.todo.push(Do::Toggle(1));
+    rig.run_steps(2);
+    nothing(&mut rig, "a closed folder");
+}
+
+/// Another program would only ask when it is told to. What a cloud loses is always asked.
+#[test]
+fn a_cloud_is_asked_about_and_named() {
+    let mut b = Builder::new("X:");
+    let cloud = b.add(0, "OneDrive", Kind::Folder, 0);
+    let film = b.add(cloud, "Hochzeit.mp4", Kind::File(4 << 30), 0);
+    b.flag(film, space::tree::CLOUD);
+    let mut rig = shown(b.build(), vec2(1000.0, 700.0));
+    rig.state_mut().view.settings.ask_bin = false;
+    key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    key(&mut rig, Modifiers::NONE, Key::Delete);
+    until(&mut rig, |v| v.session.question().is_some());
+    rig.get_by_label_contains("Verschwindet auch in der Cloud und auf anderen Geräten: 1");
+    assert!(rig.state().asked.is_empty());
+}
+
+/// The list of types is a stop for the Tab key like the others, so its keys must do something and be seen.
+#[test]
+fn types_by_keyboard() {
+    let mut rig = shown(sample(), vec2(1280.0, 800.0));
+    let types = rig.state().view.type_list;
+    for _ in 0..40 {
+        if rig.ctx.memory(|m| m.focused()) == types {
+            break;
+        }
+        key(&mut rig, Modifiers::NONE, Key::Tab);
+    }
+    assert_eq!(rig.ctx.memory(|m| m.focused()), types);
+    let name =
+        |rig: &Rig, e: Option<u32>| e.map(|e| rig.state().view.session.tree().unwrap().exts[e as usize].name.clone());
+    let at = |rig: &Rig| {
+        let list = rig.get_by_role_and_label(Role::Grid, "Dateitypen");
+        list.accesskit_node().active_descendant().and_then(|row| row.label()).unwrap()
+    };
+    assert!(at(&rig).starts_with(".bin"), "{}", at(&rig));
+    key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    assert!(at(&rig).starts_with(".txt"), "{}", at(&rig));
+    key(&mut rig, Modifiers::NONE, Key::Space);
+    assert_eq!(name(&rig, rig.state().view.only).as_deref(), Some(".txt"));
+    key(&mut rig, Modifiers::NONE, Key::Space);
+    assert_eq!(rig.state().view.only, None);
+    key(&mut rig, Modifiers::NONE, Key::Menu);
+    rig.get_by_label_contains("Auf der Karte hervorheben");
+    key(&mut rig, Modifiers::NONE, Key::Escape);
+    assert_eq!(rig.ctx.memory(|m| m.focused()), types);
+    until(&mut rig, |v| v.tiles.rx.is_none());
+    // a click highlights, and the keys stay with the list that was used before
+    rig.state_mut().view.todo.push(Do::Show(1));
+    rig.run_steps(2);
+    let main = row(&rig, "gross").left_center() + vec2(80.0, 0.0);
+    click(&mut rig, main, egui::PointerButton::Primary);
+    let bin = row(&rig, ".bin").center();
+    click(&mut rig, bin, egui::PointerButton::Primary);
+    assert_eq!(name(&rig, rig.state().view.only).as_deref(), Some(".bin"));
+    let before = rig.state().view.sel.cur;
+    key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    assert!(rig.state().view.sel.cur != before);
+    // Enter lists the files
+    rig.state_mut().view.type_cur = rig.state().view.types[1];
+    rig.ctx.memory_mut(|m| m.request_focus(types.unwrap()));
+    rig.run_steps(1);
+    key(&mut rig, Modifiers::NONE, Key::Enter);
+    until(&mut rig, |v| v.tab == Tab::Files && v.files.hits.found == 1);
+}
+
+/// One file after the other can go without searching for the place again, and the colours stay with their types.
+#[test]
+fn after_deleting_the_keys_go_on_where_they_were() {
+    let mut rig = shown(sample(), vec2(1280.0, 800.0));
+    rig.state_mut().view.tab = Tab::Files;
+    until(&mut rig, |v| v.files.hits.found == 43);
+    let tree = rig.state().view.session.tree().unwrap().clone();
+    let (ids, paths) = (rig.state().view.files.hits.ids.clone(), |id| tree.path_of(id));
+    let color_of = |rig: &Rig, id: u32| rig.state().view.colors[tree.node(id).ext as usize];
+    let before = [ids[2], ids[9]].map(|id| color_of(&rig, id));
+    // the two largest are all there is of their type
+    rig.state_mut().view.choose([ids[0], ids[1], ids[8]]);
+    rig.state_mut().view.sel.cur = ids[8];
+    key(&mut rig, Modifiers::SHIFT, Key::Delete);
+    until(&mut rig, |v| v.session.question().is_some());
+    rig.state_mut().view.todo.push(Do::Answer(true));
+    rig.run_steps(2);
+    let gone = [0, 1, 8].map(|i| Outcome { path: paths(ids[i]), left: Left::Nothing, why: None });
+    rig.state_mut().view.session.deleted(gone.into());
+    until(&mut rig, |v| !v.session.is_busy() && v.files.hits.found == 40);
+    assert_eq!([ids[2], ids[9]].map(|id| color_of(&rig, id)), before);
+    key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(rig.state().view.sel.cur, ids[9]);
+}
+
+/// A switch that does nothing in this window says why.
+#[test]
+fn switches_that_need_room() {
+    let mut rig = shown(sample(), vec2(760.0, 700.0));
+    rig.get_by_label("Ansicht").click();
+    rig.run_steps(4);
+    let types = rig.get_by_label("Dateitypen, braucht ein größeres Fenster");
+    assert!(types.accesskit_node().is_disabled());
+    rig.get_by_label("Kachelkarte");
 }
 
 /// A program with a menu bar puts the same things there.

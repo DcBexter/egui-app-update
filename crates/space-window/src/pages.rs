@@ -39,13 +39,15 @@ impl View {
         Panel::top("space head").frame(frame(ui, step::L, step::S)).show(ui, |ui| self.head(ui, &tree));
         Panel::bottom("space foot").frame(frame(ui, step::L, step::S)).show(ui, |ui| self.foot(ui, &tree));
         let (high, wide) = (ui.available_height(), ui.available_width());
-        if self.settings.map && high > 260.0 {
+        // in a narrow window the names need the room
+        self.room = (wide >= 820.0, high > 260.0);
+        if self.settings.map && self.room.1 {
             let p = Panel::bottom("space map").resizable(true).default_size(high * 0.4);
             let p = p.size_range(90.0..=(high - 150.0).max(91.0));
             p.frame(frame(ui, step::S, step::XS)).show(ui, |ui| self.map(ui, &tree));
         }
-        // in a narrow window the names need the room
-        if self.settings.types && wide >= 820.0 {
+        self.type_list = None;
+        if self.settings.types && self.room.0 {
             let p = Panel::right("space types").resizable(true).default_size((wide * 0.28).min(370.0));
             let p = p.size_range(200.0..=(wide * 0.45).max(201.0));
             p.frame(frame(ui, step::S, step::XS)).show(ui, |ui| self.types(ui, &tree));
@@ -364,13 +366,13 @@ impl View {
 
     fn folder_list(&mut self, ui: &mut Ui, tree: &Arc<Tree>) {
         let cols: [Col; 7] = [
-            (t("Name", "Name"), 0.0, false, Some(By::Name)),
-            (t("Anteil", "Share"), 88.0, false, None),
-            (t("Belegt", "Allocated"), 82.0, true, Some(By::Alloc)),
-            (t("Dateien", "Files"), 78.0, true, Some(By::Files)),
-            (t("Geändert", "Modified"), 92.0, true, Some(By::Time)),
-            (t("Größe", "Size"), 82.0, true, Some(By::Size)),
-            (t("Ordner", "Folders"), 70.0, true, Some(By::Dirs)),
+            (t("Name", "Name"), 0.0, false, Some(By::Name), ""),
+            (t("Anteil", "Share"), 88.0, false, None, t("Anteil am Ordner darüber", "Share of the folder above")),
+            (t("Belegt", "Allocated"), 82.0, true, Some(By::Alloc), allocated()),
+            (t("Dateien", "Files"), 78.0, true, Some(By::Files), ""),
+            (t("Geändert", "Modified"), 92.0, true, Some(By::Time), ""),
+            (t("Größe", "Size"), 82.0, true, Some(By::Size), content()),
+            (t("Ordner", "Folders"), 70.0, true, Some(By::Dirs), ""),
         ];
         let scroll = std::mem::take(&mut self.scroll);
         let rows = std::mem::take(&mut self.rows);
@@ -382,6 +384,8 @@ impl View {
             rows: rows.len(),
             at: rows.iter().position(|r| r.0 == self.sel.cur),
             scroll,
+            menu: std::mem::take(&mut self.menu),
+            main: true,
         };
         let mut painter =
             Rows { session: &self.session, tree, sel: &self.sel, colors: &self.colors, todo: &mut self.todo };
@@ -398,11 +402,11 @@ impl View {
 
     fn file_cols() -> [Col; 5] {
         [
-            (t("Name", "Name"), 0.0, false, Some(By::Name)),
-            (t("Ordner", "Folder"), 260.0, false, None),
-            (t("Belegt", "Allocated"), 82.0, true, Some(By::Alloc)),
-            (t("Geändert", "Modified"), 92.0, true, Some(By::Time)),
-            (t("Größe", "Size"), 82.0, true, Some(By::Size)),
+            (t("Name", "Name"), 0.0, false, Some(By::Name), ""),
+            (t("Ordner", "Folder"), 260.0, false, None, ""),
+            (t("Belegt", "Allocated"), 82.0, true, Some(By::Alloc), allocated()),
+            (t("Geändert", "Modified"), 92.0, true, Some(By::Time), ""),
+            (t("Größe", "Size"), 82.0, true, Some(By::Size), content()),
         ]
     }
 
@@ -436,6 +440,8 @@ impl View {
             rows: hits.ids.len(),
             at: hits.ids.iter().position(|&i| i == self.sel.cur),
             scroll,
+            menu: std::mem::take(&mut self.menu),
+            main: true,
         };
         let mut painter =
             Rows { session: &self.session, tree, sel: &self.sel, colors: &self.colors, todo: &mut self.todo };
@@ -515,6 +521,8 @@ impl View {
             rows: lines.len(),
             at: lines.iter().position(|&l| l == Ok(self.sel.cur)),
             scroll,
+            menu: std::mem::take(&mut self.menu),
+            main: true,
         };
         let mut painter =
             Rows { session: &self.session, tree, sel: &self.sel, colors: &self.colors, todo: &mut self.todo };
@@ -542,11 +550,13 @@ impl View {
             }
         });
         let cols: [Col; 4] = [
-            (t("Typ", "Type"), 0.0, false, None),
-            (t("Anteil", "Share"), 72.0, false, None),
-            (t("Belegt", "Allocated"), 76.0, true, None),
-            (t("Dateien", "Files"), 72.0, true, None),
+            (t("Typ", "Type"), 0.0, false, None, ""),
+            (t("Anteil", "Share"), 72.0, false, None, t("Anteil an allem", "Share of everything")),
+            (t("Belegt", "Allocated"), 76.0, true, None, allocated()),
+            (t("Dateien", "Files"), 72.0, true, None, ""),
         ];
+        let (scroll, menu) = std::mem::take(&mut self.type_moved);
+        let mut clicked = None;
         let all = tree.node(tree.root).alloc.max(1) as f64;
         let (types, colors, only, todo) = (&self.types, &self.colors, self.only, &mut self.todo);
         let table = Table {
@@ -555,10 +565,12 @@ impl View {
             widths: self.widths.entry("types").or_default(),
             order: None,
             rows: types.len(),
-            at: None,
-            scroll: false,
+            at: Some(types.iter().position(|&e| e == self.type_cur).unwrap_or(0)),
+            scroll,
+            menu,
+            main: false,
         };
-        table.show(ui, |ui, i, cells, r| {
+        let shown = table.show(ui, |ui, i, cells, r| {
             let id = types[i];
             let (e, on, name) = (&tree.exts[id as usize], only == Some(id), ext_name(tree, id));
             let share = e.alloc as f64 / all;
@@ -576,6 +588,9 @@ impl View {
             for (c, s) in cells.iter().skip(2).zip([bytes(e.alloc), count(e.files as u64)]) {
                 number(ui, *c, s, ink);
             }
+            if r.clicked() || r.secondary_clicked() {
+                clicked = Some(id);
+            }
             if r.double_clicked() {
                 todo.push(Do::FilesOf(id));
             } else if r.clicked() {
@@ -590,6 +605,8 @@ impl View {
                 }
             });
         });
+        self.type_list = Some(shown.list);
+        self.type_cur = clicked.unwrap_or(self.type_cur);
     }
 
     // ---- map
@@ -742,7 +759,8 @@ impl View {
             let p = pal(ui);
             ui.label(title(format!("{} · {}", bytes(q.bytes), files(q.files)), Self::text_size(ui)));
             // each that stays takes its room from the list, or the buttons would not be seen in a small window
-            what_goes(ui, &tree, &q.ids, 180.0 - 26.0 * q.stays.len().min(5) as f32);
+            let warnings = q.warnings();
+            what_goes(ui, &tree, &q.ids, 180.0 - 26.0 * (q.stays.len().min(5) + warnings.len()).min(6) as f32);
             for (id, why) in q.stays.iter().take(5) {
                 let path = tree.path_of(*id).display().to_string();
                 let room = ui.available_width();
@@ -754,10 +772,9 @@ impl View {
                 let more = count(q.stays.len() as u64 - 5);
                 ui.label(RichText::new(format!("… {} {more}", t("und weitere:", "and more:"))).color(p.warn));
             }
-            if q.lost > 0 {
-                let none = t("Gruppen, von denen keine Datei übrig bleibt:", "Groups of which no file is left:");
-                let text = format!("{}  {none} {}", icon::WARNING, count(q.lost as u64));
-                ui.label(RichText::new(text).color(p.danger));
+            for (text, bad) in warnings {
+                let text = format!("{}  {text}", if bad { icon::WARNING } else { icon::INFO });
+                ui.label(RichText::new(text).color(if bad { p.danger } else { p.text }));
             }
             if for_good {
                 let text = t("Das lässt sich nicht rückgängig machen.", "This cannot be undone.");
@@ -783,6 +800,15 @@ impl View {
             self.todo.push(Do::Answer(yes));
         }
     }
+}
+
+/// What the two sizes mean. They are far apart for compressed files and for those that are only in a cloud.
+fn allocated() -> &'static str {
+    t("So viel Platz ist belegt, so viel wird beim Löschen frei", "So much is taken up, so much is free after deleting")
+}
+
+fn content() -> &'static str {
+    t("So groß ist der Inhalt", "So large is the content")
 }
 
 /// The buttons below the question.

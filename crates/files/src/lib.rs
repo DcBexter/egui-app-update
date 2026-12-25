@@ -230,6 +230,9 @@ pub fn walk(folder: &Path, each: &(dyn Fn(&Entry) -> Go + Sync)) {
 /// Like `walk`, for whoever builds something of their own from the entries: every thread keeps a state, begun by `init`,
 /// and all of them are returned. A thread reports one folder to its end before the next. `threads` at once, zero for
 /// one per core. `stop` ends it early.
+///
+/// On Windows this also goes into folders that are locked for administrators, as programs for backups do, while the
+/// program has switched on the right for that. Nothing else here does, `remove` least of all.
 pub fn walk_with<S: Send>(
     folder: &Path,
     stop: &AtomicBool,
@@ -237,7 +240,8 @@ pub fn walk_with<S: Send>(
     init: &(dyn Fn() -> S + Sync),
     each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
 ) -> Vec<S> {
-    crawl(folder, stop, if threads == 0 { pool::threads() } else { threads }, init, each)
+    let threads = if threads == 0 { pool::threads() } else { threads };
+    crawl_by(sys::open_to_look, folder, stop, threads, init, each)
 }
 
 /// Volume and number: what the names of one file have in common.
@@ -326,10 +330,33 @@ pub(crate) fn crawl<S: Send>(
     init: &(dyn Fn() -> S + Sync),
     each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
 ) -> Vec<S> {
+    let open: Open = |parent, name| name.map_or_else(|| sys::reopen(parent), |name| sys::open_folder(parent, name));
+    crawl_by(open, folder, stop, threads, init, each)
+}
+
+/// Opens a subfolder for listing, or without a name the folder itself.
+type Open = fn(&sys::Handle, Option<&OsStr>) -> io::Result<sys::Handle>;
+
+/// What all threads of one `crawl` share.
+struct Crawl<'a> {
+    open: Open,
+    volume: sys::Volume,
+    ids: AtomicU32,
+    stop: &'a AtomicBool,
+}
+
+fn crawl_by<S: Send>(
+    open: Open,
+    folder: &Path,
+    stop: &AtomicBool,
+    threads: usize,
+    init: &(dyn Fn() -> S + Sync),
+    each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
+) -> Vec<S> {
     if stop.load(Relaxed) {
         return Vec::new();
     }
-    let root = match open_plain(folder).and_then(|root| sys::reopen(&root)) {
+    let root = match open_plain(folder).and_then(|root| open(&root, None)) {
         Ok(root) => root,
         Err(_) => {
             let mut state = init();
@@ -339,11 +366,10 @@ pub(crate) fn crawl<S: Send>(
         }
     };
     let _many = sys::many_handles();
-    let volume = sys::Volume::of(&root);
-    let ids = AtomicU32::new(1);
+    let job = Crawl { open, volume: sys::Volume::of(&root), ids: AtomicU32::new(1), stop };
     let root = Dir { path: folder.to_path_buf(), name: OsString::new(), from: From::Open(root), id: 0 };
     spread(vec![root], stop, threads, Start::Here, init, &|dir: Dir, state: &mut S, found: &mut Vec<Dir>| {
-        read(dir, &volume, &ids, stop, state, each, found)
+        read(&job, dir, state, each, found)
     })
 }
 
@@ -359,23 +385,15 @@ pub(crate) fn open_plain(folder: &Path) -> io::Result<sys::Handle> {
 }
 
 /// Lists one folder and reports its children. The folders to go into are added to `found`.
-fn read<S>(
-    dir: Dir,
-    volume: &sys::Volume,
-    ids: &AtomicU32,
-    stop: &AtomicBool,
-    state: &mut S,
-    each: &(dyn Fn(&mut S, &Entry) -> Go + Sync),
-    found: &mut Vec<Dir>,
-) {
+fn read<S>(job: &Crawl, dir: Dir, state: &mut S, each: &(dyn Fn(&mut S, &Entry) -> Go + Sync), found: &mut Vec<Dir>) {
     let opened = match dir.from {
         From::Open(handle) => Ok(handle),
-        From::Parent(parent) => sys::open_folder(&parent, &dir.name),
+        From::Parent(parent) => (job.open)(&parent, Some(&dir.name)),
     };
     let mut report = |entry: &Entry| {
         let go = each(state, entry);
         if matches!(go, Go::Stop) {
-            stop.store(true, Relaxed);
+            job.stop.store(true, Relaxed);
         }
         go
     };
@@ -387,8 +405,8 @@ fn read<S>(
             return;
         }
     };
-    let listed = sys::list(&handle, volume, &mut |name, info| {
-        if stop.load(Relaxed) {
+    let listed = sys::list(&handle, &job.volume, &mut |name, info| {
+        if job.stop.load(Relaxed) {
             return false;
         }
         let Some(info) = info else {
@@ -396,7 +414,7 @@ fn read<S>(
             return true;
         };
         let enter = info.enters();
-        let id = if enter { ids.fetch_add(1, Relaxed) } else { 0 };
+        let id = if enter { job.ids.fetch_add(1, Relaxed) } else { 0 };
         let go = report(&Entry { id, within: dir.id, ..Entry::new(&dir.path, name, info) });
         if enter && !info.remote && matches!(go, Go::Into) {
             let (path, name) = (dir.path.join(name), name.to_os_string());

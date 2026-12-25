@@ -42,7 +42,7 @@ impl Rows<'_> {
     }
 
     /// What a program that reads the screen aloud says about the row.
-    fn say(&self, r: &Response, id: u32, share: Option<f64>) {
+    fn say(&self, r: &Response, id: u32, share: Option<f64>, open: bool) {
         say(r, Role::Row, self.is_chosen(id), || {
             let n = self.tree.node(id);
             let mut all = vec![self.tree.name(id).into_owned(), bytes(n.alloc)];
@@ -52,8 +52,15 @@ impl Rows<'_> {
             }
             all.extend(self.sign_of(id).map(|s| s.1.into()));
             all.extend(self.session.mark(id).map(|m| format!("{}, {}", m.text, bytes(m.bytes))));
+            all.extend(self.below(id, open).map(|(text, sum)| format!("{text}, {}", bytes(sum))));
             all.join(", ")
         });
+    }
+
+    /// What the signs in a folder say together that is closed, so that nobody has to open them all to find one.
+    fn below(&self, id: u32, open: bool) -> Option<(String, u64)> {
+        let (text, sum) = self.session.marks_below(id).filter(|_| !open)?;
+        Some((format!("{} {text}", t("Darin:", "Inside:")), sum))
     }
 
     /// The sign for what is special about an entry, and what it means.
@@ -62,7 +69,13 @@ impl Rows<'_> {
         if n.is(DENIED) {
             Some((icon::LOCK_SIMPLE, t("Der Zugriff ist gesperrt", "Access is denied")))
         } else if n.is(CLOUD) {
-            Some((icon::CLOUD, t("Liegt auch in der Cloud", "Kept in the cloud as well")))
+            Some((
+                icon::CLOUD,
+                t(
+                    "Wird mit der Cloud abgeglichen, Löschen gilt überall",
+                    "Synced with a cloud, deleting works everywhere",
+                ),
+            ))
         } else if n.is(JUNCTION) {
             Some((icon::LINK, t("Führt an einen anderen Ort", "Leads to another place")))
         } else if n.is(LINK) {
@@ -75,7 +88,7 @@ impl Rows<'_> {
         }
     }
 
-    fn name_cell(&mut self, ui: &Ui, r: &Response, cell: Rect, at: Pos2, id: u32) {
+    fn name_cell(&mut self, ui: &Ui, r: &Response, cell: Rect, at: Pos2, id: u32, open: bool) {
         let (tree, p) = (self.tree, pal(ui));
         let (n, weak) = (tree.node(id), self.weak(ui, id));
         let clip = ui.painter().with_clip_rect(cell);
@@ -87,12 +100,14 @@ impl Rows<'_> {
             swatch(ui, at + vec2(8.0, 0.0), self.colors.get(n.ext as usize).map_or(p.weak, |&c| color(c)));
         }
         let mut room = cell;
-        if let Some(mark) = self.session.mark(id) {
+        let (mark, below) = (self.session.mark(id), self.below(id, open));
+        if let Some(sum) = mark.map(|m| m.bytes).or(below.as_ref().map(|b| b.1)) {
             // beside the name, but never in its place
+            let ink = if mark.is_some() { p.good } else { weak };
             let g = ui.painter().layout_no_wrap(
-                format!("{} {}", icon::BROOM, bytes(mark.bytes)),
+                format!("{} {}", icon::BROOM, bytes(sum)),
                 egui::FontId::proportional(crate::parts::body(ui) - 2.0),
-                p.good,
+                ink,
             );
             let size = g.size() + vec2(step::M, 2.0);
             if cell.right() - at.x > size.x + 60.0 {
@@ -100,17 +115,26 @@ impl Rows<'_> {
                 let x = (at.x + name).min(cell.right() - size.x - step::XS);
                 let pill = Rect::from_min_size(pos2(x, cell.center().y - size.y / 2.0), size);
                 room.max.x = pill.left() - step::XS;
-                let b = ui.interact(pill, r.id.with("mark"), Sense::CLICK);
-                b.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, format!("{}, {}", mark.text, bytes(mark.bytes)))
-                });
-                let fill = if b.hovered() { p.hover } else { p.card };
-                let line = Stroke::new(1.0, if b.hovered() { p.good } else { p.line });
-                clip.rect(pill, size.y / 2.0, fill, line, StrokeKind::Inside);
-                clip.galley(pill.center() - g.size() / 2.0, g, p.good);
-                if b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&mark.text).clicked() {
-                    self.todo.push(Do::Ask(Action::Mark(mark.id)));
+                match (mark, below) {
+                    (Some(mark), _) => {
+                        let b = ui.interact(pill, r.id.with("mark"), Sense::CLICK);
+                        b.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, format!("{}, {}", mark.text, bytes(mark.bytes)))
+                        });
+                        let fill = if b.hovered() { p.hover } else { p.card };
+                        let line = Stroke::new(1.0, if b.hovered() { p.good } else { p.line });
+                        clip.rect(pill, size.y / 2.0, fill, line, StrokeKind::Inside);
+                        if b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&mark.text).clicked() {
+                            self.todo.push(Do::Ask(Action::Mark(mark.id)));
+                        }
+                    }
+                    // only a hint: a click opens the folder, as everywhere in the row
+                    (None, Some((text, _))) if ui.rect_contains_pointer(pill) => {
+                        r.clone().on_hover_text_at_pointer(text);
+                    }
+                    _ => {}
                 }
+                clip.galley(pill.center() - g.size() / 2.0, g, ink);
             }
         }
         let sign = self.sign_of(id);
@@ -132,7 +156,7 @@ impl Rows<'_> {
         let whole = if n.parent == NONE { n.alloc } else { tree.node(n.parent).alloc };
         let share = if whole == 0 { 0.0 } else { n.alloc as f64 / whole as f64 };
         let has_kids = !tree.kids(id).is_empty();
-        self.say(r, id, Some(share));
+        self.say(r, id, Some(share), open);
         r.ctx.accesskit_node_builder(r.id, |node| {
             node.set_level(deep as usize + 1);
             if has_kids {
@@ -148,7 +172,7 @@ impl Rows<'_> {
             let at = pos2(x + ARROW / 2.0, cells[0].center().y);
             ui.painter().with_clip_rect(cells[0]).text(at, Align2::CENTER_CENTER, sign, icons(9.0), weak);
         }
-        self.name_cell(ui, r, cells[0], pos2(x + ARROW + 2.0, cells[0].center().y), id);
+        self.name_cell(ui, r, cells[0], pos2(x + ARROW + 2.0, cells[0].center().y), id, open);
         if let Some(&c) = cells.get(1) {
             share_cell(ui, c, share);
         }
@@ -172,9 +196,9 @@ impl Rows<'_> {
     pub fn file(&mut self, ui: &mut Ui, cells: &[Rect], r: &Response, id: u32) {
         let (tree, chosen) = (self.tree, self.is_chosen(id));
         let (n, weak) = (tree.node(id), self.weak(ui, id));
-        self.say(r, id, None);
+        self.say(r, id, None, true);
         paint_row(ui, r, chosen, id == self.sel.cur);
-        self.name_cell(ui, r, cells[0], pos2(cells[0].left() + 6.0, r.rect.center().y), id);
+        self.name_cell(ui, r, cells[0], pos2(cells[0].left() + 6.0, r.rect.center().y), id, true);
         if let Some(&c) = cells.get(1) {
             let path = tree.path_of(n.parent);
             let inside = path.strip_prefix(&tree.path).unwrap_or(&path);

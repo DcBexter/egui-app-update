@@ -2,7 +2,7 @@
 //! Changes nothing.
 //! Run: cargo run -p space --release --example read -- <folder>
 
-use space::{map, scan, search, tree};
+use space::{map, scan, search, text, tree};
 use std::time::Instant;
 
 fn main() {
@@ -35,6 +35,8 @@ fn main() {
         count(tree::DENIED),
         count(tree::CLOUD)
     );
+    let largest = t.kids(t.root).iter().take(4).map(|&k| format!("{} {}", t.name(k), text::bytes(t.node(k).alloc)));
+    println!("largest: {}", largest.collect::<Vec<_>>().join(", "));
     for q in ["", "a", "*.dll", "müll", "*a*e*.rs"] {
         let since = Instant::now();
         let hits = search::files(&t, &search::Query::new(q), None, Default::default(), 100_000);

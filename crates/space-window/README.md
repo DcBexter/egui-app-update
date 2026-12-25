@@ -39,10 +39,11 @@ view.session.deleted(vec![Outcome { path, left: Left::Nothing, why: None }]);
 ## Gut zu wissen
 
 - **Sie nimmt den ganzen Platz,** den das `Ui` hat, und liest vor dem ersten `show` nichts.
-- **Vor dem Löschen fragt die Ansicht selbst.** Sie zeigt, was geht, was bleibt und warum. Erst nach einem Ja kommt `Action::Delete`. Beim Papierkorb lässt sich die Frage abschalten (`settings.ask_bin`), beim endgültigen Löschen nie.
+- **Vor dem Löschen fragt die Ansicht selbst.** Sie zeigt, was geht, was bleibt und warum. Erst nach einem Ja kommt `Action::Delete`. Beim Papierkorb lässt sich die Frage abschalten (`settings.ask_bin`), beim endgültigen Löschen nie. Sie kommt trotzdem, wenn etwas auch aus der Cloud verschwindet, wenn von Duplikaten keines übrig bleibt oder wenn etwas stehen bleibt.
+- **Ausgewählt ist nur, was in der Liste zu sehen ist.** Beim Wechsel des Reiters, nach einer Suche und beim Zuklappen eines Ordners fällt der Rest aus der Auswahl.
 - **Fortschritt:** `view.session.deleted_so_far(n)` zählt mit, während das Programm löscht.
-- **Hinspringen:** `view.go_to(pfad)` zeigt einen Ordner oder eine Datei, und liest vorher ein, wenn sie noch nicht im Baum ist.
-- **Zeichen:** `view.session.set_marks(…)` hängt an Ordner, was dort zum Beispiel gefahrlos weg kann.
+- **Hinspringen:** `view.go_to(pfad)` zeigt einen Ordner oder eine Datei. Was erst nach dem Einlesen entstanden ist, findet die Ansicht, ohne alles neu zu lesen.
+- **Zeichen:** `view.session.set_marks(…)` hängt an Ordner, was dort zum Beispiel gefahrlos weg kann. Zugeklappte Ordner darüber zeigen die Summe schwach an.
 - **`session.offers`** schaltet dazu, was nicht jedes Programm kann: Eigenschaften und den Neustart mit Adminrechten.
 - **Menüs des Programms:** `view.edit(ui)` und `view.options(ui)` zeichnen dort, was sich mit der Auswahl tun lässt, und die Schalter der Ansicht. `settings` lässt sich mit serde speichern.
 - **Tempo:** Gezeichnet werden nur die sichtbaren Zeilen. Suche und Karte entstehen in eigenen Threads.
@@ -57,6 +58,10 @@ view.session.deleted(vec![Outcome { path, left: Left::Nothing, why: None }]);
 | Eingabetaste | Ordner aufklappen, Datei im Ordner zeigen |
 | Strg+C, Strg+F, F5 | Pfad kopieren, suchen, neu einlesen |
 | Rücktaste | auf der Karte eine Ebene höher |
+| Menütaste, Umschalt+F10 | Menü zur Zeile: zum Fund, vergrößern, im Ordnerbaum zeigen, Ordner neu einlesen |
+| Tab | zur nächsten Liste oder zum nächsten Knopf |
+
+In der Liste der Dateitypen hebt die Leertaste einen Typ auf der Karte hervor, die Eingabetaste listet seine Dateien auf.
 
 ## Ansehen
 

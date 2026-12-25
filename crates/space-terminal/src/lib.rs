@@ -57,16 +57,32 @@ pub struct View {
     /// The first row on the screen, and how many fit.
     top: usize,
     high: usize,
-    /// What happened, and perhaps on a second line the path it is about.
+    /// What was done.
     note: String,
-    bad: bool,
+    /// Stands in front of everything until it was read.
+    message: Option<Message>,
     /// For each row its group.
     group_of: Vec<usize>,
     /// The duplicates to be deleted together.
     marked: HashSet<u32>,
-    /// Shown as soon as it is read.
-    wanted: Option<PathBuf>,
     actions: Vec<Action>,
+}
+
+/// Something to be read: why something stayed, or the keys.
+struct Message {
+    title: String,
+    lines: Vec<(Kind, String)>,
+    /// The first line that is shown.
+    top: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    /// Why it stayed.
+    Why,
+    /// What stayed.
+    Path,
 }
 
 impl View {
@@ -87,10 +103,9 @@ impl View {
             top: 0,
             high: 0,
             note: String::new(),
-            bad: false,
+            message: None,
             group_of: Vec::new(),
             marked: HashSet::new(),
-            wanted: None,
             actions: Vec::new(),
         }
     }
@@ -105,15 +120,12 @@ impl View {
         self.session.is_waiting() || self.session.is_listing()
     }
 
-    /// Shows this folder or file: in the tree when it is in there, otherwise the folder is read.
+    /// Shows this folder or file. When it is not in the tree, the folder it must be in is read again, or, when it lies
+    /// somewhere else, read instead of the tree.
     pub fn go_to(&mut self, path: &Path) {
         self.collect();
-        if let Some(id) = self.session.tree().and_then(|t| t.find(&[path.to_path_buf()])[0]) {
-            self.reveal(id);
-        } else {
-            self.wanted = Some(path.into());
-            self.session.read(if path.is_file() { path.parent().unwrap_or(path) } else { path });
-        }
+        self.session.go_to(path);
+        self.collect();
     }
 
     /// Shows one of the lists.
@@ -143,14 +155,15 @@ impl View {
                 News::Drives => {}
                 News::Read => self.begin(),
                 News::Changed => {
-                    self.marked.clear();
+                    // what could not be deleted stays marked
+                    if let Some(tree) = self.session.tree() {
+                        self.marked.retain(|&i| !tree.node(i).is(GONE));
+                    }
                     self.changed();
                 }
                 News::Dups => self.changed(),
-                News::Failed(title, why) => {
-                    self.wanted = None;
-                    self.warn(format!("{title}. {why}"));
-                }
+                News::Failed(title, why) => self.tell(title, vec![(Kind::Why, why)]),
+                News::Found(id) => self.reveal(id),
                 News::Asked => self.asked(),
                 News::Deleted(report) => self.deleted(report),
             }
@@ -161,10 +174,6 @@ impl View {
         let Some(tree) = self.session.tree().cloned() else { return };
         (self.dir, self.at, self.top) = (tree.root, 0, 0);
         self.marked.clear();
-        let wanted = self.wanted.take().and_then(|path| tree.find(&[path])[0]).filter(|&id| id != tree.root);
-        if let Some(id) = wanted {
-            return self.reveal(id);
-        }
         if self.show == Show::Dups {
             self.show_dups();
         }
@@ -173,21 +182,17 @@ impl View {
 
     fn asked(&mut self) {
         let Some(q) = self.session.question().filter(|q| q.ids.is_empty()) else { return };
-        let why = q.stays.first().map(|(id, why)| {
-            let path = self.session.tree().map(|t| t.path_of(*id).display().to_string());
-            format!("{why}\n{}", path.unwrap_or_default())
-        });
+        let Some(tree) = self.session.tree() else { return };
+        let lines = reasons(q.stays.iter().map(|(id, why)| (&**why, tree.path_of(*id))));
         self.session.answer(false);
-        self.warn(why.unwrap_or_default());
+        self.tell(t("Bleibt besser stehen", "Better left alone"), lines);
     }
 
     fn deleted(&mut self, report: space::Report) {
-        if let Some((why, path)) = report.problems.first() {
-            let more = report.problems.len() - 1;
-            let more = if more > 0 { format!("  (+{more})") } else { String::new() };
-            self.warn(format!("{why}\n{}{more}", path.display()));
-        } else {
-            (self.note, self.bad) = (report.done, false);
+        self.note = report.done;
+        if !report.problems.is_empty() {
+            let lines = reasons(report.problems.iter().map(|(why, path)| (&**why, path.clone())));
+            self.tell(t("Nicht alles ließ sich löschen", "Not everything could be deleted"), lines);
         }
     }
 
@@ -264,8 +269,8 @@ impl View {
         if self.session.tree().is_some() { self.rows.len() } else { self.session.drives.len() }
     }
 
-    fn warn(&mut self, text: String) {
-        (self.note, self.bad) = (text, true);
+    fn tell(&mut self, title: impl Into<String>, lines: Vec<(Kind, String)>) {
+        self.message = Some(Message { title: title.into(), lines, top: 0 });
     }
 
     /// The path of the row the keys are at.
@@ -277,13 +282,24 @@ impl View {
     // ---- keys
 
     /// False when the view has no use for this key, so that the program may take it: `q`, Tab, digits, and also Esc and
-    /// Left where they lead nowhere any more.
+    /// Left where they lead nowhere any more. `?` shows the keys of the view.
     pub fn key(&mut self, k: KeyEvent) -> bool {
         self.collect();
         if k.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
-        (self.note, self.bad) = (String::new(), false);
+        if let Some(m) = &mut self.message {
+            let page = self.high.max(3) - 2;
+            match k.code {
+                KeyCode::Up => m.top = m.top.saturating_sub(1),
+                KeyCode::Down => m.top += 1,
+                KeyCode::PageUp => m.top = m.top.saturating_sub(page),
+                KeyCode::PageDown => m.top += page,
+                _ => self.message = None,
+            }
+            return true;
+        }
+        self.note.clear();
         if let Some(q) = self.session.question() {
             // what cannot be undone wants more than the key that opens folders
             let yes = matches!(k.code, KeyCode::Char('j' | 'y')) || k.code == KeyCode::Enter && q.way == Way::Bin;
@@ -344,6 +360,7 @@ impl View {
                 self.actions.extend(mark.map(|m| Action::Mark(m.id)));
             }
             KeyCode::Char('r') | KeyCode::F(5) => self.read_again(),
+            KeyCode::Char('?') => self.tell(t("Tasten", "Keys"), help()),
             _ => return false,
         }
         true
@@ -420,24 +437,53 @@ impl View {
     }
 }
 
-/// The name as it stands in a list: folders end with the sign for it.
-fn entry_name(tree: &Tree, id: u32) -> String {
+/// The name as it stands in a list, where folders end with the sign for it, and what is special about the entry.
+fn entry_name(tree: &Tree, id: u32) -> (String, String) {
     use space::tree::{CLOUD, DENIED, JUNCTION};
     let n = tree.node(id);
     let mut s = space::text::harmless(&tree.name(id));
     if n.is_dir() && !s.ends_with(std::path::MAIN_SEPARATOR) {
         s.push(std::path::MAIN_SEPARATOR);
     }
-    if n.is(JUNCTION) {
-        s += " →";
+    let signs = [(JUNCTION, " →"), (DENIED, t(" (kein Zugriff)", " (no access)")), (CLOUD, " (Cloud)")];
+    (s, signs.into_iter().filter(|sign| n.is(sign.0)).map(|sign| sign.1).collect())
+}
+
+/// Each reason once, with the paths it is about.
+fn reasons<'a>(all: impl Iterator<Item = (&'a str, PathBuf)>) -> Vec<(Kind, String)> {
+    let mut by: Vec<(&str, Vec<PathBuf>)> = Vec::new();
+    for (why, path) in all {
+        match by.iter_mut().find(|b| b.0 == why) {
+            Some(b) => b.1.push(path),
+            None => by.push((why, vec![path])),
+        }
     }
-    if n.is(DENIED) {
-        s += t(" (kein Zugriff)", " (no access)");
-    }
-    if n.is(CLOUD) {
-        s += t(" (auch in der Cloud)", " (in the cloud too)");
-    }
-    s
+    let lines = by.into_iter().flat_map(|(why, paths)| {
+        let why = Some((Kind::Why, why.to_string())).filter(|w| !w.1.is_empty());
+        why.into_iter().chain(paths.into_iter().map(|p| (Kind::Path, p.display().to_string())))
+    });
+    lines.collect()
+}
+
+fn help() -> Vec<(Kind, String)> {
+    let keys = [
+        ("↑ ↓ ← →", t("bewegen, Ordner öffnen und zurück", "move, open folders and go back")),
+        ("Enter Esc", t("dasselbe, Esc auch zu den Laufwerken", "the same, Esc also to the drives")),
+        ("/", t("Dateien suchen, auch mit * und ?", "search files, also with * and ?")),
+        ("f", t("größte Dateien", "largest files")),
+        ("u", t("Duplikate", "duplicates")),
+        (t("Leertaste", "Space"), t("Duplikat markieren", "mark a duplicate")),
+        ("a", t("alle bis auf die neueste markieren", "mark all but the newest")),
+        (t("Entf, d", "Del, d"), t("in den Papierkorb", "to the recycle bin")),
+        (t("⇧Entf, D", "⇧Del, D"), t("endgültig löschen", "delete for good")),
+        ("o", t("öffnen", "open")),
+        ("e", t("im Ordner zeigen", "show in its folder")),
+        ("c", t("Pfad kopieren", "copy the path")),
+        ("m", t("zum Fund des Programms", "to what the program found")),
+        ("r, F5", t("neu einlesen", "read again")),
+        ("g", t("Ordner angeben, bei den Laufwerken", "name a folder, at the drives")),
+    ];
+    keys.map(|(key, what)| (Kind::Plain, format!("{key:<11}{what}"))).into()
 }
 
 /// Where an entry lies, seen from the root.

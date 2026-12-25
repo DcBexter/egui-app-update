@@ -342,7 +342,8 @@ fn unreadable_folder_is_reported() {
     let locked = dir.join("sub/empty");
     fs::write(locked.join("hidden.log"), b"12345").unwrap();
     lock_up(&locked, true);
-    let as_root = fs::read_dir(&locked).is_ok();
+    // Under Windows an administrator with the right for backups can list it as well. That changes nothing here.
+    let as_root = cfg!(unix) && fs::read_dir(&locked).is_ok();
     let sum = measure(&dir, &GO);
     let tree = tree::build(&dir, 9, &GO);
     let alone = measure(&locked, &GO);

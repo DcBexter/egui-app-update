@@ -103,6 +103,8 @@ struct Chosen {
     version: u64,
     /// How many there are without those in another chosen one, and what they take up.
     sum: (usize, u64),
+    /// The row where `cur` was before it went. The keys go on from there.
+    was_at: usize,
 }
 
 /// The list of all files, or of those that match.
@@ -155,6 +157,8 @@ pub struct View {
     /// Reading, duplicates, signs and the results of deleting.
     pub session: Session,
     pub tab: Tab,
+    /// The one the choice was made in.
+    tab_before: Tab,
     begun: bool,
     sel: Chosen,
     open: HashSet<u32>,
@@ -170,14 +174,21 @@ pub struct View {
     /// For each type its colour, and the types in the order of what they take up.
     colors: Vec<[u8; 3]>,
     types: Vec<u32>,
+    /// The list of types, when its keys are asked for, and the type they are at.
+    type_list: Option<egui::Id>,
+    type_cur: u32,
+    /// Bring that one into sight, and open its menu.
+    type_moved: (bool, bool),
+    /// Whether there was room for the types and for the map.
+    room: (bool, bool),
+    /// Open the menu of the current row.
+    menu: bool,
     /// Counts the changes of the tree.
     version: u64,
     note: String,
     message: Option<Message>,
     list: Option<egui::Id>,
     widths: HashMap<&'static str, Vec<f32>>,
-    /// Shown as soon as it is read.
-    wanted: Option<PathBuf>,
     todo: Vec<Do>,
     actions: Vec<Action>,
 }
@@ -213,6 +224,28 @@ fn background<T: Send + 'static>(ctx: &Context, work: impl FnOnce() -> T + Send 
     rx
 }
 
+/// So many rows the keys go down, or up when it is negative.
+fn step_by_keys(ctx: &Context) -> i64 {
+    let all = 1 << 40;
+    let keys = [
+        (Key::ArrowDown, 1),
+        (Key::ArrowUp, -1),
+        (Key::PageDown, 20),
+        (Key::PageUp, -20),
+        (Key::Home, -all),
+        (Key::End, all),
+    ];
+    let count = |i: &mut egui::InputState, k| {
+        i.count_and_consume_key(Modifiers::NONE, k) + i.count_and_consume_key(Modifiers::SHIFT, k)
+    };
+    keys.into_iter().map(|(k, by)| by * ctx.input_mut(|i| count(i, k)) as i64).sum()
+}
+
+/// The keys for the menu of what the keys are at.
+fn wants_menu(ctx: &Context) -> bool {
+    ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Menu) || i.consume_key(Modifiers::SHIFT, Key::F10))
+}
+
 impl View {
     /// Nothing is read before the page is shown for the first time, and then only which drives there are. `stays` says
     /// what may not be deleted.
@@ -222,8 +255,9 @@ impl View {
             settings: Settings::default(),
             session: Session::new(stays, move || ctx.request_repaint()),
             tab: Tab::Folders,
+            tab_before: Tab::Folders,
             begun: false,
-            sel: Chosen { ids: HashSet::new(), cur: NONE, anchor: NONE, version: 0, sum: (0, 0) },
+            sel: Chosen { ids: HashSet::new(), cur: NONE, anchor: NONE, version: 0, sum: (0, 0), was_at: 0 },
             open: HashSet::new(),
             rows: Vec::new(),
             rows_stale: true,
@@ -235,12 +269,16 @@ impl View {
             only: None,
             colors: Vec::new(),
             types: Vec::new(),
+            type_list: None,
+            type_cur: NONE,
+            type_moved: (false, false),
+            room: (true, true),
+            menu: false,
             version: 0,
             note: String::new(),
             message: None,
             list: None,
             widths: HashMap::new(),
-            wanted: None,
             todo: Vec::new(),
             actions: Vec::new(),
         }
@@ -252,6 +290,9 @@ impl View {
             self.session.load_drives();
         }
         self.collect();
+        if std::mem::replace(&mut self.tab_before, self.tab) != self.tab {
+            self.only_seen();
+        }
         self.keys(ui.ctx());
         self.act();
         self.make_rows();
@@ -265,31 +306,29 @@ impl View {
         std::mem::take(&mut self.actions)
     }
 
-    /// Shows this folder or file: in the tree when it is in there, otherwise the folder is read.
+    /// Shows this folder or file. When it is not in the tree, the folder it must be in is read again, or, when it lies
+    /// somewhere else, read instead of the tree.
     pub fn go_to(&mut self, path: &Path) {
         self.collect();
-        if let Some(id) = self.session.tree().and_then(|t| t.find(&[path.to_path_buf()])[0]) {
-            self.todo.push(Do::Show(id));
-        } else {
-            self.wanted = Some(path.into());
-            let folder = if path.is_file() { path.parent().unwrap_or(path) } else { path };
-            self.todo.push(Do::Read(folder.into()));
-        }
+        self.session.go_to(path);
+        self.collect();
     }
 
     /// The switches of the view, for the menu of a program that has one. True when something was changed: then the
     /// program keeps `settings`.
     pub fn options(&mut self, ui: &mut Ui) -> bool {
         let before = self.settings.clone();
-        let set = &mut self.settings;
-        for (on, name) in [
-            (&mut set.types, t("Dateitypen", "File types")),
-            (&mut set.map, t("Kachelkarte", "Tile map")),
-            (&mut set.names, t("Ordnernamen auf der Karte", "Folder names on the map")),
-            (&mut set.free, t("Freier Speicher auf der Karte", "Free space on the map")),
-            (&mut set.ask_bin, t("Vor dem Papierkorb nachfragen", "Ask before using the recycle bin")),
+        let (set, (types, map)) = (&mut self.settings, self.room);
+        let small = t("braucht ein größeres Fenster", "needs a larger window");
+        for (on, name, room) in [
+            (&mut set.types, t("Dateitypen", "File types"), types),
+            (&mut set.map, t("Kachelkarte", "Tile map"), map),
+            (&mut set.names, t("Ordnernamen auf der Karte", "Folder names on the map"), true),
+            (&mut set.free, t("Freier Speicher auf der Karte", "Free space on the map"), true),
+            (&mut set.ask_bin, t("Vor dem Papierkorb nachfragen", "Ask before using the recycle bin"), true),
         ] {
-            egui_look::menu_check(ui, on, name, "");
+            let name = if room { name.to_string() } else { format!("{name}, {small}") };
+            ui.add_enabled_ui(room, |ui| egui_look::menu_check(ui, on, &name, ""));
         }
         *set != before
     }
@@ -336,10 +375,10 @@ impl View {
                 News::Drives => {}
                 News::Read => self.begin(),
                 News::Changed => self.changed(),
-                News::Failed(title, why) => {
-                    self.wanted = None;
-                    self.tell(title, vec![why], true);
-                }
+                News::Failed(title, why) => self.tell(title, vec![why], true),
+                // the root is in sight anyway, and nobody means to choose everything
+                News::Found(id) if self.session.tree().is_some_and(|t| t.root == id) => self.tab = Tab::Folders,
+                News::Found(id) => self.reveal(id),
                 News::Dups => self.make_lines(),
                 News::Asked => self.asked(),
                 News::Deleted(report) => self.deleted(report),
@@ -350,6 +389,7 @@ impl View {
             // after something was deleted the list may still name what is gone
             if !self.files.stale {
                 self.files.hits = hits;
+                self.only_seen();
             }
         }
     }
@@ -360,14 +400,12 @@ impl View {
         self.open = HashSet::from([tree.root]);
         self.files = Files { order: self.files.order, ..Default::default() };
         self.tiles = Tiles { root: tree.root, tex: self.tiles.tex.take(), ..Default::default() };
-        (self.only, self.scroll) = (None, false);
+        (self.only, self.scroll, self.sel.was_at, self.type_cur) = (None, false, 0, NONE);
         self.choose([]);
         (self.sel.cur, self.sel.anchor) = (tree.root, tree.root);
         self.note.clear();
+        self.colors.clear();
         self.changed();
-        if let Some(id) = self.wanted.take().and_then(|path| tree.find(&[path])[0]).filter(|&id| id != tree.root) {
-            self.reveal(id);
-        }
     }
 
     /// The tree is a different one now: everything made from it is made again.
@@ -376,6 +414,9 @@ impl View {
         self.version += 1;
         self.sel.ids.retain(|&i| !tree.node(i).is(GONE));
         if self.sel.cur != NONE && tree.node(self.sel.cur).is(GONE) {
+            // the lists still are as they were before
+            let before = self.in_front().into_iter().take_while(|&i| i != self.sel.cur);
+            self.sel.was_at = before.filter(|&i| !tree.node(i).is(GONE)).count();
             self.sel.cur = NONE;
         }
         self.sum_up();
@@ -386,9 +427,13 @@ impl View {
         self.types = (0..tree.exts.len() as u32).filter(|&e| ext(e).files > 0).collect();
         self.types.sort_by_key(|&e| std::cmp::Reverse((ext(e).alloc, ext(e).files)));
         let (last, first) = (TYPES[TYPES.len() - 1], &TYPES[..TYPES.len() - 1]);
-        self.colors = vec![last; tree.exts.len()];
+        // a type keeps its colour as long as the tree is there, whatever is deleted; one that is new gets one that is left
+        let known = self.colors.len();
+        self.colors.resize(tree.exts.len(), last);
+        let used: Vec<[u8; 3]> = self.types.iter().map(|&e| self.colors[e as usize]).collect();
+        let free = first.iter().filter(|c| !used.contains(c));
         // files without an ending say nothing: they stay grey
-        for (&e, &c) in self.types.iter().filter(|&&e| !ext(e).name.is_empty()).zip(first) {
+        for (&e, &c) in self.types.iter().filter(|&&e| e as usize >= known && !ext(e).name.is_empty()).zip(free) {
             self.colors[e as usize] = c;
         }
         (self.rows_stale, self.files.stale) = (true, true);
@@ -399,6 +444,9 @@ impl View {
         let groups = self.session.groups().unwrap_or_default().iter().enumerate();
         let lines = groups.flat_map(|(g, x)| std::iter::once(Err(g)).chain(x.ids.iter().map(|&i| Ok(i))));
         self.lines = lines.take(MOST_ROWS).collect();
+        if self.tab == Tab::Dups {
+            self.only_seen();
+        }
     }
 
     fn asked(&mut self) {
@@ -413,7 +461,7 @@ impl View {
             self.session.answer(false);
             return self.tell(t("Bleibt besser stehen", "Better left alone"), lines, false);
         }
-        if q.way == Way::Bin && !self.settings.ask_bin && q.stays.is_empty() && q.lost == 0 {
+        if q.way == Way::Bin && !self.settings.ask_bin && !q.is_serious() {
             self.todo.push(Do::Answer(true));
         }
     }
@@ -468,6 +516,9 @@ impl View {
         let end = self.rows[at + 1..].iter().position(|r| r.1 <= deep).map_or(self.rows.len(), |n| at + 1 + n);
         let new = self.rows_of(tree, id, deep);
         self.rows.splice(at..end, new);
+        if !self.open.contains(&id) {
+            self.only_seen();
+        }
     }
 
     fn make_files(&mut self, ctx: &Context) {
@@ -535,6 +586,22 @@ impl View {
         }
     }
 
+    /// Of what is chosen, only what is in the list in front stays so. Otherwise a key could delete what nobody sees.
+    fn only_seen(&mut self) {
+        if self.sel.ids.is_empty() && self.sel.cur == NONE {
+            return;
+        }
+        self.make_rows();
+        let (front, before) = (self.in_front(), self.sel.ids.len());
+        if !front.contains(&self.sel.cur) {
+            (self.sel.cur, self.sel.anchor) = (NONE, NONE);
+        }
+        let seen: HashSet<u32> = front.into_iter().filter(|i| self.sel.ids.contains(i)).collect();
+        if seen.len() != before {
+            self.choose(seen);
+        }
+    }
+
     fn choose(&mut self, ids: impl IntoIterator<Item = u32>) {
         self.sel.ids = ids.into_iter().collect();
         self.sum_up();
@@ -584,7 +651,7 @@ impl View {
                 self.toggle(a);
             }
         }
-        self.tab = Tab::Folders;
+        (self.tab, self.tab_before) = (Tab::Folders, Tab::Folders);
         self.pick(id, Modifiers::NONE);
         self.scroll = true;
     }
@@ -607,9 +674,15 @@ impl View {
         if hit(Modifiers::NONE, Key::F5) {
             self.todo.push(Do::ReadAgain(self.session.tree().map_or(0, |t| t.root)));
         }
+        let focused = ctx.memory(|m| m.focused());
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        if focused.is_some() && focused == self.type_list {
+            return self.type_keys(ctx);
+        }
         // what is typed into a field or meant for a button is not for the list
-        let elsewhere = ctx.memory(|m| m.focused()).is_some_and(|id| Some(id) != self.list);
-        if elsewhere || egui::Popup::is_any_open(ctx) {
+        if focused.is_some_and(|id| Some(id) != self.list) {
             return;
         }
         if hit(Modifiers::SHIFT, Key::Delete) {
@@ -628,7 +701,30 @@ impl View {
         if hit(Modifiers::NONE, Key::Backspace) {
             self.todo.push(Do::ZoomOut);
         }
+        if wants_menu(ctx) && self.sel.cur != NONE {
+            if !self.sel.ids.contains(&self.sel.cur) {
+                self.pick(self.sel.cur, Modifiers::NONE);
+            }
+            self.menu = true;
+        }
         self.move_by_keys(ctx);
+    }
+
+    /// The keys in the list of types.
+    fn type_keys(&mut self, ctx: &Context) {
+        let at = self.types.iter().position(|&e| e == self.type_cur).unwrap_or(0) as i64;
+        let step = step_by_keys(ctx);
+        let Some(&cur) = self.types.get((at + step).clamp(0, (self.types.len() as i64 - 1).max(0)) as usize) else {
+            return;
+        };
+        self.type_cur = cur;
+        self.type_moved = (step != 0, wants_menu(ctx));
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+            self.todo.push(Do::Only((self.only != Some(cur)).then_some(cur)));
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.todo.push(Do::FilesOf(cur));
+        }
     }
 
     /// Opens a folder in the tree. A file is only shown: Enter comes too easily for starting programs.
@@ -639,25 +735,14 @@ impl View {
     }
 
     fn move_by_keys(&mut self, ctx: &Context) {
-        let mut step = 0i64;
-        for (k, by) in [
-            (Key::ArrowDown, 1),
-            (Key::ArrowUp, -1),
-            (Key::PageDown, 20),
-            (Key::PageUp, -20),
-            (Key::Home, -(1 << 40)),
-            (Key::End, 1 << 40),
-        ] {
-            let count = |i: &mut egui::InputState| {
-                i.count_and_consume_key(Modifiers::NONE, k) + i.count_and_consume_key(Modifiers::SHIFT, k)
-            };
-            step += by * ctx.input_mut(count) as i64;
-        }
+        let step = step_by_keys(ctx);
         if step != 0 {
             let rows = self.in_front();
             if !rows.is_empty() {
-                let at = rows.iter().position(|&r| r == self.sel.cur);
-                let at = at.map_or(0, |a| (a as i64 + step).clamp(0, rows.len() as i64 - 1));
+                // below what went is what now stands in its place
+                let gone = self.sel.was_at as i64 - i64::from(step > 0);
+                let at = rows.iter().position(|&r| r == self.sel.cur).map_or(gone, |at| at as i64);
+                let at = (at + step).clamp(0, rows.len() as i64 - 1);
                 let shift = ctx.input(|i| i.modifiers.shift);
                 self.pick(rows[at as usize], if shift { Modifiers::SHIFT } else { Modifiers::NONE });
                 self.scroll = true;

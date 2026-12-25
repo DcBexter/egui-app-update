@@ -1,14 +1,14 @@
 //! How the view looks in the terminal.
 
-use crate::{Show, View, entry_name, folder_of};
+use crate::{Kind, Message, Show, View, entry_name, folder_of};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Table};
 use space::scan::Drive;
 use space::text::{bytes, count, date, decimal, files, harmless, percent, t};
-use space::tree::{DENIED, NONE, Tree};
+use space::tree::{CLOUD, DENIED, NONE, Tree};
 use space::{Question, Way};
 use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
@@ -48,10 +48,64 @@ fn chosen(on: bool) -> Style {
     if on { Style::new().bold() } else { Style::new() }
 }
 
+/// So many cells it takes in the terminal: some letters take two.
+fn cells(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// As much of a text as fits into so many cells.
+fn begin_of(chars: impl Iterator<Item = char>, most: usize) -> Vec<char> {
+    let mut left = most;
+    let fits = |c: &char| {
+        let wide = cells(c.encode_utf8(&mut [0; 4]));
+        left.checked_sub(wide).map(|rest| left = rest).is_some()
+    };
+    chars.take_while(fits).collect()
+}
+
 /// Of a long path the end says more than the beginning.
 fn end_of(path: String, most: usize) -> String {
-    let long = path.chars().count();
-    if long <= most { path } else { format!("…{}", path.chars().skip(long + 1 - most).collect::<String>()) }
+    if cells(&path) <= most {
+        return path;
+    }
+    let end = begin_of(path.chars().rev(), most.saturating_sub(1));
+    std::iter::once('…').chain(end.into_iter().rev()).collect()
+}
+
+/// A long name loses its middle: names in one folder often begin alike, and the ending says what it is.
+fn middle_out(name: String, most: usize) -> String {
+    if cells(&name) <= most {
+        return name;
+    }
+    let room = most.saturating_sub(1);
+    let begin: String = begin_of(name.chars(), room - room / 2).into_iter().collect();
+    let end = end_of(name, most.saturating_sub(cells(&begin)));
+    begin + &end
+}
+
+/// The text in lines of so many cells, broken between words where that is possible.
+fn wrapped(text: &str, most: usize) -> Vec<String> {
+    let most = most.max(1);
+    let mut lines = vec![String::new()];
+    for word in text.split_inclusive(' ') {
+        let line = lines.last_mut().unwrap();
+        if cells(line) + cells(word.trim_end()) <= most {
+            line.push_str(word);
+            continue;
+        }
+        let mut rest: Vec<char> = word.chars().collect();
+        if !line.is_empty() {
+            lines.push(String::new());
+        }
+        while cells(&String::from_iter(&rest)) > most {
+            let part = begin_of(rest.iter().copied(), most);
+            let long = part.len().max(1);
+            *lines.last_mut().unwrap() = rest.drain(..long).collect();
+            lines.push(String::new());
+        }
+        lines.last_mut().unwrap().extend(rest);
+    }
+    lines
 }
 
 impl View {
@@ -76,7 +130,7 @@ impl View {
             return self.progress(f, area.intersection(Rect { height: area.height.saturating_sub(1), ..area }));
         }
         beside(f, head, self.head(head.width as usize), self.sum());
-        f.render_widget(Paragraph::new(self.info(info.width as usize)).wrap(Wrap { trim: false }), info);
+        f.render_widget(self.info(info.width as usize), info);
         // the chosen row must be seen
         self.top = self.top.min(self.at).max((self.at + 1).saturating_sub(self.high.max(1)));
         let shown = self.top..(self.top + self.high).min(self.len());
@@ -88,11 +142,16 @@ impl View {
         if let (Some(tree), Some(q)) = (self.session.tree(), self.session.question()) {
             question(f, area, tree, q);
         }
+        if let Some(m) = &mut self.message {
+            message(f, area, m);
+        }
     }
 
     fn head(&self, width: usize) -> Line<'static> {
         let Some(tree) = self.session.tree() else { return t("Welches Laufwerk?", "Which drive?").bold().into() };
-        let path = harmless(&tree.path_of(self.dir).display().to_string());
+        // the lists of files are about everything that was read
+        let dir = if self.show == Show::Folders { self.dir } else { tree.root };
+        let path = harmless(&tree.path_of(dir).display().to_string());
         end_of(path, width).bold().into()
     }
 
@@ -116,7 +175,9 @@ impl View {
     /// The keys. What people need least, with the highest number, gives way first when not all fit.
     fn keys_line(&self, room: usize) -> Line<'static> {
         let list = |show, name| if self.show == show { t("Ordner", "folders") } else { name };
-        let mut keys: Vec<(&str, &str, u8)> = if self.session.question().is_some() {
+        let mut keys: Vec<(&str, &str, u8)> = if self.message.is_some() {
+            vec![("Esc", t("schließen", "close"), 0), ("↑↓", t("blättern", "scroll"), 0)]
+        } else if self.session.question().is_some() {
             vec![]
         } else if self.session.reading().is_some() {
             vec![("Esc", t("abbrechen", "stop"), 0)]
@@ -140,6 +201,7 @@ impl View {
                 ("o", t("öffnen", "open"), 7),
                 ("e", t("zeigen", "show"), 7),
                 ("c", t("Pfad kopieren", "copy path"), 8),
+                ("?", t("alle Tasten", "all keys"), 0),
             ];
             let mark = self.rows.get(self.at).and_then(|&id| self.session.mark(id));
             if mark.is_some() {
@@ -158,9 +220,9 @@ impl View {
             keys.iter().map(|k| k.0.chars().count() + k.1.chars().count() + 3).sum::<usize>()
         };
         while width(&keys) > room
-            && let Some(least) = keys.iter().map(|k| k.2).max().filter(|&k| k > 0)
+            && let Some((least, _)) = keys.iter().enumerate().max_by_key(|(_, k)| k.2).filter(|(_, k)| k.2 > 0)
         {
-            keys.retain(|k| k.2 != least);
+            keys.remove(least);
         }
         let mut l = Line::default();
         for (key, what, _) in keys {
@@ -184,30 +246,50 @@ impl View {
             let so_far = files(job.p.files.load(Relaxed) as u64);
             return format!("{} {so_far}", t("Wird neu eingelesen:", "Reading again:")).yellow().into();
         }
-        if !self.note.is_empty() {
-            let (what, path) = self.note.split_once('\n').unwrap_or((&self.note, ""));
-            let note = Text::from_iter([harmless(what), end_of(harmless(path), width)]);
-            return if self.bad { note.red() } else { note.green() };
-        }
-        match (self.session.tree(), self.show) {
-            (None, _) => Text::default(),
-            (_, Show::Dups) => self.info_dups(width).into(),
-            (_, Show::Files) => self.info_files().into(),
-            (_, Show::Folders) => self.info_drive(width),
-        }
+        let Some(tree) = self.session.tree() else { return self.note.clone().green().into() };
+        let first = match self.show {
+            _ if !self.note.is_empty() => harmless(&self.note).green().into(),
+            Show::Dups => self.info_dups(width),
+            Show::Files => self.info_files(),
+            Show::Folders => self.info_drive(width),
+        };
+        Text::from(vec![first, self.about(tree, width)])
     }
 
-    fn info_drive(&self, width: usize) -> Text<'static> {
-        let Some(d) = self.session.drive() else { return Text::default() };
+    /// All about the row the keys are at: in the list there is not always room for it.
+    fn about(&self, tree: &Tree, width: usize) -> Line<'static> {
+        let Some(&id) = self.rows.get(self.at) else { return Line::default() };
+        let mut line = Line::default();
+        let below = self.session.marks_below(id).map(|(text, sum)| (t("Darin: ", "Inside: "), text, sum));
+        let own = self.session.mark(id).map(|m| ("", &*m.text, m.bytes));
+        if let Some((inside, text, sum)) = own.or(below) {
+            line.push_span(format!("{inside}{}, {}  ", harmless(text), bytes(sum)).green());
+        }
+        if tree.node(id).is(CLOUD) {
+            line.push_span(t("Cloud, Löschen gilt überall  ", "Cloud, deleting works everywhere  ").yellow());
+        }
+        let path = harmless(&tree.path_of(id).display().to_string());
+        let room = width.saturating_sub(line.width());
+        line.push_span(end_of(path, room).dim());
+        line
+    }
+
+    fn info_drive(&self, width: usize) -> Line<'static> {
+        let Some(d) = self.session.drive() else { return Line::default() };
         let used = part(d.used(), d.total);
         let text = format!("  {} {} {}", bytes(d.free), t("frei von", "free of"), bytes(d.total));
-        let room = width.saturating_sub(text.chars().count()).min(60);
-        let mut l = Line::from(bar_spans(used, room, full_color(used)));
-        l.push_span(text.dim());
         let lost = self.session.hidden();
-        let hint = t("nicht lesbar, nur mit Administratorrechten", "not readable without administrator rights");
-        let lost = if lost > 0 { format!("{} {hint}", bytes(lost)).yellow() } else { Span::default() };
-        Text::from(vec![l, lost.into()])
+        let (long, short) = (
+            t("nicht lesbar, nur mit Administratorrechten", "not readable without administrator rights"),
+            t("nicht lesbar", "not readable"),
+        );
+        let hint = |what: &str| if lost > 0 { format!("  {} {what}", bytes(lost)) } else { String::new() };
+        let rest = width.saturating_sub(cells(&text));
+        let lost = if cells(&hint(long)) + 20 <= rest { hint(long) } else { hint(short) };
+        let mut l = Line::from(bar_spans(used, rest.saturating_sub(cells(&lost)).min(60), full_color(used)));
+        l.push_span(text.dim());
+        l.push_span(lost.yellow());
+        l
     }
 
     fn info_files(&self) -> Line<'static> {
@@ -267,24 +349,33 @@ impl View {
 
     // ---- lists
 
-    /// The name of an entry: yellow when denied, blue for a folder, with its sign, and in the list of files with the
-    /// folder it lies in.
-    fn entry_line(&self, tree: &Tree, id: u32) -> Line<'static> {
+    /// The name of an entry: yellow when denied, blue for a folder, in front of it what of it can go, and in the list of
+    /// files the folder it lies in. What does not fit into so many cells ends with "…".
+    fn entry_line(&self, tree: &Tree, id: u32, width: usize) -> Line<'static> {
         let n = tree.node(id);
-        let name = entry_name(tree, id);
-        let name = if n.is(DENIED) {
+        let mut line = Line::default();
+        if let Some(mark) = self.session.mark(id) {
+            line.push_span(format!("[{}] ", bytes(mark.bytes)).green());
+        } else if let Some((_, sum)) = self.session.marks_below(id) {
+            line.push_span(format!("[{}] ", bytes(sum)).dim());
+        }
+        let room = width.saturating_sub(line.width());
+        let folder = if self.show == Show::Folders { String::new() } else { folder_of(tree, id) };
+        // the two share the room, and what one of them leaves is for the other
+        let for_folder = if folder.is_empty() { 0 } else { cells(&folder) + 2 };
+        let (name, signs) = entry_name(tree, id);
+        let for_name = room.saturating_sub(for_folder).max(room * 3 / 5);
+        let name = middle_out(name, for_name.saturating_sub(cells(&signs))) + &signs;
+        let left = room.saturating_sub(cells(&name) + 2);
+        line.push_span(if n.is(DENIED) {
             name.yellow()
         } else if n.is_dir() {
             name.blue().bold()
         } else {
             name.into()
-        };
-        let mut line = Line::from(name);
-        if let Some(mark) = self.session.mark(id) {
-            line.push_span(format!("  {} · {}", harmless(&mark.text), bytes(mark.bytes)).green());
-        }
-        if self.show != Show::Folders {
-            line.push_span(format!("  {}", folder_of(tree, id)).dim());
+        });
+        if !folder.is_empty() && left > 1 {
+            line.push_span(format!("  {}", end_of(folder, left)).dim());
         }
         line
     }
@@ -296,15 +387,19 @@ impl View {
             return f.render_widget(text.dim(), area);
         }
         let whole = tree.node(if by_file { tree.root } else { self.dir }).alloc;
-        let wide = area.width >= 76;
-        let bar_width = if wide { 20 } else { 10 };
+        // the names need the room most: first the date and the number of files give way, then the bar
+        let wide = area.width >= 100;
+        let bar_width = [(120, 20), (60, 10)].iter().find(|w| area.width >= w.0).map_or(0, |w| w.1);
+        let widths = [1, if wide && !by_file { 18 } else { 0 }, if wide { 10 } else { 0 }, 9, bar_width, 7];
+        // one cell between two columns
+        let name = (area.width as usize).saturating_sub(widths.iter().sum::<usize>() + widths.len());
         let rows = shown.map(|i| {
             let id = self.rows[i];
             let n = tree.node(id);
             let share = part(n.alloc, whole);
             Row::new([
                 pointer(i == self.at),
-                Cell::from(self.entry_line(tree, id)),
+                Cell::from(self.entry_line(tree, id, name)),
                 right(if n.is_dir() { files(n.files as u64) } else { String::new() }).dim(),
                 right(date(n.mtime)).dim(),
                 right(bytes(n.alloc)),
@@ -313,16 +408,7 @@ impl View {
             ])
             .style(chosen(i == self.at))
         });
-        let widths = [
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(if wide && !by_file { 18 } else { 0 }),
-            Constraint::Length(if area.width >= 100 { 10 } else { 0 }),
-            Constraint::Length(9),
-            Constraint::Length(bar_width as u16),
-            Constraint::Length(7),
-        ];
-        f.render_widget(Table::new(rows, widths), area);
+        f.render_widget(Table::new(rows, columns(&widths, 1, name)), area);
     }
 
     /// Files that are the same stand together, held by a bracket.
@@ -332,6 +418,8 @@ impl View {
             return f.render_widget(if self.session.comparing().is_some() { "…" } else { none }.dim(), area);
         }
         let group = |i: usize| self.group_of.get(i);
+        let widths = [1, 1, 3, 5, 9, if area.width >= 100 { 10 } else { 0 }];
+        let name = (area.width as usize).saturating_sub(widths.iter().sum::<usize>() + widths.len());
         let rows = shown.map(|i| {
             let id = self.rows[i];
             let n = tree.node(id);
@@ -345,7 +433,7 @@ impl View {
             };
             let same = group(i).filter(|_| first).and_then(|&g| self.session.groups()?.get(g));
             let marked = self.marked.contains(&id);
-            let line = self.entry_line(tree, id);
+            let line = self.entry_line(tree, id, name);
             Row::new([
                 pointer(i == self.at),
                 bracket.dim().into(),
@@ -357,16 +445,7 @@ impl View {
             ])
             .style(chosen(i == self.at))
         });
-        let widths = [
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(3),
-            Constraint::Fill(1),
-            Constraint::Length(5),
-            Constraint::Length(9),
-            Constraint::Length(if area.width >= 76 { 10 } else { 0 }),
-        ];
-        f.render_widget(Table::new(rows, widths), area);
+        f.render_widget(Table::new(rows, columns(&widths, 3, name)), area);
     }
 
     fn drive_rows(&self, f: &mut Frame, area: Rect, shown: Range<usize>) {
@@ -397,52 +476,103 @@ impl View {
     }
 }
 
+/// These widths, with that of the name put in at its place.
+fn columns(widths: &[usize], at: usize, name: usize) -> Vec<Constraint> {
+    let mut all = widths.to_vec();
+    all.insert(at, name);
+    all.into_iter().map(|w| Constraint::Length(w as u16)).collect()
+}
+
+/// A window in front of everything, as large as these lines need.
+fn in_front(f: &mut Frame, all: Rect, title: &str, color: Color, lines: Vec<Line<'static>>) {
+    let widest = lines.iter().map(Line::width).max().unwrap_or(0).max(cells(title) + 2).clamp(40, 100);
+    let (width, high) = ((widest as u16 + 4).min(all.width), (lines.len() as u16 + 2).min(all.height));
+    let x = all.x + (all.width - width) / 2;
+    let area = Rect { x, y: all.y + (all.height - high) / 2, width, height: high };
+    let frame = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(color))
+        .padding(Padding::horizontal(1))
+        .title(format!(" {} ", harmless(title)).bold());
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(frame), area);
+}
+
+/// So many cells a line in there has at most.
+fn box_width(all: Rect) -> usize {
+    (all.width as usize).min(100).saturating_sub(4)
+}
+
+fn message(f: &mut Frame, all: Rect, m: &mut Message) {
+    let width = box_width(all);
+    let line = |(kind, text): &(Kind, String)| {
+        let (text, kind) = (harmless(text), *kind);
+        let indent = if kind == Kind::Path { "  " } else { "" };
+        let lines = wrapped(&text, width.saturating_sub(indent.len())).into_iter();
+        lines.map(move |l| {
+            let l = format!("{indent}{l}");
+            Line::from(if kind == Kind::Why { l.yellow() } else { l.into() })
+        })
+    };
+    let lines: Vec<Line> = m.lines.iter().flat_map(line).collect();
+    // the keys at the bottom stay in sight
+    let room = (all.height as usize).saturating_sub(3).max(1);
+    m.top = m.top.min(lines.len().saturating_sub(room));
+    let more = lines.len() > room;
+    let title = if more {
+        let last = (m.top + room).min(lines.len());
+        format!("{}  {}–{last}/{}", m.title, m.top + 1, lines.len())
+    } else {
+        m.title.clone()
+    };
+    let all = Rect { height: all.height.saturating_sub(1), ..all };
+    in_front(f, all, &title, Color::Yellow, lines.into_iter().skip(m.top).take(room).collect());
+}
+
 fn question(f: &mut Frame, all: Rect, tree: &Tree, q: &Question) {
-    let for_good = q.way == Way::ForGood;
-    let mut text = Vec::new();
+    let (for_good, width) = (q.way == Way::ForGood, box_width(all));
+    let mut what = Vec::new();
     for &i in q.ids.iter().take(3) {
-        text.push(Line::from(entry_name(tree, i).bold()));
+        let (name, signs) = entry_name(tree, i);
+        what.push(Line::from((middle_out(name, width.saturating_sub(cells(&signs))) + &signs).bold()));
         let parent = tree.node(i).parent;
         if parent != NONE {
-            text.push(Line::from(end_of(harmless(&tree.path_of(parent).display().to_string()), 66)).dim());
+            what.push(Line::from(end_of(harmless(&tree.path_of(parent).display().to_string()), width)).dim());
         }
     }
     if q.ids.len() > 3 {
-        text.push(format!("… {} {}", t("und weitere:", "and more:"), count(q.ids.len() as u64 - 3)).into());
+        what.push(format!("… {} {}", t("und weitere:", "and more:"), count(q.ids.len() as u64 - 3)).into());
     }
-    text.push(format!("{} · {}", bytes(q.bytes), files(q.files)).into());
-    if let Some((id, why)) = q.stays.first() {
-        let more = if q.stays.len() > 1 { format!("  (+{})", q.stays.len() - 1) } else { String::new() };
-        let stay = t("Bleibt stehen:", "Stays:");
-        text.push(Line::from(format!("{stay} {}. {}{more}", entry_name(tree, *id), harmless(why)).yellow()));
+    let mut text: Vec<Line> = Vec::new();
+    let mut say = |s: String, style: Style| text.extend(wrapped(&s, width).into_iter().map(|l| Line::styled(l, style)));
+    let (warn, bad) = (Style::new().yellow(), Style::new().red());
+    say(format!("{} · {}", bytes(q.bytes), files(q.files)), Style::new());
+    for (id, why) in q.stays.iter().take(3) {
+        say(format!("{} {}. {}", t("Bleibt stehen:", "Stays:"), entry_name(tree, *id).0, harmless(why)), warn);
     }
-    if q.lost > 0 {
-        let none = t("Gruppen, von denen keine Datei übrig bleibt:", "Groups of which no file is left:");
-        text.push(Line::from(format!("{none} {}", q.lost).red().bold()));
+    if q.stays.len() > 3 {
+        say(format!("… {} {}", t("und weitere:", "and more:"), count(q.stays.len() as u64 - 3)), warn);
+    }
+    for (line, serious) in q.warnings() {
+        say(line, if serious { bad.bold() } else { Style::new() });
     }
     if for_good {
-        text.push(t("Das lässt sich nicht rückgängig machen.", "This cannot be undone.").red().into());
+        say(t("Das lässt sich nicht rückgängig machen.", "This cannot be undone.").into(), bad);
     } else {
-        text.push(t("Umschalt+Entf löscht endgültig.", "Shift+Del deletes for good.").dim().into());
+        say(t("Umschalt+Entf löscht endgültig.", "Shift+Del deletes for good.").into(), Style::new().dim());
     }
     text.push(Line::default());
     let yes = if for_good { t("j", "y") } else { "Enter" };
     text.push(vec![yes.cyan(), t(" ja   ", " yes   ").into(), "Esc".cyan(), t(" nein", " no").into()].into());
     let title = if for_good {
-        t(" Endgültig löschen? ", " Delete for good? ")
+        t("Endgültig löschen?", "Delete for good?")
     } else {
-        t(" In den Papierkorb? ", " Into the recycle bin? ")
+        t("In den Papierkorb?", "Into the recycle bin?")
     };
-    let (width, high) = (all.width.min(70), (text.len() as u16 + 4).min(all.height));
-    let x = all.x + (all.width - width) / 2;
-    let area = Rect { x, y: all.y + (all.height - high) / 2, width, height: high };
-    let frame = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().red())
-        .padding(Padding::uniform(1))
-        .title(title.bold());
-    f.render_widget(Clear, area);
-    f.render_widget(Paragraph::new(text).block(frame), area);
+    // in a low window the names give way, never the warnings or the answer
+    what.truncate((all.height as usize).saturating_sub(text.len() + 2));
+    what.extend(text);
+    in_front(f, all, title, Color::Red, what);
 }
 
 #[cfg(test)]
@@ -458,5 +588,17 @@ mod tests {
         assert_eq!([whole(0.0), whole(0.5), whole(1.0), whole(7.0)], ["░░░░", "██░░", "████", "████"]);
         assert_eq!((whole(0.03125), whole(f64::NAN).chars().count()), ("▏░░░".into(), 4));
         assert_eq!((end_of("abc".into(), 3), end_of("abcd".into(), 3)), ("abc".into(), "…cd".into()));
+        assert_eq!(
+            [0, 1, 4, 5, 9].map(|n| middle_out("abcdefghi".into(), n)),
+            ["…", "…", "ab…i", "ab…hi", "abcdefghi"]
+        );
+        // these take two cells each
+        assert_eq!((end_of("写真写真".into(), 6), middle_out("写真写真".into(), 6)), ("…写真".into(), "写…真".into()));
+        assert_eq!(
+            wrapped("ein paar Worte, abcdefghijklm und Schluss", 9),
+            ["ein paar ", "Worte, ", "abcdefghi", "jklm und ", "Schluss"]
+        );
+        assert_eq!(wrapped("写真写真", 3), ["写", "真", "写", "真"]);
+        assert_eq!((wrapped("", 5), wrapped("ab", 0)), (vec![String::new()], vec!["a".into(), "b".into()]));
     }
 }

@@ -137,11 +137,17 @@ pub fn say(r: &Response, role: Role, on: bool, text: impl Fn() -> String) {
 
 /// A line of a menu. True when it was clicked.
 pub fn item(ui: &mut Ui, on: bool, name: &str, key: &str) -> bool {
-    ui.add_enabled(on, egui::Button::new(name).shortcut_text(key)).clicked()
+    let clicked = ui.add_enabled(on, egui::Button::new(name).shortcut_text(key)).clicked();
+    if clicked {
+        // by itself it only closes for the mouse
+        ui.close();
+    }
+    clicked
 }
 
-/// Title, width, whether it stands at the right, what it is ordered by. The first column takes what the others leave.
-pub type Col = (&'static str, f32, bool, Option<By>);
+/// Title, width, whether it stands at the right, what it is ordered by, and what it means where the title does not say
+/// it. The first column takes what the others leave.
+pub type Col = (&'static str, f32, bool, Option<By>, &'static str);
 
 /// A list with a head to sort by. Only the rows in sight are drawn. The list is one stop for the Tab key; which row
 /// the arrow keys are at is told to programs that read the screen aloud.
@@ -157,6 +163,10 @@ pub struct Table<'a> {
     pub at: Option<usize>,
     /// Bring that row into sight.
     pub scroll: bool,
+    /// Open the menu of that row: it was asked for with the keyboard.
+    pub menu: bool,
+    /// A click into it takes the keys here.
+    pub main: bool,
 }
 
 /// What `Table::show` gives back.
@@ -208,14 +218,22 @@ impl Table<'_> {
         let rest = ui.available_rect_before_wrap();
         let list = ui.interact(rest, id, Sense::focusable_noninteractive());
         list.widget_info(|| WidgetInfo::labeled(Role::Grid, true, self.name));
+        // while a menu is open the arrows are for that, afterwards for the list again
+        let lent = id.with("lent to a menu");
+        if !egui::Popup::is_any_open(ui.ctx()) && ui.data_mut(|d| d.remove_temp::<bool>(lent)).is_some() {
+            list.request_focus();
+        }
         if list.has_focus() {
             // the arrows belong to the list instead of leading to the next widget
             let keep = EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false };
             ui.memory_mut(|m| m.set_focus_lock_filter(id, keep));
+            if self.at.is_none() {
+                ui.painter().rect_stroke(rest, 4.0, Stroke::new(1.0, p.accent), StrokeKind::Inside);
+            }
         }
         let mut area = egui::ScrollArea::vertical().id_salt(self.name).auto_shrink([false, false]);
         let key = id.with("scrolled");
-        if let Some(at) = self.at.filter(|_| self.scroll) {
+        if let Some(at) = self.at.filter(|_| self.scroll || self.menu) {
             let now = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
             if let Some(y) = scroll_to(at, high, now, ui.available_height()) {
                 area = area.vertical_scroll_offset(y);
@@ -225,8 +243,16 @@ impl Table<'_> {
             for i in range {
                 let (line, _) = ui.allocate_exact_size(vec2(whole, high), Sense::hover());
                 let r = ui.interact(line, id.with(i), Sense::CLICK);
-                if r.clicked() || r.secondary_clicked() {
+                if self.main && r.clicked() {
                     list.request_focus();
+                }
+                let asked = self.menu && self.at == Some(i);
+                if asked || (self.main && r.secondary_clicked()) {
+                    ui.data_mut(|d| d.insert_temp(lent, true));
+                    ui.memory_mut(|m| m.surrender_focus(id));
+                }
+                if asked {
+                    egui_look::open_context_menu(&r);
                 }
                 row(ui, i, &cells(line.y_range()), &r);
                 if self.at == Some(i) {
@@ -271,6 +297,10 @@ fn head_cell(ui: &Ui, id: Id, c: Rect, col: &Col, order: Option<Order>) -> bool 
         (c.left_center() + vec2(step::S, 0.0), Align2::LEFT_CENTER)
     };
     paint.text(at, side, col.0, FontId::proportional(body(ui) - 1.5), color);
+    if !col.4.is_empty() {
+        r.ctx.accesskit_node_builder(r.id, |node| node.set_description(col.4));
+        r.clone().on_hover_text(col.4);
+    }
     r.clicked()
 }
 

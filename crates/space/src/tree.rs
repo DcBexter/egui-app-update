@@ -3,6 +3,7 @@
 
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf};
@@ -333,6 +334,22 @@ impl Tree {
         paths.iter().map(&mut one).collect()
     }
 
+    /// An entry and all below it.
+    pub fn below(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        let mut stack = vec![id];
+        std::iter::from_fn(move || {
+            let next = stack.pop()?;
+            stack.extend_from_slice(self.kids(next));
+            Some(next)
+        })
+    }
+
+    /// The other names of a file, as far as they were read and are still there.
+    pub fn other_names(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        let next = move |i: u32| Some(self.node(i)).filter(|n| n.is(SHARED)).map(|n| n.kids).filter(|&n| n != id);
+        std::iter::successors(next(id), move |&i| next(i)).filter(|&i| !self.node(i).is(GONE))
+    }
+
     /// All files that can be reached, in no order.
     pub(crate) fn files(&self) -> impl ParallelIterator<Item = u32> + '_ {
         self.nodes.par_iter().enumerate().filter(|(_, n)| n.flags & (DIR | GONE) == 0).map(|(i, _)| i as u32)
@@ -373,10 +390,7 @@ impl Tree {
             }
         }
         for from in counted {
-            let next = |&i: &u32| Some(self.node(i).kids).filter(|&n| n != from);
-            let Some(heir) = std::iter::successors(next(&from), next).find(|&i| !self.node(i).is(GONE)) else {
-                continue;
-            };
+            let Some(heir) = self.other_names(from).next() else { continue };
             let alloc = self.node(from).alloc;
             let n = &mut self.nodes[heir as usize];
             (n.alloc, n.flags) = (alloc, n.flags & !LINK);
@@ -522,41 +536,65 @@ fn ending(name: &[u8]) -> &[u8] {
 
 /// Puts parts one behind the other. `parent` stays as it is.
 pub(crate) fn gather(parts: Vec<Part>) -> Result<Part, TooMany> {
-    let mut nodes = Vec::new();
-    let (mut count, mut bytes) = (0usize, 0usize);
-    let mut starts = Vec::new();
-    for p in &parts {
-        starts.push(bytes);
-        (count, bytes) = (count + p.nodes.len(), bytes + p.names.len());
-    }
+    let sum = |len: fn(&Part) -> usize| parts.iter().map(len).fold(0, usize::saturating_add);
+    let (count, bytes) = (sum(|p| p.nodes.len()), sum(|p| p.names.len()));
     if count >= NONE as usize - 1 || bytes >= NONE as usize {
         return Err(TooMany);
     }
-    let mut names = Vec::with_capacity(bytes);
-    nodes.reserve_exact(count);
-    for (mut p, start) in parts.into_iter().zip(starts) {
-        p.nodes.par_iter_mut().with_min_len(1 << 14).for_each(|n| n.name += start as u32);
-        nodes.append(&mut p.nodes);
+    let (mut nodes, mut names) = (Vec::with_capacity(count), Vec::with_capacity(bytes));
+    // One part after the other, so that no two are in memory twice. The new memory is touched for the first time here,
+    // which takes longer than copying: so all threads do it.
+    for mut p in parts {
+        let start = names.len() as u32;
+        let moved = p.nodes.into_par_iter().with_min_len(1 << 12);
+        nodes.par_extend(moved.map(|n| Node { name: n.name + start, ..n }));
         names.append(&mut p.names);
     }
     Ok(Part { nodes, names })
 }
 
 /// Files with several names: of each only one counts what it takes up. `ids` has for every file that may be one of
-/// these what all its names have in common, and its node.
-pub(crate) fn join_names(nodes: &mut [Node], mut ids: Vec<(u64, u32)>) {
+/// these what all its names have in common, and its node, whose `parent` must be right already.
+///
+/// The one that counts is the nearest to the root, and of several the first by its path. So the sizes of the folders are
+/// the same each time, whichever thread was where when.
+pub(crate) fn join_names(part: &mut Part, root: u32, mut ids: Vec<(u64, u32)>) {
+    let Part { nodes, names: text } = part;
     ids.par_sort_unstable();
-    for names in ids.chunk_by(|a, b| a.0 == b.0).filter(|names| names.len() > 1) {
+    for names in ids.chunk_by_mut(|a, b| a.0 == b.0).filter(|names| names.len() > 1) {
+        names.sort_unstable_by(|a, b| by_place(nodes, text, root, a.1, b.1));
+        // Windows brings the size in a folder up to date only for the name by which a file was opened
+        let alloc = names.iter().map(|&(_, at)| nodes[at as usize].alloc).max().unwrap_or(0);
         for (i, &(_, at)) in names.iter().enumerate() {
             let n = &mut nodes[at as usize];
             n.kids = names[(i + 1) % names.len()].1;
-            n.flags |= SHARED;
-            if i > 0 {
-                n.flags |= LINK;
-                n.alloc = 0;
-            }
+            n.flags = (n.flags & !LINK) | SHARED | if i > 0 { LINK } else { 0 };
+            n.alloc = if i > 0 { 0 } else { alloc };
         }
     }
+}
+
+/// Which of two entries is nearer to the root, or has the first path when both are equally deep.
+fn by_place(nodes: &[Node], text: &[u8], root: u32, a: u32, b: u32) -> Ordering {
+    // a broken file table can hold folders that no root leads to, or that lie in each other
+    let deep = |id: u32| {
+        let up = std::iter::successors(Some(id), |&i| nodes.get(i as usize).map(|n| n.parent));
+        up.take(1 << 16).position(|i| i == root).unwrap_or(usize::MAX)
+    };
+    let (mut x, mut y) = (a, b);
+    match deep(a).cmp(&deep(b)) {
+        Ordering::Equal if deep(a) == usize::MAX => return a.cmp(&b),
+        Ordering::Equal => {}
+        nearer => return nearer,
+    }
+    while nodes[x as usize].parent != nodes[y as usize].parent {
+        (x, y) = (nodes[x as usize].parent, nodes[y as usize].parent);
+    }
+    let name = |id: u32| {
+        let n = &nodes[id as usize];
+        &text[n.name as usize..][..n.name_len as usize]
+    };
+    name(x).cmp(name(y)).then(a.cmp(&b))
 }
 
 /// Makes a tree without a drive, for tests and invented data.
@@ -705,19 +743,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// Three names of one file in `a`, `b` and the root: whatever goes, what is left takes up the space.
+    /// Three names of one file in the root, `a` and `b`, in this order: whatever goes, what is left takes up the space.
     #[test]
     fn the_last_name_of_a_file_keeps_its_space() {
         let make = || {
             let mut b = Builder::new(TOP);
             let dirs = [b.add(0, "a", Kind::Folder, 0), b.add(0, "b", Kind::Folder, 0), 0];
             let names = dirs.map(|d| b.add(d, "eins.bin", Kind::File(100), 0));
-            join_names(&mut b.part.nodes, names.iter().rev().map(|&n| (7, n)).chain([(8, 0)]).collect());
+            join_names(&mut b.part, 0, names.iter().rev().map(|&n| (7, n)).chain([(8, 0)]).collect());
             (b.build(), dirs, names)
         };
         let (t, dirs, names) = make();
         assert_eq!((sums(&t, 0).0, t.node(0).size), (100, 300));
-        assert_eq!(names.map(|n| t.node(n).is(LINK)), [false, true, true]);
+        assert_eq!(names.map(|n| t.node(n).is(LINK)), [true, true, false]);
         for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [0, 2, 1]] {
             let (mut t, ..) = make();
             for (gone, i) in order.into_iter().enumerate() {
@@ -737,7 +775,40 @@ pub(crate) mod tests {
         assert_eq!(sums(&outer, 0).0, 130);
         let first = find(&outer, "a/sub/a");
         outer.remove(&[first]);
-        assert_eq!((sums(&outer, 0).0, outer.node(find(&outer, "a/sub/b/eins.bin")).alloc), (130, 100));
+        assert_eq!((sums(&outer, 0).0, outer.node(find(&outer, "a/sub/eins.bin")).alloc), (130, 100));
+    }
+
+    /// In whatever order the threads found them.
+    #[test]
+    fn the_name_that_counts_is_always_the_same() {
+        let count = |turn: usize| {
+            let mut b = Builder::new(TOP);
+            let mut names = Vec::new();
+            let mut places = ["z", "b/a", "a/z", "a/b/c"];
+            places.rotate_left(turn);
+            for place in places {
+                let dir = place.split('/').fold(0, |at, part| b.add(at, part, Kind::Folder, 0));
+                names.push((7, b.add(dir, "x", Kind::File(100), 0)));
+            }
+            // one that nothing leads to is no place for the space, and folders within each other do not stop it
+            names.push((7, b.add(names[0].1 - 1, "x", Kind::File(100), 0)));
+            let ring = [b.add(0, "ring", Kind::Folder, 0), b.add(0, "ring", Kind::Folder, 0)];
+            (b.part.nodes[ring[0] as usize].parent, b.part.nodes[ring[1] as usize].parent) = (ring[1], ring[0]);
+            b.part.nodes[names[4].1 as usize].parent = ring[0];
+            join_names(&mut b.part, 0, names);
+            let mut t = b.build();
+            // which one counts, and which one once that is gone
+            [(); 4].map(|()| {
+                let at = t.files().find_any(|&i| !t.node(i).is(LINK)).unwrap();
+                let path = t.path_of(at);
+                t.remove(&[at]);
+                path
+            })
+        };
+        let want = ["z/x", "a/z/x", "b/a/x", "a/b/c/x"].map(on_top);
+        for turn in 0..4 {
+            assert_eq!(count(turn), want, "{turn}");
+        }
     }
 
     #[test]

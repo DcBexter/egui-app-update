@@ -34,5 +34,6 @@ for action in view.actions() {
 | `o`, `e`, `c` | öffnen, im Ordner zeigen, Pfad kopieren |
 | `m` | zum Zeichen des Programms |
 | `r`, `g` | neu einlesen, Ordner angeben |
+| `?` | alle Tasten |
 
-Endgültig gelöscht wird erst nach `j` (englisch `y`), die Eingabetaste genügt dafür nicht.
+Endgültig gelöscht wird erst nach `j` (englisch `y`), die Eingabetaste genügt dafür nicht. Bleibt etwas stehen, zeigt ein Kasten zum Blättern jeden Pfad mit dem Grund. In `[ ]` vor dem Namen steht, was davon nach den Zeichen des Programms weg kann. Passt ein Name nicht, fehlt seine Mitte, den ganzen Pfad der Zeile zeigt die Zeile über der Liste.

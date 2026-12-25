@@ -16,9 +16,7 @@ use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    BusTypeNvme, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-};
+use windows_sys::Win32::Storage::FileSystem::{BusTypeNvme, GetDiskFreeSpaceExW, GetVolumeInformationW};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
     DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
@@ -216,51 +214,40 @@ pub fn space(path: &Path) -> Option<(u64, u64)> {
     (ok != 0).then_some((total, free))
 }
 
-/// The kind of a network drive, as `GetDriveTypeW` calls it.
-const NETWORK: u32 = 4;
-
 /// What Windows says about the drive or share with this root, which ends with a backslash.
-fn drive(path: PathBuf, root: &str) -> Option<Drive> {
+fn drive(path: PathBuf, root: &str, local: bool) -> Option<Drive> {
     let (total, free) = space(Path::new(root))?;
     let root = wide(root);
     let (mut label, mut system) = ([0u16; 261], [0u16; 64]);
     // SAFETY: all texts end with 0, all buffers have the lengths given
-    let kind = unsafe {
+    unsafe {
         let none = null_mut();
         GetVolumeInformationW(root.as_ptr(), label.as_mut_ptr(), 261, none, none, none, system.as_mut_ptr(), 64);
-        GetDriveTypeW(root.as_ptr())
-    };
+    }
     let text = |b: &[u16]| String::from_utf16_lossy(b.split(|&c| c == 0).next().unwrap_or_default());
-    (total > 0).then(|| Drive { path, label: text(&label), system: text(&system), total, free, local: kind != NETWORK })
+    (total > 0).then(|| Drive { path, label: text(&label), system: text(&system), total, free, local })
 }
 
-/// The letters in use, one bit for each, and of these either those on the network or the others.
-fn letters(network: bool) -> (u32, Vec<char>) {
-    // SAFETY: takes nothing and returns one bit for each letter
-    let bits = unsafe { GetLogicalDrives() };
-    // SAFETY: the text ends with 0
-    let far = |c: &char| unsafe { GetDriveTypeW(wide(format!("{c}:\\")).as_ptr()) } == NETWORK;
-    let there = (0..26u8).filter(|i| bits >> i & 1 == 1).map(|i| (b'A' + i) as char);
-    (bits, there.filter(|c| far(c) == network).collect())
-}
-
-/// The drives at this computer.
+/// The drives at this computer, without those for discs: nothing on them can be deleted.
 pub fn near_drives() -> Vec<Drive> {
-    letters(false).1.into_iter().map(|c| format!("{c}:\\")).filter_map(|root| drive((&root).into(), &root)).collect()
+    let near = files::drives().into_iter().filter(|d| d.kind != files::Kind::Network);
+    near.filter_map(|d| drive(d.root.clone(), d.root.to_str()?, true)).collect()
 }
 
 /// The drives on the network by their letters, each with the question about it, which can take long.
 pub fn far_drives() -> Vec<(PathBuf, impl FnOnce() -> Option<Drive> + Send + 'static)> {
-    let (bits, there) = letters(true);
-    let mut far: Vec<(char, String)> = there.into_iter().map(|c| (c, format!("{c}:\\"))).collect();
+    let all = files::drives().into_iter().filter_map(|d| Some((letter(&d.root)?, d)));
+    let (far, near): (Vec<_>, Vec<_>) = all.partition(|(_, d)| d.kind == files::Kind::Network);
+    let mut far: Vec<(char, String)> = far.into_iter().map(|(letter, _)| (letter, format!("{letter}:\\"))).collect();
     // Windows keeps the letters of network drives for each logon, and administrator rights are a logon of their own
     if is_admin() {
-        far.extend(saved_shares(bits));
+        let known: Vec<char> = far.iter().map(|d| d.0).chain(near.iter().map(|d| d.0)).collect();
+        far.extend(saved_shares(&known));
         far.sort();
     }
     let ask = |letter: char, path: String| {
         let root = format!("{}\\", path.trim_end_matches('\\'));
-        let mut d = drive(path.into(), &root)?;
+        let mut d = drive(path.into(), &root, false)?;
         if !is_drive(&d.path) {
             // the letter is what people know, but only the path works here
             d.label = format!("{letter}: {}", d.label).trim_end().into();
@@ -271,9 +258,8 @@ pub fn far_drives() -> Vec<(PathBuf, impl FnOnce() -> Option<Drive> + Send + 'st
 }
 
 /// The network drives this person has set up to come back at each logon, without the letters in `known`.
-fn saved_shares(known: u32) -> Vec<(char, String)> {
-    let one = |i: u32| {
-        let letter = (b'A' + i as u8) as char;
+fn saved_shares(known: &[char]) -> Vec<(char, String)> {
+    let one = |letter: char| {
         let mut path = [0u16; 1024];
         let mut len = size_of_val(&path) as u32;
         // SAFETY: the texts end with 0, the buffer has the length given
@@ -291,7 +277,7 @@ fn saved_shares(known: u32) -> Vec<(char, String)> {
         let path = String::from_utf16_lossy(path.split(|&c| c == 0).next()?);
         (r == ERROR_SUCCESS && path.starts_with(r"\\")).then(|| (letter, path.trim_end_matches('\\').to_string()))
     };
-    (0..26).filter(|i| known >> i & 1 == 0).filter_map(one).collect()
+    ('A'..='Z').filter(|letter| !known.contains(letter)).filter_map(one).collect()
 }
 
 #[cfg(test)]
@@ -309,8 +295,8 @@ mod tests {
 
     #[test]
     fn saved_shares_only_for_free_letters() {
-        assert!(saved_shares(u32::MAX).is_empty());
-        assert!(saved_shares(0).iter().all(|(_, p)| p.starts_with(r"\\") && !p.ends_with('\\')));
+        assert!(saved_shares(&('A'..='Z').collect::<Vec<_>>()).is_empty());
+        assert!(saved_shares(&[]).iter().all(|(_, p)| p.starts_with(r"\\") && !p.ends_with('\\')));
     }
 
     #[test]
@@ -341,8 +327,9 @@ mod tests {
         loop {
             let now = BACKUP.lock().unwrap();
             if now.0 == 0 {
-                // switching it off finds nothing to change
-                return assert!(!switch_backup(false));
+                // Where it was off before, switching it off finds nothing to change. Some programs start with it on, as
+                // the tests in the CI do: then it is not ours.
+                return assert!(!now.1 || !switch_backup(false));
             }
             drop(now);
             std::thread::yield_now();

@@ -49,6 +49,12 @@ pub(crate) fn open_folder(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
     open_below(parent, &child_name(name)?, libc::O_RDONLY | libc::O_DIRECTORY)
 }
 
+/// Opens a subfolder, or without a name the folder itself, only to look at what is in it. Only Windows makes a
+/// difference there.
+pub(crate) fn open_to_look(parent: &Handle, name: Option<&OsStr>) -> io::Result<Handle> {
+    name.map_or_else(|| reopen(parent), |name| open_folder(parent, name))
+}
+
 /// Opens `path` relative to `dir`. It stays in `dir`, follows no link and crosses no mount point.
 pub(crate) fn open_below(dir: &Handle, path: &CStr, flags: i32) -> io::Result<Handle> {
     // SAFETY: a plain C struct of numbers, for which zero is valid. It has no public constructor

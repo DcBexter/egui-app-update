@@ -183,7 +183,7 @@ fn join(locals: Vec<Local>, file_table: Option<u64>, path: &Path) -> Result<Tree
     for d in denied.into_iter().map(at).filter(|&d| d != NONE) {
         all.nodes[d as usize].flags |= DENIED;
     }
-    tree::join_names(&mut all.nodes, names);
+    tree::join_names(&mut all, 0, names);
     Ok(Tree::build(all, 0, path.into()))
 }
 
@@ -224,6 +224,29 @@ mod tests {
         assert!((100_000..150_000).contains(&t.node(t.root).alloc) && !t.node(ids[2]).is(LINK));
     }
 
+    /// Read again and again with all threads, each folder has the same size, although each file has a name in every one.
+    #[test]
+    fn folders_have_the_same_size_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        for i in 0..40 {
+            std::fs::create_dir_all(dir.join(format!("{i:02}/tief"))).unwrap();
+        }
+        for file in 0..20 {
+            let first = dir.join(format!("39/tief/{file}"));
+            std::fs::write(&first, vec![1; 9_000]).unwrap();
+            for i in 0..39 {
+                std::fs::hard_link(&first, dir.join(format!("{i:02}/tief/{file}"))).unwrap();
+            }
+        }
+        let read = || {
+            let t = folders(dir, &Default::default()).unwrap();
+            let sizes: Vec<_> = t.kids(t.root).iter().map(|&k| (t.name(k).into_owned(), t.node(k).alloc)).collect();
+            assert!(sizes[0].0 == "00" && sizes[0].1 >= 20 * 9_000 && sizes[1].1 == 0, "{sizes:?}");
+        };
+        (0..10).for_each(|_| read());
+    }
+
     #[test]
     fn only_folders() {
         let not = |path: &str| folders(Path::new(path), &Progress::default()).err().unwrap();
@@ -245,7 +268,13 @@ mod tests {
         };
         rights(&["/deny", "*S-1-1-0:(OI)(CI)(RX)"]);
         let found = crate::scan::scan(dir.path(), false, &Default::default());
+        // cleaning up at the same time is not to profit from that: what is locked stays
+        let _on = sys::Backup::new();
+        let place = files::Place::open_if(dir.path(), &|_| true).unwrap();
+        let gone = files::remove(&place, &|_| true, files::Way::ForGood, &Default::default());
         rights(&["/remove:d", "*S-1-1-0"]);
+        assert_eq!(gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>(), [files::Why::Denied]);
+        assert!(locked.join("tief/x").exists());
         let t = found.unwrap().tree;
         let zu = t.node(t.find(&[t.path.join("zu")])[0].unwrap());
         assert_eq!((zu.files, zu.is(DENIED)), if sys::is_admin() { (1, false) } else { (0, true) });

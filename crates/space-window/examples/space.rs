@@ -30,11 +30,12 @@ fn home() -> PathBuf {
 }
 
 /// Puts so many files into a folder, the larger the earlier.
-fn fill(b: &mut Builder, folder: u32, name: &str, ending: &str, many: u32, largest: u64) {
-    for i in 0..many {
+fn fill(b: &mut Builder, folder: u32, name: &str, ending: &str, many: u32, largest: u64) -> Vec<u32> {
+    let one = |i: u32| {
         let size = largest * 10 / (10 + i as u64 * 3) + (i as u64 * 7919) % 4096;
-        b.add(folder, &format!("{name}{}.{ending}", 1000 + i * 7), Kind::File(size), NOW - (i * 37 % 900) * DAY);
-    }
+        b.add(folder, &format!("{name}{}.{ending}", 1000 + i * 7), Kind::File(size), NOW - (i * 37 % 900) * DAY)
+    };
+    (0..many).map(one).collect()
 }
 
 /// The folders made so far, by their paths.
@@ -84,8 +85,9 @@ fn invented() -> Tree {
     b.flag(bilder, CLOUD);
     for (name, many) in [("2024 Norwegen", 420), ("2025 Garten", 260), ("2026 Hochzeit", 610)] {
         let f = mine(&mut b, &format!("{pictures}/{name}"));
-        fill(&mut b, f, "IMG_", "jpg", many, 14 * MB);
-        fill(&mut b, f, "IMG_", "cr3", many / 4, 41 * MB);
+        let mut ids = fill(&mut b, f, "IMG_", "jpg", many, 14 * MB);
+        ids.extend(fill(&mut b, f, "IMG_", "cr3", many / 4, 41 * MB));
+        ids.into_iter().chain([f]).for_each(|id| b.flag(id, CLOUD));
     }
     let downloads = mine(&mut b, "Downloads");
     for (name, size) in [
@@ -201,6 +203,7 @@ impl Example {
                 let paths = [
                     home().join("Videos").join("Sommer 2026"),
                     home().join("Downloads"),
+                    home().join(if cfg!(windows) { "Pictures" } else { "Bilder" }),
                     PathBuf::from(top()).join(if cfg!(windows) { "Windows" } else { "usr" }),
                 ];
                 let ids = paths.into_iter().filter_map(|p| find(&self.view, p)).collect();

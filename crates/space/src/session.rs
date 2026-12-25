@@ -3,7 +3,7 @@
 
 use crate::scan::{self, Drive, Found};
 use crate::text::{bytes, count, t};
-use crate::tree::{GONE, Tree};
+use crate::tree::{CLOUD, GONE, JUNCTION, Tree};
 use crate::{dups, sys};
 use files::Way;
 use std::collections::HashMap;
@@ -93,8 +93,35 @@ pub struct Question {
     pub stays: Vec<(u32, String)>,
     pub files: u64,
     pub bytes: u64,
+    /// So much of `bytes` will still be taken up: these files have another name somewhere else.
+    pub kept: u64,
+    /// So many files and folders a cloud keeps. They go there as well, and from every other device.
+    pub cloud: u64,
     /// So many groups of duplicates of which no file would be left.
     pub lost: usize,
+}
+
+impl Question {
+    /// There is something in it that the person has to read, even when the recycle bin usually goes without asking.
+    pub fn is_serious(&self) -> bool {
+        !self.stays.is_empty() || self.lost > 0 || self.cloud > 0
+    }
+
+    /// What the person should know before saying yes, one line each, and whether it is about losing something.
+    pub fn warnings(&self) -> Vec<(String, bool)> {
+        let cloud = t(
+            "Verschwindet auch in der Cloud und auf anderen Geräten:",
+            "Also goes from the cloud and from other devices:",
+        );
+        let lost = t("Gruppen, von denen keine Datei übrig bleibt:", "Groups of which no file is left:");
+        let kept = t("Bleibt belegt, die Dateien stehen noch woanders:", "Stays in use, the files are elsewhere too:");
+        let all = [
+            (self.cloud > 0, cloud, count(self.cloud), true),
+            (self.lost > 0, lost, count(self.lost as u64), true),
+            (self.kept > 0, kept, bytes(self.kept), false),
+        ];
+        all.into_iter().filter(|w| w.0).map(|(_, what, much, bad)| (format!("{what} {much}"), bad)).collect()
+    }
 }
 
 /// What deleting came to.
@@ -120,6 +147,8 @@ pub enum News {
     /// [`Session::question`] waits for an answer. An empty list of `ids` only wants to be read.
     Asked,
     Deleted(Report),
+    /// This is what [`Session::go_to`] was to find.
+    Found(u32),
 }
 
 /// A question on its way: the thread looks up what must stay.
@@ -164,6 +193,10 @@ pub struct Session {
     marks: Vec<Mark>,
     /// The entries they are at, and their places in `marks`.
     marked: HashMap<u32, usize>,
+    /// The folders above them: what they say together, and the place of the first of them.
+    above: HashMap<u32, (u64, usize)>,
+    /// What `go_to` waits for.
+    wanted: Option<PathBuf>,
     invented: Option<Found>,
     news: Vec<News>,
     stays: Stays,
@@ -197,6 +230,8 @@ impl Session {
             since: None,
             marks: Vec::new(),
             marked: HashMap::new(),
+            above: HashMap::new(),
+            wanted: None,
             invented: None,
             news: Vec::new(),
             stays,
@@ -318,6 +353,53 @@ impl Session {
         }
     }
 
+    /// Finds this folder or file, which `News::Found` brings. When it is not in the tree, only the folder it must be in is
+    /// read again. What lies somewhere else is read instead of the tree.
+    pub fn go_to(&mut self, path: &Path) {
+        if self.deleting.is_some() {
+            return;
+        }
+        self.wanted = Some(path.into());
+        if self.reading().is_some_and(|(job, all)| all && path.starts_with(&job.path)) || self.has_wanted() {
+            return;
+        }
+        let way: Vec<PathBuf> = path.ancestors().skip(1).map(PathBuf::from).collect();
+        let tree = self.tree.as_ref().filter(|_| self.invented.is_none());
+        let nearest = tree.and_then(|t| {
+            // what a link leads to is not in the tree
+            t.find(&way).into_iter().flatten().next().filter(|&id| t.node(id).is_dir() && !t.node(id).is(JUNCTION))
+        });
+        match nearest {
+            Some(id) => self.read_again(id),
+            None => self.read(if path.is_file() { path.parent().unwrap_or(path) } else { path }),
+        }
+        // reading forgets what was wanted before
+        self.wanted = Some(path.into());
+        if self.job.is_none() {
+            self.end_wanted();
+        }
+    }
+
+    /// True when it is in the tree. Then it is told.
+    fn has_wanted(&mut self) -> bool {
+        let find = |path: &PathBuf| self.tree.as_ref()?.find(std::slice::from_ref(path))[0];
+        let Some(id) = self.wanted.as_ref().and_then(find) else { return false };
+        self.wanted = None;
+        self.news.push(News::Found(id));
+        true
+    }
+
+    /// Everything that could have it was read again.
+    fn end_wanted(&mut self) {
+        if self.has_wanted() || self.job.is_some() {
+            return;
+        }
+        if let Some(path) = self.wanted.take() {
+            let title = format!("{} {}", path.display(), t("lässt sich nicht zeigen", "cannot be shown"));
+            self.news.push(News::Failed(title, crate::text::reason(&ErrorKind::NotFound.into())));
+        }
+    }
+
     fn next(&mut self) {
         let Some(tree) = self.tree.as_ref().filter(|_| self.job.is_none()) else { return };
         while let Some(id) = self.again.pop() {
@@ -331,6 +413,7 @@ impl Session {
     /// Ends the reading that is going on. The tree stays as it was.
     pub fn stop(&mut self) {
         self.again.clear();
+        self.wanted = None;
         if let Some((job, _)) = self.job.take() {
             job.p.stop.store(true, Relaxed);
         }
@@ -351,6 +434,7 @@ impl Session {
         (self.tree, self.groups, self.question, self.asking) = (None, None, None, None);
         self.changes.clear();
         self.marked.clear();
+        self.above.clear();
     }
 
     fn found(&mut self, found: Found, took: Duration) {
@@ -360,6 +444,7 @@ impl Session {
         self.find_marks();
         self.load_drives();
         self.news.push(News::Read);
+        self.end_wanted();
     }
 
     // ---- duplicates
@@ -396,13 +481,30 @@ impl Session {
 
     fn find_marks(&mut self) {
         self.marked.clear();
+        self.above.clear();
         let Some(tree) = self.tree.as_ref().filter(|_| !self.marks.is_empty()) else { return };
         let paths: Vec<PathBuf> = self.marks.iter().map(|m| m.path.clone()).collect();
         self.marked = tree.find(&paths).into_iter().enumerate().filter_map(|(i, id)| Some((id?, i))).collect();
+        for (&id, &i) in &self.marked {
+            // what lies in a folder with a sign is part of what that says
+            if tree.up(id).skip(1).any(|a| self.marked.contains_key(&a)) {
+                continue;
+            }
+            for a in tree.up(id).skip(1) {
+                let (sum, first) = self.above.entry(a).or_insert((0, i));
+                (*sum, *first) = (sum.saturating_add(self.marks[i].bytes), i.min(*first));
+            }
+        }
     }
 
     pub fn mark(&self, id: u32) -> Option<&Mark> {
         self.marked.get(&id).map(|&i| &self.marks[i])
+    }
+
+    /// The signs somewhere below a folder that has none of its own: what they say, and their bytes together. For a view
+    /// that shows the folder without what is in it.
+    pub fn marks_below(&self, id: u32) -> Option<(&str, u64)> {
+        self.above.get(&id).filter(|_| !self.marked.contains_key(&id)).map(|&(sum, i)| (&*self.marks[i].text, sum))
     }
 
     // ---- deleting
@@ -472,16 +574,21 @@ impl Session {
                 report.problems.push((o.why.unwrap_or_default(), o.path));
             }
         }
-        let freed = gone.iter().map(|&i| tree.node(i).alloc).fold(0, u64::saturating_add);
+        let whole = tree.node(tree.root).alloc;
+        let all = gone.contains(&tree.root);
+        if !all {
+            tree.remove(&gone);
+        }
         if !gone.is_empty() {
+            // not what the entries took up: a file that has another name somewhere else still takes it up
+            let freed = if all { whole } else { whole - tree.node(tree.root).alloc };
             report.done = freed_note(gone.len() as u64, freed, deleting.way);
         }
-        if gone.contains(&tree.root) {
+        if all {
             // nothing is left to show
             self.again.clear();
             self.close();
         } else {
-            tree.remove(&gone);
             self.changed();
         }
         self.news.push(News::Deleted(report));
@@ -548,6 +655,7 @@ impl Session {
             }
             (Err(_), Some(_)) if self.quiet => {}
             (Err(e), _) => {
+                self.wanted = None;
                 let title = format!("{} {}", job.path.display(), t("lässt sich nicht lesen", "cannot be read"));
                 self.news.push(News::Failed(title, e));
             }
@@ -567,6 +675,7 @@ impl Session {
             return;
         }
         self.since = None;
+        let read = self.changes.iter().any(|c| !matches!(c, Change::Deleted(_)));
         for change in std::mem::take(&mut self.changes) {
             match change {
                 Change::Deleted(outcomes) => self.apply_deleted(outcomes),
@@ -583,6 +692,9 @@ impl Session {
                 }
             }
         }
+        if read {
+            self.end_wanted();
+        }
     }
 }
 
@@ -595,8 +707,9 @@ impl Drop for Session {
 }
 
 fn question(tree: &Tree, ids: Vec<u32>, way: Way, stays: &Stays, groups: &[dups::Group]) -> Question {
+    let ids = Session::outermost(tree, ids);
     let mut why = stays(tree, &ids).into_iter();
-    let mut q = Question { way, ids: Vec::new(), stays: Vec::new(), files: 0, bytes: 0, lost: 0 };
+    let mut q = Question { way, ids: Vec::new(), stays: Vec::new(), files: 0, bytes: 0, kept: 0, cloud: 0, lost: 0 };
     for id in ids {
         // an answer that is missing is no permission
         match why.next() {
@@ -613,6 +726,14 @@ fn question(tree: &Tree, ids: Vec<u32>, way: Way, stays: &Stays, groups: &[dups:
     }
     let going: std::collections::HashSet<u32> = q.ids.iter().copied().collect();
     let goes = |&i: &u32| tree.up(i).any(|a| going.contains(&a));
+    for i in q.ids.iter().flat_map(|&id| tree.below(id)) {
+        let n = tree.node(i);
+        // a folder that is only in the cloud was not entered: what is in it nobody knows
+        q.cloud += (n.is(CLOUD) && tree.kids(i).is_empty()) as u64;
+        if n.alloc > 0 && !n.is_dir() && tree.other_names(i).any(|other| !goes(&other)) {
+            q.kept = q.kept.saturating_add(n.alloc);
+        }
+    }
     q.lost = groups.iter().filter(|g| g.ids.iter().all(goes)).count();
     q
 }
@@ -633,6 +754,7 @@ fn freed_note(n: u64, freed: u64, way: Way) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree;
     use crate::tree::tests::{TOP, on_top, sample};
 
     /// Lets everything through that is not called so.
@@ -761,6 +883,104 @@ mod tests {
         s.deleted(vec![Outcome { path: dir.join("a"), left: Left::Nothing, why: None }]);
         settle(&mut s);
         assert_eq!(s.groups().unwrap().len(), 1);
+    }
+
+    /// The program knows of something that came after reading. Only the folder it is in is read again.
+    #[test]
+    fn going_to_what_is_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        for name in ["a/tief/x", "b/x"] {
+            write(dir.join(name), 9_000);
+        }
+        let mut s = session("");
+        s.go_to(&dir.join("a"));
+        let name = |s: &Session, news: &[News]| {
+            let tree = s.tree().unwrap();
+            news.iter().find_map(|n| if let News::Found(id) = n { Some(tree.path_of(*id)) } else { None })
+        };
+        let news = settle(&mut s);
+        assert_eq!((name(&s, &news), &s.tree().unwrap().path), (Some(dir.join("a")), &dir.join("a")));
+        s.read(&dir);
+        // while it is being read there is nothing more to read
+        s.go_to(&dir.join("b/x"));
+        let news = settle(&mut s);
+        assert_eq!((name(&s, &news), &s.tree().unwrap().path), (Some(dir.join("b/x")), &dir));
+
+        write(dir.join("a/tief/neu/y"), 9_000);
+        write(dir.join("b/auch"), 9_000);
+        s.go_to(&dir.join("a/tief/neu/y"));
+        assert!(!s.reading().unwrap().1);
+        let news = settle(&mut s);
+        assert_eq!((name(&s, &news), &s.tree().unwrap().path), (Some(dir.join("a/tief/neu/y")), &dir));
+        assert_eq!(s.tree().unwrap().node(0).files, 3, "the rest was not read again");
+        // what is not there at all is said, and the tree stays
+        s.go_to(&dir.join("a/tief/fehlt"));
+        let news = settle(&mut s);
+        assert!(news.iter().any(|n| matches!(n, News::Failed(what, _) if what.contains("fehlt"))));
+        assert_eq!((name(&s, &news), &s.tree().unwrap().path), (None, &dir));
+    }
+
+    /// Two names of one file in different folders: deleting one frees nothing.
+    #[test]
+    fn a_file_with_another_name_elsewhere_stays_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        for name in ["a/eins", "b/allein"] {
+            write(dir.join(name), 90_000);
+        }
+        std::fs::hard_link(dir.join("a/eins"), dir.join("b/zwei")).unwrap();
+        let mut s = session("");
+        s.read(&dir);
+        settle(&mut s);
+        let ids = s.tree().unwrap().find(&[dir.join("a"), dir.join("b")]);
+        let [a, b] = [ids[0].unwrap(), ids[1].unwrap()];
+        let one = s.tree().unwrap().node(a).alloc;
+        for (ids, kept) in [(vec![b], 0), (vec![a, b], 0), (vec![a], one)] {
+            s.ask(ids, Way::ForGood);
+            settle(&mut s);
+            let q = s.question().unwrap();
+            assert_eq!((q.kept, q.warnings().len()), (kept, (kept > 0) as usize));
+        }
+        s.answer(true);
+        s.deleted(vec![Outcome { path: dir.join("a"), left: Left::Nothing, why: None }]);
+        let news = settle(&mut s);
+        assert!(news.iter().any(|n| matches!(n, News::Deleted(r) if r.done == "0 B gelöscht.")), "{news:?}");
+        assert_eq!(s.tree().unwrap().node(0).alloc, 2 * one);
+    }
+
+    /// Deleting them here deletes them everywhere, so that is counted wherever they lie.
+    #[test]
+    fn files_of_a_cloud_are_counted() {
+        let mut b = tree::Builder::new(TOP);
+        let cloud = b.add(0, "OneDrive", tree::Kind::Folder, 0);
+        let far = b.add(cloud, "nur dort", tree::Kind::Folder, 0);
+        let film = b.add(cloud, "Hochzeit.mp4", tree::Kind::File(9), 0);
+        b.add(cloud, "gewöhnlich", tree::Kind::File(9), 0);
+        [cloud, far, film].into_iter().for_each(|id| b.flag(id, CLOUD));
+        let mut s = session("");
+        s.invent(Vec::new(), b.build(), Duration::ZERO);
+        s.read(Path::new(TOP));
+        for (ids, cloud) in [(vec![film], 1), (vec![0, film], 2)] {
+            s.ask(ids, Way::Bin);
+            settle(&mut s);
+            let q = s.question().unwrap();
+            assert_eq!((q.cloud, q.is_serious(), q.ids.len()), (cloud, true, 1));
+        }
+    }
+
+    #[test]
+    fn folders_know_of_the_signs_below_them() {
+        let mark = |path: &str, bytes| Mark { path: on_top(path), text: format!("weg: {path}"), bytes, id: 0 };
+        let mut s = session("");
+        s.invent(Vec::new(), sample(), Duration::ZERO);
+        s.set_marks(vec![mark("a/sub/y.txt", 5), mark("a/sub", 7), mark("b.bin", 20)]);
+        s.read(Path::new(TOP));
+        // what lies in the marked folder does not count twice
+        assert_eq!(
+            [0, 1, 4, 2].map(|i| s.marks_below(i)),
+            [Some(("weg: a/sub", 27)), Some(("weg: a/sub", 7)), None, None]
+        );
     }
 
     /// The program did something by itself, perhaps in another of its pages.

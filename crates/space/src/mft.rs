@@ -538,8 +538,6 @@ fn join(mut pieces: Vec<Piece>, records: usize, path: String) -> Result<Tree, St
     }
     names.sort_unstable();
     names.dedup();
-    // the first name always comes before the others
-    tree::join_names(&mut all.nodes, names);
     let dirs: Vec<bool> = all.nodes.par_iter().map(|n| n.is_dir()).collect();
     all.nodes.par_iter_mut().for_each(|n| {
         let p = at(n.parent as u64);
@@ -549,10 +547,12 @@ fn join(mut pieces: Vec<Piece>, records: usize, path: String) -> Result<Tree, St
             (n.size, n.alloc) = (0, 0);
         }
     });
-    match at(ROOT) {
-        NONE => Err("no root folder in the table".into()),
-        root => Ok(Tree::build(all, root, path.into())),
+    let root = at(ROOT);
+    if root == NONE {
+        return Err("no root folder in the table".into());
     }
+    tree::join_names(&mut all, root, names);
+    Ok(Tree::build(all, root, path.into()))
 }
 
 /// Adds to a file what stands in a further record. True when that made a new node: a further name of the file.

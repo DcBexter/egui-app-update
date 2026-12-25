@@ -61,10 +61,6 @@ pub(crate) type File = OwnedHandle;
 
 const LIST: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
-/// Folders to be listed. The second only counts for a program that has switched on the right for backups, which nothing
-/// here does: then it sees locked folders as well.
-const LISTED: u32 = FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT;
-
 /// The volume a listing is on, as far as its files have numbers that tell them apart.
 #[derive(Default)]
 pub(crate) enum Volume {
@@ -149,12 +145,20 @@ fn open_at(path: &Path, access: u32) -> io::Result<Handle> {
 
 /// Opens the folder once more, for listing: every handle has its own position in the listing.
 pub(crate) fn reopen(folder: &Handle) -> io::Result<Handle> {
-    open_wide(folder, &[], LIST, LISTED)
+    open_wide(folder, &[], LIST, FILE_DIRECTORY_FILE)
 }
 
 /// Opens a subfolder for listing. If a link took its place, the link itself is opened, which holds nothing.
 pub(crate) fn open_folder(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
-    open_child(parent, name, LIST, LISTED)
+    open_child(parent, name, LIST, FILE_DIRECTORY_FILE)
+}
+
+/// Opens a subfolder, or without a name the folder itself, only to look at what is in it: locked ones as well, when
+/// the program has switched on the right for backups. The two above never do that, whatever is switched on: what the
+/// person may not even see must not be removed.
+pub(crate) fn open_to_look(parent: &Handle, name: Option<&OsStr>) -> io::Result<Handle> {
+    let options = FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT;
+    name.map_or_else(|| open_wide(parent, &[], LIST, options), |name| open_child(parent, name, LIST, options))
 }
 
 /// Opens `name` inside `parent`. Names with a separator or a colon (streams) and `.` or `..` are refused.
