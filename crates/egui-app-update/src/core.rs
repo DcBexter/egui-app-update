@@ -420,6 +420,8 @@ fn alone(exe: &Path) -> io::Result<std::fs::File> {
 }
 
 /// See above. Linux can lock the folder itself; where the disk knows no locks it goes on without one.
+// ponytail: another program in the same folder cannot install in these seconds. A lock file for each program could, but it
+// has to be taken away safely and must not be in the way after a crash.
 #[cfg(unix)]
 fn alone(exe: &Path) -> io::Result<std::fs::File> {
     let folder = std::fs::File::open(exe.parent().unwrap_or(exe))?;

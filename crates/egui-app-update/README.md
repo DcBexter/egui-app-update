@@ -5,6 +5,7 @@ Updates, Zurückrollen und Über-Fenster für Programme mit egui, für alle Prog
 - **Suchen:** beim Start höchstens alle sechs Stunden und von Hand, mit den Neuerungen aller übersprungenen Versionen. Findet die Suche beim Start etwas Neues, geht das Fenster einmal je Version von selbst auf.
 - **Installieren:** Datei aus dem GitHub-Release laden, SHA-256 vergleichen, Programmdatei austauschen oder deb/rpm installieren, neu starten
 - **Zurück:** Startet die neue Version nicht, kommt die vorige von selbst wieder. Jede frühere lässt sich im Fenster „Andere Version installieren“ wählen.
+- **Stromausfall mitten im Austausch:** Trifft er genau den Moment zwischen den beiden Umbenennungen, liegt das bisherige Programm als `….alt` daneben und die neue Version als `….neu`. Ohne die Endung `.alt` startet es wieder.
 - **Was ist neu:** die Neuerungen aller Versionen in einem großen Fenster, mit Link zu den Releases auf GitHub
 - **Über-Fenster:** Logo, Version, Links, Lizenz und der Schalter für die Suche beim Start
 
