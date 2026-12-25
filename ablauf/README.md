@@ -15,6 +15,23 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 
 Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. Programme nennen den vollen Commit und dahinter die Version: `uses: DcBexter/rust-bausteine/ablauf/pruefen@<Commit> # v0.2.0`. So findet Renovate die nächste.
 
+## Linux
+
+**Übersetzt** wird in AlmaLinux 9 ([`bauen/Dockerfile`](bauen/Dockerfile)). Dessen glibc 2.34 ist die Mindestversion, die Pakete laufen also ab RHEL 9, Debian 12 und Ubuntu 22.04. Braucht ein Programm beim Bauen mehr als C, C++, CMake und Make, kommt es in dieses Abbild.
+
+**Probiert** werden die Pakete auf Ubuntu 22.04, Debian 12, AlmaLinux 9 und 10 und den neuesten Fedora und openSUSE, überall mit Fenster.
+
+**Eigenes Paket fürs Terminal:** Mit `terminal: platzwart-cli` entstehen die drei Linux-Dateien ein zweites Mal, mit `-cli-` im Namen. Darin sind nur das Programm fürs Terminal, der kurze Befehl `platzwart` als Link darauf und die Lizenzen. Fenster-Bibliotheken braucht dieses Paket nicht, es passt also auf Server. Der Name ist immer `<programm>-cli`, daran erkennt die Update-Funktion, welches der beiden Pakete sie laden muss. Das Programm muss `--help` kennen und dabei mit 0 enden, denn so prüft die Probe, ob es startet.
+
+Das große Paket enthält das Programm fürs Terminal auch, deshalb geht nur eines von beiden:
+
+| Installiert ist | Dazu kommt | Was geschieht |
+| --- | --- | --- |
+| das kleine | das große | Es tritt an die Stelle des kleinen. Nur `rpm -i` lehnt ab, dort hilft `rpm -U`. |
+| das große | das kleine | `apt` fragt und entfernt dann das große. `dpkg`, `rpm`, `dnf` und `zypper` lehnen ab, bis das große weg ist. |
+
+Beide Richtungen spielt die Probe durch. Die CI von hier baut dafür bei jeder Änderung ein kleines Programm ([`test_linux.sh`](test_linux.sh)), so prüft sie auch neue Fassungen des Abbilds, die Renovate bringt.
+
 ## Nummer und Neuerungen
 
 Kein PR trägt eine Nummer ein, so nehmen sich zwei keine weg. Änderungen sammeln sich auf `main`, bis jemand das Release startet: `gh workflow run release.yml -f veroeffentlichen=true`. Dann zählt der Ablauf vom letzten Tag weiter: `feat:` erhöht die mittlere Zahl, `fix:` und `perf:` die letzte, `!` vor dem Doppelpunkt die erste (vor 1.0 die mittlere). Es gilt die größte Änderung, andere Titel zählen nicht.
@@ -96,7 +113,9 @@ Dafür ruft `rust-pakete.yml` diese Dateien auf, wenn es sie gibt:
 | --- | --- | --- |
 | `packaging/pakete.sh Windows` oder `Linux` | nach dem Bauen | weitere Dateien für das Release nach `dist` legen |
 | `packaging/pruefen.ps1 installiert <Ordner>` und `entfernt <Ordner>` | nach dem Installieren und nach dem Entfernen des Setups | Plugins, Dateitypen, PATH |
-| `packaging/pruefen.sh installiert` und `entfernt` | dasselbe unter Linux, als root im Container | zweites Programm im Paket |
+| `packaging/pruefen.sh installiert` und `entfernt` | dasselbe unter Linux, als root im Container. Mit `terminal` für beide Pakete (`$TEIL` ist `gross`, `klein` oder `wechsel`) und als `gewechselt`, nachdem das große das kleine abgelöst hat | zweites Programm im Paket |
+| `packaging/entfernen.sh entfernen` | im Linux-Paket, als root, bevor das Programm verschwindet. Nicht beim Aktualisieren und nicht, wenn das große Paket das kleine ablöst (`dpkg -i`, `rpm -U`, `dnf`, `zypper`). `apt` entfernt beim Wechsel das andere zuerst, dann läuft es | Zeitpläne herausnehmen |
+| `packaging/entfernen.sh vollstaendig` | nur Debian und Ubuntu, bei `apt purge`, danach | Daten in `/var/lib`. Unter RPM gibt es das nicht, dort bleiben sie |
 
 Eigene Schriften und Symbole: Ihre Lizenz liegt als `<Name>-LICENSE.txt` in `packaging` oder `assets` des Programms und kommt von selbst in `LIZENZEN.txt`.
 

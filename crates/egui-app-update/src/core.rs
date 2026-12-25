@@ -46,28 +46,57 @@ impl Progress {
 enum Kind {
     /// a file of the person, which the program replaces itself
     Own,
-    Deb,
-    Rpm,
+    /// a package of the system; `small` is the one for the terminal, `<program>-cli`, which needs no window libraries
+    Deb {
+        small: bool,
+    },
+    Rpm {
+        small: bool,
+    },
+}
+
+/// The package for the terminal is called like the program in it. A program for the terminal has that name in `packaged`,
+/// one with windows has the name without the ending.
+fn small_package(program: &Program) -> String {
+    let name = program.packaged.rsplit('/').next().unwrap_or_default();
+    format!("{}-cli", name.strip_suffix("-cli").unwrap_or(name))
+}
+
+/// `My-Tool-Linux-amd64.deb` becomes `My-Tool-cli-Linux-amd64.deb`, as `ablauf/linux.sh` names it.
+fn small_file(name: &str) -> String {
+    name.rsplit_once("-Linux").map_or_else(|| name.into(), |(start, end)| format!("{start}-cli-Linux{end}"))
+}
+
+/// `dpkg-query -S` answers "package: path", with ":amd64" behind the package where several architectures are possible.
+fn dpkg_names(answer: &[u8], package: &str) -> bool {
+    answer.strip_prefix(package.as_bytes()).is_some_and(|rest| rest.starts_with(b":"))
 }
 
 impl Kind {
     fn of(program: &Program, exe: &Path) -> Kind {
-        if cfg!(windows) || exe != Path::new(program.packaged) {
+        let small = small_package(program);
+        let packaged = Path::new(program.packaged);
+        if cfg!(windows) || exe != packaged && exe != packaged.with_file_name(&small) {
             return Kind::Own;
         }
         // Debian can have `rpm` too, but there it knows of no package
-        match Command::new("rpm").arg("-qf").arg(exe).output() {
-            Ok(output) if output.status.success() => Kind::Rpm,
-            _ => Kind::Deb,
+        match Command::new("rpm").args(["-qf", "--queryformat", "%{NAME}"]).arg(exe).output() {
+            Ok(output) if output.status.success() => Kind::Rpm { small: output.stdout == small.as_bytes() },
+            _ => {
+                let owner = Command::new("dpkg-query").arg("-S").arg(exe).output();
+                Kind::Deb { small: owner.is_ok_and(|output| dpkg_names(&output.stdout, &small)) }
+            }
         }
     }
 
-    fn file_name(self, program: &Program) -> &'static str {
+    fn file_name(self, program: &Program) -> String {
         match self {
-            Kind::Own if cfg!(windows) => program.exe,
-            Kind::Own => program.tar_gz,
-            Kind::Deb => program.deb,
-            Kind::Rpm => program.rpm,
+            Kind::Own if cfg!(windows) => program.exe.into(),
+            Kind::Own => program.tar_gz.into(),
+            Kind::Deb { small: false } => program.deb.into(),
+            Kind::Deb { small: true } => small_file(program.deb),
+            Kind::Rpm { small: false } => program.rpm.into(),
+            Kind::Rpm { small: true } => small_file(program.rpm),
         }
     }
 }
@@ -218,6 +247,17 @@ fn notes(body: &str, version: &str, heading: &str) -> String {
     found.join("\n").trim().to_string()
 }
 
+/// The archive for Linux. Where only the program for the terminal is swapped, the small one is enough, if the release has
+/// it. In that one lies what `ablauf/linux.sh` puts there: `bin/<program>-cli` and a link. A lost companion counts as one
+/// beside it: it comes back before the swap and is then swapped too.
+fn archive<'a>(program: &Program, exe: &Path, release: &'a Value) -> Option<&'a Value> {
+    let alone = program.in_archive == format!("bin/{}", small_package(program))
+        && companions_beside(program, exe).is_empty()
+        && lost_companions(program, exe).next().is_none();
+    let small = if alone { asset(release, &small_file(program.tar_gz)) } else { None };
+    small.or_else(|| asset(release, program.tar_gz))
+}
+
 /// The version a release stands for; None when it has no file `name`.
 fn parse_release(release: &Value, name: &str) -> Option<Release> {
     asset(release, name)?;
@@ -228,11 +268,11 @@ fn parse_release(release: &Value, name: &str) -> Option<Release> {
 /// All versions for this system, the newest first.
 pub fn all_versions(program: &Program) -> Result<Vec<Release>, String> {
     let (name, oldest) = match (program.special)() {
-        Some(special) => (special.file, special.oldest),
+        Some(special) => (special.file.to_string(), special.oldest),
         None => (std::env::current_exe().map_or(Kind::Own, |exe| Kind::of(program, &exe)).file_name(program), ""),
     };
     let releases = github_api(program, "releases?per_page=100")?;
-    let releases = releases.as_array().into_iter().flatten().filter_map(|release| parse_release(release, name));
+    let releases = releases.as_array().into_iter().flatten().filter_map(|release| parse_release(release, &name));
     Ok(releases.filter(|release| !is_newer(oldest, &release.version)).collect())
 }
 
@@ -263,10 +303,13 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let kind = Kind::of(program, &exe);
     let special = (program.special)();
-    let name = special.as_ref().map_or(kind.file_name(program), |special| special.file);
     let release = github_api(program, &format!("releases/tags/v{version}"))?;
-    let main =
-        asset(&release, name).ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
+    let main = match &special {
+        Some(special) => asset(&release, special.file),
+        None if kind == Kind::Own && !cfg!(windows) => archive(program, &exe, &release),
+        None => asset(&release, &kind.file_name(program)),
+    };
+    let main = main.ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
     let data = load(program, main, progress)?;
     if let Some(Special { install, .. }) = special {
         return install(data);
@@ -340,11 +383,14 @@ fn companions_beside(program: &Program, exe: &Path) -> Vec<(PathBuf, &'static st
     companions(program, exe).filter(|companion| companion.0.is_file()).collect()
 }
 
+/// Also those that are not there. A link is none: in the archive for the terminal the short command links to this
+/// program, and the one with windows must not take its place.
 fn companions(program: &Program, exe: &Path) -> impl Iterator<Item = (PathBuf, &'static str, &'static str)> {
-    program.companions.iter().map(|&(name, in_archive)| {
+    let place = |&(name, in_archive): &(&'static str, &'static str)| {
         let here = if cfg!(windows) { name } else { in_archive.rsplit('/').next().unwrap_or(in_archive) };
         (exe.with_file_name(here), name, in_archive)
-    })
+    };
+    program.companions.iter().map(place).filter(|companion| !companion.0.is_symlink())
 }
 
 /// Those of which only the file before is left: a swap has failed and could not bring them back.
@@ -369,7 +415,7 @@ fn install_package(program: &Program, kind: Kind, data: &[u8]) -> io::Result<()>
     std::fs::write(&file, data)?;
     let command: &[&str] = match kind {
         // Fedora refuses packages without a signature; the checksum from GitHub was compared before
-        Kind::Rpm => &["rpm", "-U", "--oldpackage", "--replacepkgs", "--nosignature"],
+        Kind::Rpm { .. } => &["rpm", "-U", "--oldpackage", "--replacepkgs", "--nosignature"],
         _ => &["apt-get", "install", "-y", "--allow-downgrades"],
     };
     // a terminal can ask for the password itself, also where there is no desktop
@@ -717,6 +763,77 @@ mod tests {
         assert_eq!(parse_release(&release, "My-Tool-Linux-amd64.deb"), None);
         assert_eq!(parse_release(&json!({ "message": "Not Found" }), "My-Tool.exe"), None);
         assert_eq!(Kind::of(&PROGRAM, Path::new("/home/a/my-tool")), Kind::Own);
+    }
+
+    #[test]
+    fn the_terminal_package_has_its_own_file() {
+        assert_eq!(Kind::Deb { small: false }.file_name(&PROGRAM), "My-Tool-Linux-amd64.deb");
+        assert_eq!(Kind::Deb { small: true }.file_name(&PROGRAM), "My-Tool-cli-Linux-amd64.deb");
+        assert_eq!(Kind::Rpm { small: true }.file_name(&PROGRAM), "My-Tool-cli-Linux-x86_64.rpm");
+        // only the last "-Linux" is the system
+        assert_eq!(small_file("Linux-Linux-Tool-Linux-amd64.deb"), "Linux-Linux-Tool-cli-Linux-amd64.deb");
+        // the same package, whichever of the two programs asks
+        assert_eq!(small_package(&PROGRAM), "my-tool-cli");
+        assert_eq!(small_package(&Program { packaged: "/usr/bin/my-tool-cli", ..PROGRAM }), "my-tool-cli");
+    }
+
+    #[test]
+    fn the_terminal_program_alone_gets_the_small_archive() {
+        const TERMINAL: Program =
+            Program { in_archive: "bin/my-tool-cli", companions: &[("my-tool.exe", "bin/my-tool")], ..PROGRAM };
+        const BIG: &str = "My-Tool-Linux-x86_64.tar.gz";
+        const SMALL: &str = "My-Tool-cli-Linux-x86_64.tar.gz";
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool-cli");
+        let both = json!({ "assets": [{ "name": BIG }, { "name": SMALL }] });
+        let before = json!({ "assets": [{ "name": BIG }] });
+        let name = |program: &Program, exe: &Path, release: &Value| {
+            archive(program, exe, release).map(|asset| text_of(asset, "name").to_string()).unwrap_or_default()
+        };
+        assert_eq!(name(&TERMINAL, &exe, &both), SMALL);
+        // a release without the small one
+        assert_eq!(name(&TERMINAL, &exe, &before), BIG);
+        // the program with windows is never in the small one, also when nothing lies beside it
+        assert_eq!(name(&PROGRAM, &folder.path().join("my-tool"), &both), BIG);
+        let other = folder.path().join(if cfg!(windows) { "my-tool.exe" } else { "my-tool" });
+        // the short command of the small archive
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("my-tool-cli", &other).unwrap();
+            std::fs::write(&exe, "cli").unwrap();
+            assert_eq!(name(&TERMINAL, &exe, &both), SMALL);
+            std::fs::remove_file(&other).unwrap();
+        }
+        // the one with windows lies beside it and is swapped too
+        std::fs::write(&other, "window").unwrap();
+        assert_eq!(name(&TERMINAL, &exe, &both), BIG);
+        // also when only the file before is left of it
+        std::fs::rename(&other, with_ending(&other, ".alt")).unwrap();
+        assert_eq!(name(&TERMINAL, &exe, &both), BIG);
+    }
+
+    #[test]
+    fn dpkg_names_the_package_first() {
+        assert!(dpkg_names(b"my-tool-cli: /usr/bin/my-tool-cli\n", "my-tool-cli"));
+        assert!(dpkg_names(b"my-tool-cli:amd64: /usr/bin/my-tool-cli\n", "my-tool-cli"));
+        assert!(!dpkg_names(b"my-tool: /usr/bin/my-tool-cli\n", "my-tool-cli"));
+        assert!(!dpkg_names(b"", "my-tool-cli"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_short_command_is_no_program_of_its_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "cli").unwrap();
+        let link = folder.path().join("my-tool-cli");
+        std::os::unix::fs::symlink("my-tool", &link).unwrap();
+        assert!(companions_beside(&PROGRAM, &exe).is_empty());
+        // not a lost one either while the program it leads to is away
+        std::fs::write(with_ending(&link, ".alt"), "old").unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        bring_companions_back(&PROGRAM, &exe).unwrap();
+        assert!(link.is_symlink());
     }
 
     #[test]
