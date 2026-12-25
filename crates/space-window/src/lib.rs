@@ -277,7 +277,8 @@ impl View {
         }
     }
 
-    /// The switches of the view, for the menu of a program that has one. True when something was changed.
+    /// The switches of the view, for the menu of a program that has one. True when something was changed: then the
+    /// program keeps `settings`.
     pub fn options(&mut self, ui: &mut Ui) -> bool {
         let before = self.settings.clone();
         let set = &mut self.settings;
@@ -288,7 +289,7 @@ impl View {
             (&mut set.free, t("Freier Speicher auf der Karte", "Free space on the map")),
             (&mut set.ask_bin, t("Vor dem Papierkorb nachfragen", "Ask before using the recycle bin")),
         ] {
-            ui.checkbox(on, name);
+            egui_look::menu_check(ui, on, name, "");
         }
         *set != before
     }

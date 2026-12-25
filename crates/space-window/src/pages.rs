@@ -231,8 +231,6 @@ impl View {
         let r = icon_button(ui, icon::SLIDERS_HORIZONTAL, t("Ansicht", "View"));
         let open = egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let changed = open.show(|ui| {
-            // egui takes the border away in menus, and an empty box would not be seen
-            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, pal(ui).weak);
             ui.spacing_mut().button_padding.x = step::S;
             egui_look::menu_rows(ui, Some(r.rect), |ui| self.options(ui))
         });
