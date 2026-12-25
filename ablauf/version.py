@@ -112,6 +112,15 @@ def tidy(version, text):
         pathlib.Path(line.split("\t", 1)[1]).unlink()
 
 
+def enter(version):
+    for path in map(pathlib.Path, ("Cargo.toml", "Cargo.lock")):
+        text = path.read_text("utf-8")
+        new = with_version(text, version)
+        if new == text:
+            sys.exit(f"::error::In {path} steht nicht 0.0.0")
+        path.write_text(new, "utf-8", newline="\n")
+
+
 def main(what, *args):
     if what == "naechste":
         print(upcoming("--bibliothek" in args) or "")
@@ -120,12 +129,7 @@ def main(what, *args):
         if (newest := highest_tag()) != last_tag():
             sys.exit(f"::error::{newest} ist schon veröffentlicht und neuer als dieser Stand. Bitte den Ablauf neu starten, statt den alten Lauf zu wiederholen")
     elif what == "eintragen":
-        for path in map(pathlib.Path, ("Cargo.toml", "Cargo.lock")):
-            text = path.read_text("utf-8")
-            new = with_version(text, args[0])
-            if new == text:
-                sys.exit(f"::error::In {path} steht nicht 0.0.0")
-            path.write_text(new, "utf-8", newline="\n")
+        enter(args[0])
     elif what == "pruefen":
         title, base = args[:2]
         bot = "--bot" in args
