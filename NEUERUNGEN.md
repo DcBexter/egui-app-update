@@ -1,3 +1,15 @@
+## Neu in 0.4.9
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.9
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- `look::menu_button` und `look::context_menu` ersetzen `ui.menu_button` und `response.context_menu`: Ein Menü, das nicht ins Fenster passt, lässt die Menüleiste frei und rollt bis zum letzten Eintrag. Für ein eigenes `egui::Popup::menu` gibt es `look::menu_rows`. Programme müssen ihre Aufrufe umstellen, sonst ändert sich dort nichts.
+
 ## Neu in 0.4.8
 
 - Kleine Verbesserungen im Hintergrund
