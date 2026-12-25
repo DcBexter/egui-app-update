@@ -1,3 +1,24 @@
+## Neu in 0.4.13
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.13
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- `rust-aufraeumen.yml` scheitert nicht mehr, wenn während eines Release ein weiterer PR nach `main` kommt. Es übernimmt dann erst den neuen Stand.
+- Neuer Baustein [`files`](https://github.com/DcBexter/rust-bausteine/blob/main/crates/files/README.md): `measure` und `walk` für Ordner, `Place` und `remove` zum sicheren Löschen, endgültig oder in den Papierkorb, dazu `drives` und `tree`. Verknüpfungen werden nie verfolgt, Platzhalter von Cloud-Programmen unter Windows nie heruntergeladen oder gelöscht. Welche Orte erlaubt sind, entscheidet das Programm.
+- `packaging/entfernen.sh` kommt in die Linux-Pakete und läuft beim Entfernen, etwa um Zeitpläne herauszunehmen.
+- Neue Eingabe `terminal-dateien` in `rust-pakete.yml`: weitere Dateien für das Paket nur fürs Terminal.
+- `installer/basis.iss`: Mit `#define Pfad "bin"` kommt dieser Ordner auf Wunsch in den PATH und beim Entfernen wieder heraus.
+- Die Linux-Pakete entstehen in AlmaLinux 9 und brauchen nur noch glibc 2.34. Damit laufen sie auch auf Red Hat Enterprise Linux, AlmaLinux und Rocky Linux ab Version 9, probiert werden sie zusätzlich auf AlmaLinux 9 und 10. Den Punkt für die Neuerungen schreibt jedes Programm selbst, das seine Pakete mit `rust-pakete.yml` baut.
+- Neue Eingabe `terminal` in `rust-pakete.yml`: Mit `terminal: <programm>-cli` entsteht ein eigenes Paket ohne Fenster-Bibliotheken, etwa für Server. Das Programm muss `--help` kennen und dabei mit 0 enden. Die Update-Funktion lädt die passende Datei, auch wenn jemand nur das Archiv fürs Terminal benutzt.
+- Neuer Baustein [`space`](https://github.com/DcBexter/rust-bausteine/blob/main/crates/space/README.md), herausgelöst aus Platzwart: Laufwerke und Ordner einlesen, durchsuchen, Duplikate finden, Kachelkarte zeichnen. Dazu die fertigen Ansichten `space-window` für egui und `space-terminal` für ratatui. Sie löschen, öffnen und starten nichts selbst, sondern sagen dem Programm, was jemand will.
+- `files`: `walk_with` liefert je Thread einen eigenen Zustand zurück. `Entry` nennt dazu Nummern der Ordner (`number`, `within`), gemeinsame Kennung mehrerer Namen einer Datei (`file`), Verstecktes (`hidden`) und nicht lesbare Ordner (`unread`). Mit vielen Threads verteilt sich die Arbeit am Ende eines Ordners besser.
+- `look`: `open_context_menu` öffnet ein Kontextmenü mit der Tastatur.
+
 ## Neu in 0.4.12
 
 - **Fenster „Über“:** In kleinen Programmfenstern stehen die Knöpfe zum Schließen und zum Suchen nach Updates immer unten im Blick. Nur der Text darüber wird gescrollt.
