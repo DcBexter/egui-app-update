@@ -290,11 +290,14 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
 
 fn not_replaced(program: &Program, exe: &Path, error: &io::Error) -> String {
     let why = match error.kind() {
-        IN_THE_WAY => program.text(
+        // Linux names a program that another window has replaced "… (deleted)"; the new one can be started
+        IN_THE_WAY if cfg!(unix) || exe.exists() => program.text(
             "Another window of the program is in the way. Please close all its windows, start it again and try again.",
             &[],
         ),
-        _ => error.to_string(),
+        _ if exe.exists() => error.to_string(),
+        // the one before could not come back: once this window is closed, there is nothing to start
+        _ => format!("{} ({error})", program.text("Please download the program again.", &[])),
     };
     format!("{} {why}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
 }
@@ -438,7 +441,7 @@ fn again(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
 fn pause() {
     std::thread::sleep(if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(500) });
     #[cfg(test)]
-    tests::HELD.take();
+    tests::after_a_pause();
 }
 
 /// Either all files are new afterwards or none is.
@@ -455,8 +458,9 @@ fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
 
 fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
     let (new, old) = (with_ending(exe, ".neu"), with_ending(exe, ".alt"));
-    // Linux names a program that another window has replaced "… (deleted)"
-    if !exe.exists() {
+    // the one before comes back, if need be on the next try. It is not there when another window has replaced it on Linux
+    let is_there = || exe.exists() || again(|| std::fs::rename(&old, exe)).is_ok();
+    if !is_there() {
         return Err(IN_THE_WAY.into());
     }
     // before anything is touched. A window from before the last update runs from the old file, and Windows keeps that
@@ -482,12 +486,20 @@ fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
         std::fs::set_permissions(&new, std::fs::metadata(exe)?.permissions())?;
         // Windows lets a running file be renamed, but not overwritten
         again(|| {
-            std::fs::rename(exe, &old)?;
+            // away already when the one before could not come back on the last try
+            if exe.exists() {
+                std::fs::rename(exe, &old)?;
+            }
             // back at once and not after the pauses: meanwhile there would be no program
             std::fs::rename(&new, exe).inspect_err(|_| _ = std::fs::rename(&old, exe))
         })
     });
-    done.inspect_err(|_| _ = std::fs::remove_file(&new))
+    done.inspect_err(|_| {
+        // without a program nothing is thrown away
+        if is_there() {
+            let _ = std::fs::remove_file(&new);
+        }
+    })
 }
 
 /// Brings the file before back.
@@ -589,10 +601,28 @@ mod tests {
     use super::*;
     use crate::tests::PROGRAM;
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
 
     thread_local! {
-        /// Held by a virus scanner until the first pause.
-        pub static HELD: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
+        /// The files a virus scanner holds, and for how many pauses after the first.
+        static HELD: Arc<Mutex<(u32, Vec<std::fs::File>)>> = Arc::default();
+    }
+
+    pub fn after_a_pause() {
+        let held = HELD.with(Arc::clone);
+        let mut held = held.lock().unwrap();
+        match held.0.checked_sub(1) {
+            Some(left) => held.0 = left,
+            None => held.1.clear(),
+        }
+    }
+
+    /// As a virus scanner opens it: others may read it, but not rename it.
+    #[cfg(windows)]
+    fn scan(file: &Path) -> io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(file)
     }
 
     const NEW: &[u8] = if cfg!(windows) { b"MZ new" } else { b"\x7fELF new" };
@@ -727,32 +757,84 @@ mod tests {
     fn only_one_window_installs_at_a_time() {
         let folder = tempfile::tempdir().unwrap();
         let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "old").unwrap();
         let first = alone(&exe).unwrap();
         let error = alone(&exe).unwrap_err();
         let text = not_replaced(&PROGRAM, &exe, &error);
         assert!(text.contains("Bitte alle seine Fenster schließen"), "{text}");
         drop(first);
         drop(alone(&exe).unwrap());
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     }
 
     #[cfg(windows)]
     #[test]
     fn a_swap_waits_for_the_virus_scanner() {
-        use std::os::windows::fs::OpenOptionsExt;
         let folder = tempfile::tempdir().unwrap();
         let exe = folder.path().join("my-tool.exe");
         std::fs::write(&exe, "old").unwrap();
-        let read_only = 1;
-        let hold = || HELD.set(Some(std::fs::OpenOptions::new().read(true).share_mode(read_only).open(&exe).unwrap()));
+        let held = HELD.with(Arc::clone);
+        let hold = || held.lock().unwrap().1.push(scan(&exe).unwrap());
         hold();
         replace(&exe, NEW).unwrap();
-        assert!(HELD.with_borrow(Option::is_none));
+        assert!(held.lock().unwrap().1.is_empty());
         assert_eq!(std::fs::read(&exe).unwrap(), NEW);
         hold();
         restore(&exe).unwrap();
-        assert!(HELD.with_borrow(Option::is_none));
+        assert!(held.lock().unwrap().1.is_empty());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_virus_scanner_never_costs_the_program() {
+        let held = HELD.with(Arc::clone);
+        // whether the scanner gets both files in time is up to chance
+        let (mut rounds, mut gone) = (0, 0);
+        while gone < 3 {
+            assert!(rounds < 1000, "never held both files");
+            // until the next try, until only the one before can still come back, and to the end
+            let pauses = [0, 20, u32::MAX][rounds % 3];
+            rounds += 1;
+            let folder = tempfile::tempdir().unwrap();
+            let exe = folder.path().join("my-tool.exe");
+            std::fs::write(&exe, "old").unwrap();
+            *held.lock().unwrap() = (pauses, Vec::new());
+            let done = AtomicBool::new(false);
+            let swapped = std::thread::scope(|scope| {
+                for ending in [".neu", ".alt"] {
+                    let (held, done, file) = (&held, &done, with_ending(&exe, ending));
+                    scope.spawn(move || {
+                        while !done.load(Relaxed) {
+                            if let Ok(file) = scan(&file) {
+                                return held.lock().unwrap().1.push(file);
+                            }
+                        }
+                    });
+                }
+                let swapped = replace(&exe, NEW);
+                done.store(true, Relaxed);
+                swapped
+            });
+            if exe.exists() {
+                assert_eq!(std::fs::read(&exe).unwrap(), if swapped.is_ok() { NEW } else { b"old" });
+                continue;
+            }
+            assert_eq!(pauses, u32::MAX, "{swapped:?}");
+            gone += 1;
+            // nothing is thrown away, and nobody is told to close the only window left
+            for error in [swapped.unwrap_err(), replace(&exe, NEW).unwrap_err()] {
+                let text = not_replaced(&PROGRAM, &exe, &error);
+                assert!(
+                    text.contains("Bitte das Programm neu herunterladen.") && !text.contains("schließen"),
+                    "{text}"
+                );
+                assert!([".neu", ".alt"].iter().all(|ending| with_ending(&exe, ending).exists()));
+            }
+            *held.lock().unwrap() = Default::default();
+            replace(&exe, NEW).unwrap();
+            assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+        }
     }
 
     #[cfg(windows)]
