@@ -71,7 +71,7 @@ Description: $summary
 CONTROL
   vorher=''
   if [ -f packaging/entfernen.sh ]; then
-    # „remove in-favour“: Das andere der beiden Pakete tritt an die Stelle, dann bleibt alles.
+    # „remove in-favour“: Das große Paket löst das kleine ab, dann bleibt alles.
     # shellcheck disable=SC2016 # erst im Paket
     skript '[ "$*" = remove ]' entfernen > "$root/DEBIAN/prerm"
     # Vom abgelösten Paket bleibt ein Eintrag. Wer ihn später löscht, meint nicht die Daten des anderen.

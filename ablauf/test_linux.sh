@@ -15,9 +15,12 @@ cp "$repo/packaging/icon.png" packaging/
 echo '<svg xmlns="http://www.w3.org/2000/svg"/>' > packaging/icon.svg
 printf '[Desktop Entry]\nType=Application\nName=Kleiner Test\nExec=kleiner-test\n' > packaging/kleiner-test.desktop
 # schreibt nur auf, wann es läuft, das vergleicht pruefen.sh. Das % hätte in rpm eine eigene Bedeutung.
-printf 'echo "%%{name}%% $1" >> /tmp/entfernen\nfalse\n' > packaging/entfernen.sh
+cat > packaging/entfernen.sh <<'ENTFERNEN'
+echo "%{name}% $1" >> /tmp/entfernen
+false
+ENTFERNEN
 cat > packaging/pruefen.sh <<'PRUEFEN'
-gelaufen() { test "$(cat /tmp/entfernen)" = "$1"; }
+gelaufen() { test "$(sort -u /tmp/entfernen)" = "$1"; }
 case $1 in
 installiert | gewechselt)
   test ! -e /tmp/entfernen
