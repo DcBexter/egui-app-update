@@ -140,7 +140,7 @@ pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
     let mut done = part.persist(&file);
     for _ in 1..TRIES {
         let Err(failed) = done else { break };
-        std::thread::sleep(PAUSE);
+        pause();
         part = failed.path;
         done = part.persist(&file);
     }
@@ -159,17 +159,29 @@ fn write_directly(file: &Path, bytes: &[u8]) -> IoResult<()> {
 fn again<T>(mut work: impl FnMut() -> IoResult<T>) -> IoResult<T> {
     for _ in 1..TRIES {
         match work() {
-            Err(error) if error.kind() != ErrorKind::NotFound => std::thread::sleep(PAUSE),
+            Err(error) if error.kind() != ErrorKind::NotFound => pause(),
             done => return done,
         }
     }
     work()
 }
 
+fn pause() {
+    std::thread::sleep(PAUSE);
+    #[cfg(test)]
+    tests::HELD.take();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::fs;
+
+    thread_local! {
+        /// Held by someone else until the first pause, not for a time: on a busy computer that can be longer than all tries.
+        pub static HELD: RefCell<Option<fs::File>> = const { RefCell::new(None) };
+    }
 
     type Numbers = Vec<u32>;
 
@@ -313,19 +325,14 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("settings.json");
         save(&file, &[1]).unwrap();
-        let hold = || {
-            let held = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
-            std::thread::spawn(move || {
-                std::thread::sleep(PAUSE);
-                drop(held);
-            })
-        };
-        let holder = hold();
+        let hold = || HELD.set(Some(fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap()));
+        let was_let_go = || HELD.with_borrow(Option::is_none);
+        hold();
         assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![1]));
-        holder.join().unwrap();
-        let holder = hold();
+        assert!(was_let_go());
+        hold();
         save(&file, &[2]).unwrap();
-        holder.join().unwrap();
+        assert!(was_let_go());
         assert_eq!(load::<Numbers>(&file).unwrap(), Some(vec![2]));
     }
 
