@@ -343,7 +343,9 @@ impl Updater {
         ui.label(
             program.text("Everyone may use, change and pass on the program free of charge. There is no warranty.", &[]),
         );
-        ui.collapsing(program.text("Show the licence text", &[]), |ui| {
+        // without a background nobody sees that the keyboard has reached it
+        let licence = egui::CollapsingHeader::new(program.text("Show the licence text", &[])).show_background(true);
+        licence.show(ui, |ui| {
             let area = egui::ScrollArea::vertical().id_salt("licence").max_height(180.0);
             area.show(ui, |ui| ui.label(program.licence));
         });
@@ -567,6 +569,19 @@ mod tests {
         Harness::builder().with_size([700.0, 600.0]).build_ui_state(draw, state)
     }
 
+    const WINDOWS: [fn() -> Window; 7] = [
+        || Window::About,
+        || Window::Newer,
+        || {
+            let release = |version: &str| Release { version: version.into(), date: "02.01.2027".into() };
+            Window::Versions(["1.1.0", "1.0.0", "0.9.0"].map(release).into())
+        },
+        || Window::News(Ok("- x".into())),
+        || Window::News(Err("x".into())),
+        || Window::Message("x".into(), "x".into()),
+        || Window::Busy("x".into()),
+    ];
+
     fn is_open(rig: &Harness<State>) -> bool {
         rig.state().updater.as_ref().unwrap().is_open()
     }
@@ -775,6 +790,44 @@ mod tests {
         }
     }
 
+    /// WCAG 2.4.7 as well.
+    #[test]
+    fn everything_the_keyboard_reaches_looks_different() {
+        let shapes = |rig: &Harness<State>| -> Vec<(egui::Rect, String)> {
+            let shapes = rig.output().shapes.iter();
+            shapes.map(|shape| (shape.shape.visual_bounding_rect(), format!("{:?}", shape.shape))).collect()
+        };
+        for theme in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+            let mut count = 0;
+            for window in WINDOWS {
+                let mut rig = rig(|updater| updater.window = Some(window()), Settings::default());
+                rig.state().updater.as_ref().unwrap().progress.size.store(9 << 20, Relaxed);
+                egui_look::set_up(&rig.ctx, Density::Normal);
+                rig.ctx.set_theme(theme);
+                rig.set_size([900.0, 900.0].into());
+                rig.run_steps(10);
+                let (before, mut seen) = (shapes(&rig), Vec::new());
+                loop {
+                    rig.key_press(egui::Key::Tab);
+                    rig.run_steps(10);
+                    let Some(id) = rig.ctx.memory(|memory| memory.focused()).filter(|id| !seen.contains(id)) else {
+                        break;
+                    };
+                    seen.push(id);
+                    let place = rig.ctx.read_response(id).unwrap().rect.expand(3.0);
+                    let there = |shapes: Vec<(egui::Rect, String)>| {
+                        shapes.into_iter().filter(|(rect, _)| place.contains_rect(*rect)).collect::<Vec<_>>()
+                    };
+                    let (before, now) = (there(before.clone()), there(shapes(&rig)));
+                    assert!(!before.is_empty() && before != now, "{theme:?}: {before:?}");
+                }
+                count += seen.len();
+            }
+            // 10 about the program, 3 for a newer version, 3 versions, 2 times 2 for the news, 1 message, 1 to cancel
+            assert_eq!(count, 22);
+        }
+    }
+
     #[test]
     fn the_focus_behind_the_window_does_not_scroll_it() {
         let top = |tab: bool| {
@@ -874,16 +927,7 @@ mod tests {
     #[test]
     fn no_window_inherits_the_focus_from_the_one_before() {
         use egui::Key;
-        let release = |version: &str| Release { version: version.into(), date: "02.01.2027".into() };
-        let windows: [&dyn Fn() -> Window; 7] = [
-            &|| Window::About,
-            &|| Window::Newer,
-            &|| Window::Versions(vec![release("1.1.0"), release("1.0.0"), release("0.9.0")]),
-            &|| Window::News(Ok("- x".into())),
-            &|| Window::News(Err("x".into())),
-            &|| Window::Message("x".into(), "x".into()),
-            &|| Window::Busy("x".into()),
-        ];
+        let windows = WINDOWS;
         let focus = |rig: &Harness<State>| rig.ctx.memory(|memory| memory.focused());
         let press = |rig: &mut Harness<State>, key: Key| {
             rig.key_press(key);
