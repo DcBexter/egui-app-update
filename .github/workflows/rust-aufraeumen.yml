@@ -87,9 +87,16 @@ jobs:
           if git diff --cached --quiet; then echo 'Schon erledigt'; exit; fi
           git commit -m "$titel"
           gh auth setup-git # git meldet sich mit GH_TOKEN an, nur in diesem Schritt
-          if git push origin "HEAD:$MAIN"; then exit; fi
+          for _ in 1 2 3; do
+            if git push origin "HEAD:$MAIN"; then exit; fi
+            git fetch origin "$MAIN"
+            if git merge-base --is-ancestor "origin/$MAIN" HEAD; then break; fi
+            # Inzwischen kam etwas dazu. Auch für den PR braucht es den neuen Stand: Unterscheiden sich die Workflows von
+            # denen auf main, nimmt GitHub den Branch von einer App nicht an
+            git rebase "origin/$MAIN"
+          done
 
-          echo "Der direkte Push ging nicht, $MAIN ist geschützt oder inzwischen weiter. Also über einen PR"
+          echo "Der direkte Push ging nicht, $MAIN ist geschützt. Also über einen PR"
           git push --force origin "$branch"
           if [ -z "$PRUEFUNGEN" ] && [ "$MIT_APP" != true ]; then
             echo "::notice::Die Neuerungen sind im Branch $branch zusammengeführt. Nach main kommen sie mit: gh pr create --head $branch --title '$titel' --body ''"
