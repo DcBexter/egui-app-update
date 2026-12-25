@@ -2,7 +2,7 @@
 //! `--screenshot bild.png` speichert ein Bild und beendet das Programm, `--dialog` öffnet den Dialog,
 //! `--compact` und `--large` ändern die Dichte.
 use eframe::egui::{self, RichText, Theme, Ui};
-use egui_look::{Density, bold, icon, pal, step};
+use egui_look::{BandButton, Density, bold, icon, pal, step};
 use std::path::PathBuf;
 
 struct Gallery {
@@ -18,15 +18,40 @@ struct Gallery {
 }
 
 impl Gallery {
+    fn marks(&mut self, ui: &mut Ui) {
+        egui_look::menu_check(ui, &mut self.on, "Statusleiste", "F8");
+        egui_look::menu_check(ui, &mut !self.on, "Werkzeugleiste", "");
+        ui.separator();
+        for (index, name) in ["Kompakt", "Normal", "Groß"].iter().enumerate() {
+            if egui_look::menu_radio(ui, self.choice == index, name, "").clicked() {
+                self.choice = index;
+            }
+        }
+    }
+
     fn blocks(&mut self, ui: &mut Ui) {
         egui_look::menu_bar(ui, |ui| {
             for menu in ["Datei", "Bearbeiten", "Ansicht"] {
                 egui_look::menu_button(ui, menu, |ui| {
                     let _ = ui.button("Öffnen …");
                     let _ = ui.button("Speichern");
+                    ui.separator();
+                    self.marks(ui);
                 });
             }
             egui_look::bar_button(ui, "Version 1.2.0 ist da");
+        });
+        ui.add_space(step::S);
+        ui.horizontal(|ui| {
+            egui_look::band_group(ui, "Seiten", &mut |ui| {
+                ui.add(BandButton::new(icon::NOTE_PENCIL, "Rechnung\nschreiben").selected(true));
+                ui.add(BandButton::new(icon::ADDRESS_BOOK, "Empfänger").selected(false));
+            });
+            ui.separator();
+            egui_look::band_group(ui, "Dateien", &mut |ui| {
+                ui.add(BandButton::new(icon::TRASH, "Löschen").color(pal(ui).danger));
+                ui.add_enabled(false, BandButton::new(icon::COPY, "Kopieren"));
+            });
         });
         ui.add_space(step::S);
         ui.horizontal(|ui| {
@@ -63,6 +88,14 @@ impl Gallery {
             let quality = egui::Slider::new(&mut self.percent, 1..=100).suffix(" %");
             egui_look::row(ui, "Qualität", |ui| egui_look::slider(ui, quality));
             egui_look::row(ui, "", |ui| ui.checkbox(&mut self.on, "Beim Start nach Updates suchen"));
+        });
+        ui.add_space(step::L);
+        // wie in einem Menü, hier immer offen
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            egui::containers::menu::menu_style(ui.style_mut());
+            ui.spacing_mut().button_padding.x = step::S;
+            ui.set_width(220.0);
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| self.marks(ui));
         });
         ui.add_space(step::L);
         for (color, sign, text) in [
@@ -156,7 +189,7 @@ fn main() -> eframe::Result {
         on: true,
         choice,
     };
-    let viewport = egui::ViewportBuilder::default().with_inner_size([1100.0, 660.0]);
+    let viewport = egui::ViewportBuilder::default().with_inner_size([1100.0, 920.0]);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     let start = move |context: &eframe::CreationContext| {
         egui_look::set_up(&context.egui_ctx, density);
