@@ -1,8 +1,9 @@
 //! Looks for a version, checks it, swaps the program file and starts the new one. If that does not start, the one before
-//! comes back.
+//! comes back. On Windows a program that its setup has installed gets the new version from the setup too.
 use crate::{Program, Special};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -304,6 +305,19 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     let kind = Kind::of(program, &exe);
     let special = (program.special)();
     let release = github_api(program, &format!("releases/tags/v{version}"))?;
+    if let (None, Some(for_all)) = (&special, installed(&exe))
+        && let Some(setup) = setup_in(&release)
+    {
+        let data = load(program, setup, progress)?;
+        // an earlier version to go back to can have one that asks everything again
+        if can_update(&data) {
+            install_by_setup(program, &exe, for_all, &data)?;
+            if program.terminal {
+                clean_up_beside(program, &exe);
+            }
+            return Ok(());
+        }
+    }
     let main = match &special {
         Some(special) => asset(&release, special.file),
         None if kind == Kind::Own && !cfg!(windows) => archive(program, &exe, &release),
@@ -347,6 +361,154 @@ fn not_replaced(program: &Program, exe: &Path, error: &io::Error) -> String {
         _ => format!("{} ({error})", program.text("Please download the program again.", &[])),
     };
     format!("{} {why}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
+}
+
+/// The setup of a release. All programs name it like this, see `installer/basis.iss`.
+fn setup_in(release: &Value) -> Option<&Value> {
+    release["assets"].as_array()?.iter().find(|asset| text_of(asset, "name").ends_with("-Setup.exe"))
+}
+
+/// What a setup that knows how to update has among its properties, see `VersionInfoProductTextVersion` in
+/// `installer/basis.iss`.
+const UPDATE: &str = "/UPDATE=1";
+
+fn can_update(setup: &[u8]) -> bool {
+    let mark: Vec<u8> = UPDATE.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    setup.starts_with(b"MZ") && setup.windows(mark.len()).any(|part| part == mark)
+}
+
+/// Whether the setup has put this program here for the person who runs it, and if so whether for all. None for a file on
+/// its own, and for one of another account: the setup would not find it and install a second one.
+#[cfg(windows)]
+fn installed(exe: &Path) -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let folder = exe.parent()?;
+    let is_here = |root| installed_folders(root).iter().any(|other| is_same_folder(other, folder));
+    [(HKEY_CURRENT_USER, false), (HKEY_LOCAL_MACHINE, true)].into_iter().find(|&(root, _)| is_here(root)).map(|at| at.1)
+}
+
+#[cfg(unix)]
+fn installed(_: &Path) -> Option<bool> {
+    None
+}
+
+#[cfg(windows)]
+fn is_same_folder(a: &str, b: &Path) -> bool {
+    let plain = |text: &str| text.trim_end_matches('\\').to_lowercase();
+    !a.is_empty() && plain(a) == plain(&b.to_string_lossy())
+}
+
+/// The folders of all programs a setup by Inno has installed.
+#[cfg(windows)]
+fn installed_folders(root: windows_sys::Win32::System::Registry::HKEY) -> Vec<String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Registry::{
+        KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
+        RegOpenKeyExW,
+    };
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let list = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
+    let value = wide("InstallLocation");
+    let mut folders = Vec::new();
+    // a setup that itself runs with 32 bits writes elsewhere
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        let mut all = null_mut();
+        // SAFETY: the text ends with 0, the key is closed below
+        if unsafe { RegOpenKeyExW(root, list.as_ptr(), 0, KEY_READ | view, &mut all) } != 0 {
+            continue;
+        }
+        for index in 0.. {
+            // the longest name a key can have, and the 0
+            let mut name = [0u16; 256];
+            let mut length = name.len() as u32;
+            // SAFETY: the buffer has the length given
+            let end = unsafe {
+                RegEnumKeyExW(all, index, name.as_mut_ptr(), &mut length, null(), null_mut(), null_mut(), null_mut())
+            };
+            if end != 0 {
+                break;
+            }
+            if !String::from_utf16_lossy(&name[..length as usize]).ends_with("_is1") {
+                continue;
+            }
+            let mut folder = [0u16; 1024];
+            let mut size = size_of_val(&folder) as u32;
+            // SAFETY: both texts end with 0, the buffer has the size given
+            let got = unsafe {
+                let to = folder.as_mut_ptr().cast();
+                RegGetValueW(all, name.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, null_mut(), to, &mut size)
+            };
+            if got == 0 {
+                folders.push(String::from_utf16_lossy(folder.split(|&unit| unit == 0).next().unwrap_or_default()));
+            }
+        }
+        // SAFETY: opened above
+        unsafe { RegCloseKey(all) };
+    }
+    folders
+}
+
+/// Lets the setup install the version and starts it. The setup asks nothing it has asked before, see `/UPDATE=1` in
+/// `installer/basis.iss`. Meanwhile this program goes on as "….alt".
+fn install_by_setup(program: &Program, exe: &Path, for_all: bool, data: &[u8]) -> Result<(), String> {
+    let folder = exe.parent().unwrap_or(exe);
+    let failed = |error: io::Error| not_replaced(program, exe, &error);
+    // where all share the program, only the setup may write; it is never there twice
+    let _alone = if for_all { None } else { Some(alone(exe).map_err(failed)?) };
+    // a window from before the last update still runs from it
+    let old = with_ending(exe, ".alt");
+    if !for_all && std::fs::remove_file(&old).is_err() && old.exists() {
+        return Err(failed(IN_THE_WAY.into()));
+    }
+    let own = tempfile::tempdir().map_err(failed)?;
+    let setup = own.path().join("Setup.exe");
+    std::fs::write(&setup, data).map_err(failed)?;
+    let mut code = None;
+    let args = setup_args(for_all, program.terminal && std::env::var_os("SSH_CONNECTION").is_some());
+    again(|| {
+        code = Command::new(&setup).args(&args).status()?.code();
+        Ok(())
+    })
+    .map_err(failed)?;
+    let moved = moved_aside(folder);
+    if code != Some(0) {
+        // the setup does this itself, unless something has ended it
+        for path in moved.iter().filter(|path| !path.exists()) {
+            let _ = again(|| rename(&with_ending(path, ".alt"), path));
+        }
+        return Err(match code {
+            _ if !exe.exists() => program.text("Please download the program again.", &[]),
+            // cancelled, also where Windows asks for the administrator
+            Some(2 | 5) => String::new(),
+            // it has said why
+            Some(7) => failed(IN_THE_WAY.into()),
+            code => format!("{} (Setup: {})", program.text("The version before stays.", &[]), code.unwrap_or(-1)),
+        });
+    }
+    // where all share the program, this one may not bring anything back
+    start_or_restore(program, exe, if for_all { &[] } else { &moved }, 15, Duration::from_secs(1))
+}
+
+fn setup_args(for_all: bool, unseen: bool) -> Vec<&'static str> {
+    let mut args = vec![UPDATE, if for_all { "/ALLUSERS" } else { "/CURRENTUSER" }, "/NORESTART"];
+    if unseen {
+        // nobody could answer; new options are then as the setup proposes them
+        args.extend(["/VERYSILENT", "/SUPPRESSMSGBOXES"]);
+    }
+    args
+}
+
+/// What the setup has put out of its way: programs and libraries with their one before beside them as "….alt". It looks no
+/// deeper than one folder either.
+fn moved_aside(folder: &Path) -> Vec<PathBuf> {
+    let list = |folder: &Path| std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
+    let deeper = list(folder).filter(|path| path.is_dir()).flat_map(|path| list(&path).collect::<Vec<_>>());
+    let all = list(folder).chain(deeper);
+    let is_old = |path: &PathBuf| {
+        let name = path.to_string_lossy().to_lowercase();
+        name.ends_with(".exe.alt") || name.ends_with(".dll.alt")
+    };
+    all.filter(is_old).map(|path| path.with_extension("")).collect()
 }
 
 /// This program and those beside it as they are in the release: where each belongs and its content.
@@ -666,6 +828,10 @@ fn clean_up_beside(program: &Program, exe: &Path) {
     if old.is_empty() {
         return;
     }
+    let old: BTreeSet<PathBuf> = match installed(exe).and(exe.parent()) {
+        Some(folder) => moved_aside(folder).iter().map(|path| with_ending(path, ".alt")).chain(old).collect(),
+        None => old.into_iter().collect(),
+    };
     let remove = move || {
         // a swap that has failed since then may have left nothing else of the program
         let not_needed = old.iter().filter(|file| file.with_extension("").exists());
@@ -861,6 +1027,55 @@ mod tests {
             every.starts_with("## Neu in 1.4.0\n") && every.ends_with("## Neu in 1.1.0\n- **A:** de1.1.0\n"),
             "{every}"
         );
+    }
+
+    #[test]
+    fn only_a_setup_that_can_update_is_used() {
+        let release = json!({ "assets": [{ "name": "My-Tool.exe" }, { "name": "My-Tool-Setup.exe" }] });
+        assert_eq!(setup_in(&release).unwrap()["name"], "My-Tool-Setup.exe");
+        assert!(setup_in(&json!({ "assets": [{ "name": "My-Tool.exe" }] })).is_none());
+        let wide = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        assert!(can_update(&[b"MZ..", wide("1.2.3 (/UPDATE=1)").as_slice()].concat()));
+        assert!(!can_update(&[b"MZ..", wide("1.2.3").as_slice()].concat()) && !can_update(&wide("/UPDATE=1")));
+    }
+
+    #[test]
+    fn what_the_setup_moved_is_found() {
+        let folder = tempfile::tempdir().unwrap();
+        let deep = folder.path().join("bin/deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        for name in ["my-tool.exe.alt", "my-tool.exe", "bin/my-tool.exe.alt", "bin/deep/x.exe.alt", "notes.alt"] {
+            std::fs::write(folder.path().join(name), "").unwrap();
+        }
+        let mut found = moved_aside(folder.path());
+        found.sort();
+        assert_eq!(found, [folder.path().join("bin").join("my-tool.exe"), folder.path().join("my-tool.exe")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_on_its_own_has_no_setup() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(installed(&folder.path().join("my-tool.exe")), None);
+        assert!(is_same_folder(r"C:\Programs\My Tool\", Path::new(r"c:\programs\my tool")));
+        assert!(
+            !is_same_folder("", Path::new("")) && !is_same_folder(r"C:\Programs", Path::new(r"C:\Programs\My Tool"))
+        );
+    }
+
+    /// `ablauf/test_setup.ps1` builds the setup, installs the version before and says what it expects.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a real setup"]
+    fn a_real_setup() {
+        let var = |name: &str| std::env::var(name).unwrap();
+        let exe = PathBuf::from(var("SETUP_EXE"));
+        let data = std::fs::read(var("SETUP_FILE")).unwrap();
+        let for_all = var("SETUP_FOR_ALL") == "1";
+        assert_eq!(installed(&exe), Some(for_all));
+        assert!(can_update(&data));
+        let result = install_by_setup(&PROGRAM, &exe, for_all, &data);
+        assert_eq!(result.is_ok(), var("SETUP_WORKS") == "1", "{result:?}");
     }
 
     #[test]
