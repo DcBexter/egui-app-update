@@ -1207,6 +1207,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "files"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2856,6 +2865,7 @@ dependencies = [
  "egui-app-update",
  "egui-look",
  "egui-window",
+ "files",
 ]
 
 [[package]]

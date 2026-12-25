@@ -28,7 +28,35 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      # Papierkorb und Cloud-Ordner prüft der Baustein files nur auf diesen Rechnern
+      FILES_SYSTEM_TESTS: 1
     steps:
+      # Laufwerke, die sich anders verhalten als die des Rechners: FAT32, exFAT, ReFS und eine Freigabe für files
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($art in @{ fs = 'fat32'; mb = 300; buchstabe = 'R' }, @{ fs = 'exfat'; mb = 300; buchstabe = 'S' }, @{ fs = 'refs'; mb = 20000; buchstabe = 'T' }) {
+            @(
+              "create vdisk file=$env:RUNNER_TEMP\$($art.fs).vhdx maximum=$($art.mb) type=expandable"
+              'attach vdisk'
+              'create partition primary'
+              "format fs=$($art.fs) quick"
+              "assign letter=$($art.buchstabe)"
+            ) | diskpart
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          $freigabe = "\\localhost\$($env:RUNNER_TEMP -replace ':', '$$')"
+          Get-Item R:\, S:\, T:\, $freigabe -ErrorAction Stop
+          "FILES_TEST_PLACES=R:\;S:\;T:\;$freigabe" >> $env:GITHUB_ENV
+      - if: runner.os == 'Linux'
+        run: |
+          truncate -s 100M "$RUNNER_TEMP/fat32"
+          mkfs.vfat -F 32 "$RUNNER_TEMP/fat32"
+          sudo mkdir /mnt/fat32 /mnt/tmpfs
+          sudo mount -o "loop,uid=$(id -u)" "$RUNNER_TEMP/fat32" /mnt/fat32
+          sudo mount -t tmpfs -o "uid=$(id -u)" tmpfs /mnt/tmpfs
+          echo "FILES_TEST_PLACES=/mnt/fat32:/mnt/tmpfs" >> "$GITHUB_ENV"
       # dieselbe Action wie in den Programmen, hier aus diesem Commit: So fällt ein Fehler darin vor dem Release auf.
       # Mit „$/“ holt GitHub sie ohne Checkout, den macht sie selbst.
       - uses: $/ablauf/pruefen

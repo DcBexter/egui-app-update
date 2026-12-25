@@ -7,3 +7,5 @@ pub use egui_app_update as update;
 pub use egui_look as look;
 #[cfg(feature = "window")]
 pub use egui_window as window;
+#[cfg(feature = "files")]
+pub use files;
