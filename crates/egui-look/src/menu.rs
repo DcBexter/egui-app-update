@@ -43,7 +43,7 @@ pub fn menu_button<'a, R>(
         let beside = ui.ctx().read_response(ui.next_auto_id()).map(|button| button.rect);
         let focused = ui.memory(|memory| memory.focused());
         let (response, inner) = MenuButton::new(atoms).ui(ui, |ui| menu_rows(ui, beside, content));
-        if inner.is_some() && closed_by_keyboard(ui, &response) && ui.memory(|memory| memory.focused()) == focused {
+        if closed_by_keyboard(ui, &response) && ui.memory(|memory| memory.focused()) == focused {
             keyboard::give_back(ui.ctx(), response.id);
         }
         (response, inner)
@@ -62,7 +62,9 @@ fn closed_by_keyboard(ui: &Ui, button: &Response) -> bool {
     if open {
         ui.data_mut(|data| data.insert_temp(key, by_keyboard));
     }
-    !open && by_keyboard && !ui.input(|input| input.pointer.any_click())
+    // the pointer opens the next menu of a bar without a click
+    let other = Popup::is_any_open(ui.ctx());
+    !open && !other && by_keyboard && !ui.input(|input| input.pointer.any_click())
 }
 
 /// Instead of `response.context_menu`.

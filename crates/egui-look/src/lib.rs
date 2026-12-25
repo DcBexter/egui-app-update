@@ -13,6 +13,7 @@ mod menu;
 
 pub use blocks::*;
 pub use egui_phosphor::regular as icon;
+pub use keyboard::modal_keyboard;
 pub use menu::*;
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Theme, vec2};

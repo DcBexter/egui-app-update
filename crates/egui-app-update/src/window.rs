@@ -42,8 +42,6 @@ pub struct Updater {
     job: Option<Receiver<Answer>>,
     progress: Arc<Progress>,
     replaced: bool,
-    /// a window was there in the last frame
-    shown: bool,
     /// what the keyboard reached last, see [`Updater::scroll_to_reached`]
     reached: Option<egui::Id>,
 }
@@ -67,7 +65,6 @@ impl Updater {
             job: None,
             progress: Arc::default(),
             replaced: false,
-            shown: false,
             reached: None,
         }
     }
@@ -232,17 +229,12 @@ impl Updater {
         if self.job.is_some() && self.progress.is_loaded() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        let Some(window) = self.window.take() else {
-            self.shown = false;
-            return event;
-        };
-        if !std::mem::replace(&mut self.shown, true) {
-            // a menu opened with the keyboard stays open after Enter, over this window
-            egui::Popup::close_all(ctx);
-        }
+        let Some(window) = self.window.take() else { return event };
         let (program, mut stay) = (self.program, true);
         let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(egui_look::dialog_frame(ctx));
         let response = modal.show(ctx, |ui| {
+            // not `dialog`: this window can open by itself, and an Enter on its way elsewhere would install the version
+            egui_look::modal_keyboard(ui);
             let space = ctx.content_rect().size() - vec2(80.0, 80.0);
             // room for the same text where the program writes larger than egui does by itself
             let larger = (egui::TextStyle::Body.resolve(ui.style()).size / 13.0).max(1.0);
@@ -298,8 +290,6 @@ impl Updater {
             ui.memory(|memory| memory.focused().filter(|_| memory.focused_via() != Some(egui::FocusDirection::None)));
         if reached != self.reached
             && let Some(widget) = reached.and_then(|id| ui.ctx().read_response(id))
-            // right after opening, the focus can still be on a button of the program behind it
-            && widget.layer_id == ui.layer_id()
         {
             widget.scroll_to_me(None);
         }
@@ -530,12 +520,9 @@ fn heading_font(ui: &egui::Ui, size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::TextStyle::Heading.resolve(ui.style()).family)
 }
 
-/// Enter, unless it presses the button that has the focus or is still held down from opening the window.
+/// Enter, unless it presses the button that has the focus.
 fn enter(ui: &egui::Ui) -> bool {
-    let pressed = |event: &egui::Event| {
-        matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. })
-    };
-    ui.input(|input| input.events.iter().any(pressed)) && ui.memory(|memory| memory.focused().is_none())
+    ui.input(|input| input.key_pressed(egui::Key::Enter)) && ui.memory(|memory| memory.focused().is_none())
 }
 
 fn main_button(ui: &mut egui::Ui, text: &str) -> bool {
@@ -764,8 +751,8 @@ mod tests {
             assert!(is_open(&rig) && rig.query_by_label("Öffnen").is_none());
             rig.event(enter(false));
             rig.key_press(egui::Key::Enter);
-            rig.run_steps(2);
-            assert!(!is_open(&rig));
+            rig.run_steps(5);
+            assert!(!is_open(&rig) && rig.get_by_label("Hilfe").is_focused());
         }
     }
 
@@ -840,6 +827,44 @@ mod tests {
         rig.get_by_label("Die Arbeit ist unerwartet abgebrochen. Bitte noch einmal versuchen.");
         click(&mut rig, "OK");
         assert!(!is_open(&rig));
+    }
+
+    /// Closed with the keyboard, so that typing goes on where it was. After the mouse the keys belong to the program.
+    #[test]
+    fn the_focus_goes_back_to_what_is_behind_the_window() {
+        for (window, by_mouse) in [(Updater::open_about as fn(&mut Updater), false), (Updater::open_newer, false)]
+            .into_iter()
+            .chain([(Updater::open_about as fn(&mut Updater), true)])
+        {
+            let mut text = String::new();
+            let draw = move |ui: &mut egui::Ui, state: &mut State| {
+                egui_look::field(ui, "Name", &mut text);
+                state.events.extend(state.updater.as_mut().unwrap().show(
+                    ui.ctx(),
+                    Default::default(),
+                    &mut state.settings,
+                ));
+            };
+            let settings = Settings { found: "1.2.0".into(), notes: "- x".into(), ..Default::default() };
+            let state = State { updater: Some(Updater::new(PROGRAM)), settings, events: Vec::new() };
+            let mut rig = Harness::builder().with_size([700.0, 600.0]).build_ui_state(draw, state);
+            rig.key_press(egui::Key::Tab);
+            rig.run_steps(2);
+            let name = rig.ctx.memory(|memory| memory.focused());
+            assert!(name.is_some());
+            // it opens by itself, and what was still on its way there does nothing
+            window(rig.state_mut().updater.as_mut().unwrap());
+            rig.run_steps(3);
+            assert_eq!(rig.ctx.memory(|memory| memory.focused()), None);
+            if by_mouse {
+                click(&mut rig, "Schließen");
+            } else {
+                rig.key_press(egui::Key::Escape);
+            }
+            rig.run_steps(5);
+            assert!(!is_open(&rig) && rig.state().events.is_empty());
+            assert_eq!(rig.ctx.memory(|memory| memory.focused()), name.filter(|_| !by_mouse));
+        }
     }
 
     #[test]

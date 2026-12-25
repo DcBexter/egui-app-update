@@ -15,6 +15,8 @@ struct Dialog {
     viewport: ViewportId,
     /// Its layer, where its blocks find it.
     layer: Id,
+    /// Its blocks follow the rules for Enter.
+    rules: bool,
     first_pass: u64,
     last_pass: u64,
     /// What gets the keyboard when it is closed.
@@ -54,8 +56,15 @@ pub(crate) fn give_back(ctx: &Context, to: Id) {
     ctx.request_repaint();
 }
 
+/// For an [`egui::Modal`] of the program's own, in every pass and before its content: what is behind it no longer hears
+/// the keys, open menus close, and Enter held down counts once. After it is closed with the keyboard, the focus goes
+/// back to where it was. Unlike in [`dialog`](crate::dialog) nothing has the focus at first, and Enter presses nothing.
+pub fn modal_keyboard(ui: &Ui) {
+    begin(ui, false);
+}
+
 /// For each pass of a dialog, before its content.
-pub(crate) fn begin(ui: &Ui) {
+pub(crate) fn begin(ui: &Ui, rules: bool) {
     let ctx = ui.ctx();
     let (viewport, layer, pass) = (ctx.viewport_id(), ui.layer_id().id, ctx.cumulative_pass_nr());
     let focused = ctx.memory(|memory| memory.focused());
@@ -73,13 +82,13 @@ pub(crate) fn begin(ui: &Ui) {
         }
         // the menu it comes from stays open after Enter, unless the program closes it
         Popup::close_all(ctx);
-        let waiting = keyboard(ctx, |keyboard| keyboard.give_back.take_if(|back| back.viewport == viewport));
         Dialog {
             viewport,
             layer,
+            rules,
             first_pass: pass,
             last_pass: pass,
-            opener: waiting.map(|back| back.to).or(behind),
+            opener: behind,
             held: None,
             after_danger: false,
             enter_is_used: true,
@@ -87,16 +96,23 @@ pub(crate) fn begin(ui: &Ui) {
         }
     });
     (dialog.last_pass, dialog.after_danger, dialog.clicked) = (pass, false, clicked);
+    let opens = dialog.first_pass == pass;
+    // from the menu that has just closed in favour of this dialog
+    let in_front = opens || ctx.memory(|memory| memory.top_modal_layer()) == Some(ui.layer_id());
+    let from_behind = |id: Id| there(&id).is_some_and(|widget| widget.layer_id.id != layer);
+    let waiting = |back: &mut GiveBack| back.viewport == viewport && in_front && from_behind(back.to);
+    if let Some(back) = keyboard(ctx, |keyboard| keyboard.give_back.take_if(waiting)) {
+        dialog.opener = Some(back.to);
+    }
     dialog.enter_is_used &= enter_is_down;
     dialog.held = focused
         .filter(|id| there(id).is_some_and(|widget| widget.layer_id.id == layer))
         .or(dialog.held.filter(|id| there(id).is_some()));
-    // a key held down answers one question, not the next one as well; only in a text it may go on
-    if dialog.enter_is_used || !focused.is_some_and(|id| is_text(ctx, id)) {
-        let repeated = |event: &Event| {
-            matches!(event, Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: true, .. })
-        };
-        ctx.input_mut(|input| input.events.retain(|event| !repeated(event)));
+    // Pressed to open the dialog, or held down: that answers one question, not the next one as well. Only in a text it
+    // may go on.
+    if opens || dialog.enter_is_used || !focused.is_some_and(|id| is_text(ctx, id)) {
+        let used = |event: &Event| matches!(event, Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat, .. } if opens || *repeat);
+        ctx.input_mut(|input| input.events.retain(|event| !used(event)));
     }
     store(ctx, dialog);
 }
@@ -106,13 +122,12 @@ pub(crate) fn begin(ui: &Ui) {
 pub(crate) fn block(ui: &mut Ui, kind: Kind, draw: impl FnOnce(&mut Ui) -> Response) -> Response {
     let ctx = ui.ctx().clone();
     let (place, pass) = ((ctx.viewport_id(), ui.layer_id().id), ctx.cumulative_pass_nr());
-    let find = |dialog: &Dialog| (dialog.viewport, dialog.layer) == place && dialog.last_pass == pass;
+    let find = |dialog: &Dialog| dialog.rules && (dialog.viewport, dialog.layer) == place && dialog.last_pass == pass;
     let known = ctx.plugin_opt::<Keyboard>().and_then(|state| state.lock().dialogs.iter().copied().find(find));
     let Some(mut dialog) = known else { return draw(ui) };
     let free = || ctx.memory(|memory| memory.focused().is_none()) && !Popup::is_any_open(&ctx);
 
-    // not the Enter that has opened the dialog
-    let by_enter = kind == Kind::Main && dialog.first_pass != pass && ctx.input(enter) && free();
+    let by_enter = kind == Kind::Main && ctx.input(enter) && free();
     // egui lets Enter press what has the focus, unless it is locked or behind another dialog
     let button = ui.next_auto_id();
     if by_enter {
@@ -147,7 +162,7 @@ pub(crate) fn end(ui: &Ui) {
         let Some(dialog) = keyboard.dialogs.iter_mut().find(|dialog| (dialog.viewport, dialog.layer) == place) else {
             return;
         };
-        let typing = dialog.held.filter(|id| is_text(ctx, *id) && dialog.first_pass != dialog.last_pass);
+        let typing = dialog.held.filter(|id| is_text(ctx, *id));
         if let Some(id) = typing
             && ctx.input(enter)
             && ctx.memory(|memory| memory.focused().is_none())
@@ -385,6 +400,7 @@ mod tests {
                     state.open = true;
                     ui.close();
                 }
+                // this one leaves that to the dialog
                 state.open |= ui.button("Stays").clicked();
             })
         });
@@ -408,10 +424,10 @@ mod tests {
             (0..2 - menu as usize).for_each(|_| press(&mut rig, Key::Tab));
             let opener = focus(&rig);
             assert!(rig.get_by_label(name).is_focused());
-            for close in [&[Key::Escape][..], &[Key::Enter, Key::Enter]] {
+            for (entry, close) in [(Key::ArrowDown, &[Key::Escape][..]), (Key::ArrowUp, &[Key::Enter, Key::Enter])] {
                 press(&mut rig, Key::Enter);
                 if menu {
-                    press(&mut rig, Key::ArrowDown);
+                    press(&mut rig, entry);
                     press(&mut rig, Key::Enter);
                 }
                 assert!(rig.state().open && rig.get_by_label("OK").is_focused(), "{name}");

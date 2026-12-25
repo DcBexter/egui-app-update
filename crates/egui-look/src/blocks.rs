@@ -198,7 +198,7 @@ pub fn dialog<R>(ctx: &egui::Context, title: &str, width: f32, content: impl FnO
             ui.set_width(width.min(ctx.content_rect().width() - 2.0 * (sizes(ctx).dialog + step::S)));
             ui.heading(title);
             ui.add_space(step::S);
-            keyboard::begin(ui);
+            keyboard::begin(ui, true);
             let answer = content(ui);
             keyboard::end(ui);
             answer
