@@ -44,6 +44,8 @@ pub struct Updater {
     replaced: bool,
     /// what the keyboard reached last, see [`Updater::scroll_to_reached`]
     reached: Option<egui::Id>,
+    /// of the row below the text about the program; in a narrow window it is more than one
+    buttons_height: f32,
     /// Until then a window that has come up by itself takes no keys: they are still meant for the program.
     deaf_until: f64,
 }
@@ -68,6 +70,7 @@ impl Updater {
             progress: Arc::default(),
             replaced: false,
             reached: None,
+            buttons_height: 0.0,
             deaf_until: 0.0,
         }
     }
@@ -264,7 +267,8 @@ impl Updater {
                 let own = egui::IdSalt::new((std::mem::discriminant(&window), &settings.found));
                 // the heading, the row with the button and the distances need the rest
                 let news_height = height - 130.0 * larger;
-                stay = ui.push_id(own, |ui| self.content(ui, &window, logo, news_height, settings, &mut event)).inner;
+                let heights = (news_height, height - self.buttons_height);
+                stay = ui.push_id(own, |ui| self.content(ui, &window, logo, heights, settings, &mut event)).inner;
                 self.scroll_to_reached(ui);
                 if let Some(id) = self.reached.filter(|_| deaf) {
                     ui.memory_mut(|memory| memory.surrender_focus(id));
@@ -289,13 +293,13 @@ impl Updater {
         ui: &mut egui::Ui,
         window: &Window,
         logo: egui::TextureId,
-        news_height: f32,
+        (news_height, about_height): (f32, f32),
         settings: &mut Settings,
         event: &mut Option<Event>,
     ) -> bool {
         let program = self.program;
         match window {
-            Window::About => self.about(ui, logo, settings, event),
+            Window::About => self.about(ui, logo, about_height, settings, event),
             Window::Newer => self.newer_window(ui, settings, event),
             Window::News(news) => news_window(&program, ui, news, news_height),
             Window::Versions(versions) => list(&program, ui, versions, event),
@@ -324,6 +328,11 @@ impl Updater {
         if reached != self.reached
             && let Some(widget) = reached.and_then(|id| ui.ctx().read_response(id))
         {
+            // in sight, but not in this area: the buttons below the text, which need no scrolling
+            let seen = widget.interact_rect;
+            if seen.is_positive() && !ui.clip_rect().intersects(seen) {
+                return;
+            }
             widget.scroll_to_me(None);
         }
         self.reached = reached;
@@ -333,9 +342,45 @@ impl Updater {
         &mut self,
         ui: &mut egui::Ui,
         logo: egui::TextureId,
+        height: f32,
         settings: &mut Settings,
         event: &mut Option<Event>,
     ) -> bool {
+        let program = self.program;
+        if height < 150.0 {
+            // too small for the text and the buttons: they scroll together
+            self.about_text(ui, logo, settings, event);
+        } else {
+            let area = egui::ScrollArea::vertical().id_salt("about").max_height(height).auto_shrink([false, true]);
+            area.show(ui, |ui| {
+                self.about_text(ui, logo, settings, event);
+                self.scroll_to_reached(ui);
+            });
+        }
+        let above = ui.cursor().top();
+        ui.add_space(step::S);
+        let mut stay = !enter(ui);
+        ui.horizontal_wrapped(|ui| {
+            stay &= !main_button(ui, &program.text("Close", &[]));
+            if button(ui, &program.text("Look for updates", &[])) {
+                self.look(ui.ctx());
+            }
+            if button(ui, &program.text("Another version …", &[])) {
+                self.list_versions(ui.ctx());
+            }
+            if button(ui, &program.text("What is new?", &[])) {
+                self.whats_new(ui.ctx());
+            }
+        });
+        let height = ui.cursor().top() - above;
+        if (height - self.buttons_height).abs() > 0.5 {
+            self.buttons_height = height;
+            ui.ctx().request_discard("the text gets what the buttons leave");
+        }
+        stay
+    }
+
+    fn about_text(&self, ui: &mut egui::Ui, logo: egui::TextureId, settings: &mut Settings, event: &mut Option<Event>) {
         let program = self.program;
         let Program { name, version, repo, .. } = program;
         ui.horizontal(|ui| {
@@ -384,21 +429,6 @@ impl Updater {
             settings.off = !looks;
             *event = Some(Event::Save);
         }
-        ui.add_space(step::S);
-        let mut stay = !enter(ui);
-        ui.horizontal_wrapped(|ui| {
-            stay &= !main_button(ui, &program.text("Close", &[]));
-            if button(ui, &program.text("Look for updates", &[])) {
-                self.look(ui.ctx());
-            }
-            if button(ui, &program.text("Another version …", &[])) {
-                self.list_versions(ui.ctx());
-            }
-            if button(ui, &program.text("What is new?", &[])) {
-                self.whats_new(ui.ctx());
-            }
-        });
-        stay
     }
 
     fn newer_window(&mut self, ui: &mut egui::Ui, settings: &Settings, event: &mut Option<Event>) -> bool {
@@ -752,6 +782,40 @@ mod tests {
         }
     }
 
+    /// The text above them scrolls, and with the licence open as well.
+    #[test]
+    fn the_buttons_about_the_program_stay_in_sight() {
+        for (density, size) in [
+            (Density::Compact, [640.0, 480.0]),
+            (Density::Compact, [640.0, 360.0]),
+            (Density::Compact, [400.0, 420.0]),
+            (Density::Normal, [640.0, 360.0]),
+            (Density::Large, [800.0, 480.0]),
+        ] {
+            let mut rig = rig(Updater::open_about, Settings::default());
+            egui_look::set_up(&rig.ctx, density);
+            rig.set_size(size.into());
+            rig.run_steps(3);
+            let in_sight = |rig: &Harness<State>| {
+                for label in ["Schließen", "Nach Updates suchen", "Andere Version …", "Was ist neu?"] {
+                    let below = rig.get_by_label(label).rect().bottom();
+                    assert!(below < size[1] - 39.0, "{density:?} {size:?}, {label}: {below}");
+                }
+            };
+            in_sight(&rig);
+            for _ in 0..5 {
+                rig.key_press(egui::Key::Tab);
+                rig.run_steps(40);
+            }
+            rig.key_press(egui::Key::Space);
+            rig.run_steps(40);
+            rig.get_by_label("MIT License");
+            in_sight(&rig);
+            click(&mut rig, "Schließen");
+            assert!(!is_open(&rig));
+        }
+    }
+
     #[test]
     fn the_buttons_about_the_program_are_in_one_row() {
         for density in [Density::Compact, Density::Normal] {
@@ -809,14 +873,18 @@ mod tests {
     fn the_keyboard_brings_everything_into_sight() {
         let mut rig = rig(Updater::open_about, Settings::default());
         egui_look::set_up(&rig.ctx, Density::Normal);
-        rig.set_size([720.0, 460.0].into());
-        rig.run_steps(3);
-        for step in 1..=10 {
-            rig.key_press(egui::Key::Tab);
-            rig.run_steps(40);
-            let reached = rig.ctx.memory(|memory| memory.focused()).and_then(|id| rig.ctx.read_response(id)).unwrap();
-            let (seen, whole) = (reached.interact_rect.height(), reached.rect.height());
-            assert!(seen > whole - 1.0, "Tab {step}: {seen} of {whole}");
+        for size in [[720.0, 460.0], [640.0, 360.0], [400.0, 420.0], [360.0, 240.0]] {
+            rig.set_size(size.into());
+            rig.run_steps(3);
+            // twice, so once from the buttons back to the top
+            for step in 1..=20 {
+                rig.key_press(egui::Key::Tab);
+                rig.run_steps(40);
+                let focused = rig.ctx.memory(|memory| memory.focused());
+                let Some(reached) = focused.and_then(|id| rig.ctx.read_response(id)) else { continue };
+                let (seen, whole) = (reached.interact_rect.height(), reached.rect.height());
+                assert!(seen > whole - 1.0, "{size:?}, Tab {step}: {seen} of {whole}");
+            }
         }
     }
 
