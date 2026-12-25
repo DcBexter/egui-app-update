@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-/// A virus scanner or another window holds a file only for a moment.
-const TRIES: u32 = 5;
+/// A virus scanner or another window holds a file only for a moment. Four windows saving at once needed up to nine tries
+/// on a busy computer. More than a second would be felt where a file can never be read or replaced.
+const TRIES: u32 = 20;
 const PAUSE: Duration = Duration::from_millis(50);
 
 /// Files that are there but were not read: the program goes on with its defaults, which must not replace them.
