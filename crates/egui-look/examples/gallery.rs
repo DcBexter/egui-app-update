@@ -21,7 +21,7 @@ impl Gallery {
     fn blocks(&mut self, ui: &mut Ui) {
         egui_look::menu_bar(ui, |ui| {
             for menu in ["Datei", "Bearbeiten", "Ansicht"] {
-                ui.menu_button(menu, |ui| {
+                egui_look::menu_button(ui, menu, |ui| {
                     let _ = ui.button("Öffnen …");
                     let _ = ui.button("Speichern");
                 });
