@@ -4,6 +4,7 @@
 #            dessen Bibliotheken noch vom Paket da sind
 #   klein    das Paket fürs Terminal: bringt keine Fenster-Bibliotheken mit, startet, lässt sich entfernen
 #   wechsel  vom großen zum kleinen und zurück: Danach ist immer genau eines da, und es startet
+# packaging/pruefen.sh läuft nach dem Installieren, nach dem Entfernen und wenn das große das kleine abgelöst hat, TEIL sagt ihm, wo es ist.
 # Läuft im Ordner des Programms und braucht PROGRAMM, wahlweise ARGUMENTE und TERMINAL. Das Bild liegt danach in start.
 set -eu
 if [ -n "${IMAGE:-}" ]; then
@@ -74,6 +75,12 @@ nur() { # Paket $1 ist da und startet, Paket $2 ist weg
   "$TERMINAL" --help >/dev/null
   if [ "$1" = "$PROGRAMM" ]; then show "$PROGRAMM" /tmp/bild.png; else "$PROGRAMM" --help >/dev/null; fi
 }
+gewechselt() { # das große hat das kleine abgelöst: wie nur, und was packaging/entfernen.sh wegnähme, ist noch da
+  nur "$1" "$2"
+  # der Rest, der vom abgelösten Paket in der Liste steht
+  if [ $ext = deb ]; then dpkg --purge "$2"; fi
+  own gewechselt
+}
 scheitert() { # der Befehl darf nicht gehen, und zwar weil sich die beiden Pakete ausschließen
   if "$@" >/tmp/ausgabe 2>&1; then cat /tmp/ausgabe; exit 1; fi
   cat /tmp/ausgabe
@@ -108,41 +115,51 @@ klein)
   fi
   # Fenster-Bibliotheken: weder gelinkt noch als Abhängigkeit mitgekommen
   if { ldd "/usr/bin/$TERMINAL"; ldconfig -p; } | grep -E 'libX|libxcb|libxkb|libwayland|libEGL|libGL'; then exit 1; fi
+  # erst danach: pruefen.sh darf selbst etwas installieren
+  own installiert
   $remove "$TERMINAL"
   test -z "$(find /usr -name "$PROGRAMM*")"
+  own entfernt
   ;;
 wechsel)
   # shellcheck disable=SC2086
   $install $bildschirm "$gross" >/dev/null
   nur "$PROGRAMM" "$TERMINAL"
+  own installiert
   if [ $ext = deb ]; then
     scheitert dpkg -i "$klein"
-    nur "$PROGRAMM" "$TERMINAL"
-    # apt nimmt das große dafür weg und fragt vorher
-    $install "$klein" >/dev/null
-    nur "$TERMINAL" "$PROGRAMM"
-    dpkg -i "$gross"
-    nur "$PROGRAMM" "$TERMINAL"
-    $install "$klein" >/dev/null
   else
     scheitert rpm -i --nosignature "$klein"
     scheitert rpm -U --nosignature "$klein"
     # shellcheck disable=SC2086 # Befehl mit Argumenten
     scheitert $install "$klein"
-    nur "$PROGRAMM" "$TERMINAL"
-    $remove "$PROGRAMM"
-    rpm -i --nosignature "$klein"
+  fi
+  nur "$PROGRAMM" "$TERMINAL"
+  $remove "$PROGRAMM"
+  own entfernt
+  if [ $ext = deb ]; then dpkg -i "$klein"; else rpm -i --nosignature "$klein"; fi
+  nur "$TERMINAL" "$PROGRAMM"
+  own installiert
+  if [ $ext = deb ]; then
+    dpkg -i "$gross"
+    gewechselt "$PROGRAMM" "$TERMINAL"
+    # apt entfernt das andere dafür zuerst wie jedes Paket, entfernen.sh läuft also. Beim großen fragt es vorher.
+    $install "$klein" >/dev/null
     nur "$TERMINAL" "$PROGRAMM"
+    $remove "$TERMINAL"
+  else
     # nur -U beachtet Obsoletes
     scheitert rpm -i --nosignature "$gross"
     nur "$TERMINAL" "$PROGRAMM"
     rpm -U --nosignature "$gross"
-    nur "$PROGRAMM" "$TERMINAL"
+    gewechselt "$PROGRAMM" "$TERMINAL"
     $remove "$PROGRAMM"
-    $install "$klein" >/dev/null
   fi
+  own entfernt
+  $install "$klein" >/dev/null
   nur "$TERMINAL" "$PROGRAMM"
+  own installiert
   $install "$gross" >/dev/null
-  nur "$PROGRAMM" "$TERMINAL"
+  if [ $ext = deb ]; then nur "$PROGRAMM" "$TERMINAL"; else gewechselt "$PROGRAMM" "$TERMINAL"; fi
   ;;
 esac

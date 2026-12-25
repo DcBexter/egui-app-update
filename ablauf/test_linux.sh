@@ -14,6 +14,31 @@ cp "$repo/rust-toolchain.toml" "$repo/Cargo.lock" "$repo/LICENSE" .
 cp "$repo/packaging/icon.png" packaging/
 echo '<svg xmlns="http://www.w3.org/2000/svg"/>' > packaging/icon.svg
 printf '[Desktop Entry]\nType=Application\nName=Kleiner Test\nExec=kleiner-test\n' > packaging/kleiner-test.desktop
+# schreibt nur auf, wann es läuft, das vergleicht pruefen.sh. Das % hätte in rpm eine eigene Bedeutung.
+cat > packaging/entfernen.sh <<'ENTFERNEN'
+echo "%{name}% $1" >> /tmp/entfernen
+false
+ENTFERNEN
+cat > packaging/pruefen.sh <<'PRUEFEN'
+gelaufen() { test "$(sort -u /tmp/entfernen)" = "$1"; }
+case $1 in
+installiert | gewechselt)
+  test ! -e /tmp/entfernen
+  # die weitere Datei des kleinen Pakets
+  if [ "$TEIL" = klein ]; then test "$(stat -c '%u %a' /usr/share/kleiner-test-cli/zusatz.txt)" = '0 644'; fi
+  ;;
+entfernt)
+  gelaufen '%{name}% entfernen'
+  if command -v dpkg; then
+    dpkg --purge kleiner-test kleiner-test-cli
+    gelaufen '%{name}% entfernen
+%{name}% vollstaendig'
+  fi
+  rm /tmp/entfernen
+  ;;
+esac
+PRUEFEN
+echo Zusatz > zusatz.txt
 cat > Cargo.toml <<TOML
 [package]
 name = "kleiner-test"
@@ -56,7 +81,7 @@ python3 "$ablauf/lizenzen.py" target/LIZENZEN.txt "$NAME"
 
 for terminal in '' kleiner-test-cli; do
   rm -rf dist
-  TERMINAL=$terminal sh "$ablauf/linux.sh"
+  TERMINAL=$terminal TERMINAL_DATEIEN='zusatz.txt usr/share/kleiner-test-cli' sh "$ablauf/linux.sh"
   ls dist
   # ohne eigenes Paket fürs Terminal entstehen nur die drei Dateien, die es immer gab
   test "$(find dist -type f | wc -l)" = "$([ -z "$terminal" ] && echo 3 || echo 6)"
