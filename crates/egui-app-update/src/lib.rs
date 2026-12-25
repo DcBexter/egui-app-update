@@ -77,6 +77,10 @@ pub struct Settings {
 pub const TEXTS: &[(&str, &str)] = &[
     ("All versions on GitHub", "Alle Versionen auf GitHub"),
     ("Another version …", "Andere Version …"),
+    (
+        "Another window of the program is in the way. Please close all its windows, start it again and try again.",
+        "Ein anderes Fenster des Programms ist im Weg. Bitte alle seine Fenster schließen, es neu starten und es noch einmal versuchen.",
+    ),
     ("Cancel", "Abbrechen"),
     ("Close", "Schließen"),
     ("Download the licence texts", "Lizenztexte herunterladen"),

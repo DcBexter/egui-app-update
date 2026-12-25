@@ -271,8 +271,10 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     if let Some(Special { install, .. }) = special {
         return install(data);
     }
-    let mut swapped = Vec::new();
+    let (mut swapped, mut _alone) = (Vec::new(), None);
     if kind == Kind::Own {
+        // held until the new version runs or the one before is back
+        _alone = Some(alone(&exe).map_err(|error| not_replaced(program, &exe, &error))?);
         let files = new_files(program, &exe, version, &release, &data, progress)?;
         replace_all(&files).map_err(|error| not_replaced(program, &exe, &error))?;
         swapped.extend(files.into_iter().map(|file| file.0));
@@ -287,7 +289,14 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
 }
 
 fn not_replaced(program: &Program, exe: &Path, error: &io::Error) -> String {
-    format!("{} {error}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
+    let why = match error.kind() {
+        IN_THE_WAY => program.text(
+            "Another window of the program is in the way. Please close all its windows, start it again and try again.",
+            &[],
+        ),
+        _ => error.to_string(),
+    };
+    format!("{} {why}\n{}", program.text("The program cannot be replaced:", &[]), exe.display())
 }
 
 /// This program and those beside it as they are in the release: where each belongs and its content.
@@ -385,6 +394,34 @@ fn with_ending(path: &Path, ending: &str) -> PathBuf {
     let mut combined = path.as_os_str().to_owned();
     combined.push(ending);
     combined.into()
+}
+
+/// Another window of this program is installing, or still runs from a file that has to go.
+const IN_THE_WAY: io::ErrorKind = io::ErrorKind::ExecutableFileBusy;
+
+/// Only one window at a time may swap the files: two at once could leave no program at all. The lock ends with the
+/// file, also after a crash.
+#[cfg(windows)]
+fn alone(exe: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const HELD_BY_ANOTHER: i32 = 32;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).share_mode(0).custom_flags(DELETE_ON_CLOSE);
+    options.open(with_ending(exe, ".sperre")).map_err(|error| match error.raw_os_error() {
+        Some(HELD_BY_ANOTHER) => IN_THE_WAY.into(),
+        _ => error,
+    })
+}
+
+/// See above. Linux can lock the folder itself; where the disk knows no locks it goes on without one.
+#[cfg(unix)]
+fn alone(exe: &Path) -> io::Result<std::fs::File> {
+    let folder = std::fs::File::open(exe.parent().unwrap_or(exe))?;
+    match folder.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Err(IN_THE_WAY.into()),
+        _ => Ok(folder),
+    }
 }
 
 /// Either all files are new afterwards or none is.
@@ -649,6 +686,19 @@ mod tests {
         std::fs::hard_link(&other, with_ending(&exe, ".neu")).unwrap();
         replace(&exe, NEW).unwrap();
         assert_eq!((std::fs::read(&other).unwrap(), std::fs::read(&exe).unwrap()), (b"keep".to_vec(), NEW.to_vec()));
+    }
+
+    #[test]
+    fn only_one_window_installs_at_a_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        let first = alone(&exe).unwrap();
+        let error = alone(&exe).unwrap_err();
+        let text = not_replaced(&PROGRAM, &exe, &error);
+        assert!(text.contains("Bitte alle seine Fenster schließen"), "{text}");
+        drop(first);
+        drop(alone(&exe).unwrap());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     }
 
     #[test]
