@@ -35,6 +35,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -61,15 +62,15 @@ jobs:
           if [ -n "$(git ls-files neuerungen)" ]; then git add -A -- neuerungen; fi
           if git diff --cached --quiet; then echo 'Schon erledigt'; exit; fi
           git commit -m "$titel"
+          gh auth setup-git # git meldet sich mit GH_TOKEN an, nur in diesem Schritt
           if git push origin "HEAD:$MAIN"; then exit; fi
 
-          echo "$MAIN ist geschützt, also über einen PR"
+          echo "Der direkte Push ging nicht, $MAIN ist geschützt oder inzwischen weiter. Also über einen PR"
+          git push --force origin "$branch"
           if [ -z "$PRUEFUNGEN" ]; then
-            git push --force origin "$branch"
             echo "::notice::Die Neuerungen sind im Branch $branch zusammengeführt. Nach main kommen sie mit: gh pr create --head $branch --title '$titel' --body ''"
             exit
           fi
-          git push --force origin "$branch"
           if [ -z "$(gh pr list --head "$branch" --json number --jq '.[].number')" ]; then
             gh pr create --base "$MAIN" --head "$branch" --title "$titel" --body 'Vom Ablauf nach dem Release angelegt. Unten „Approve workflows to run“ anklicken und mergen, sobald die Prüfungen grün sind.'
           fi

@@ -1,7 +1,8 @@
 //! Windows: folders are listed and changed through handles. Only the first folder is opened by its path. Every other
 //! folder and file is opened relative to the handle of its parent, itself and never what it may point to, so a link
 //! swapped in on the way cannot lead a call somewhere else. Paths may have the full 32,767 characters of Windows.
-//! What lies deeper, after a long folder was moved into another, has no path any more and is reached by its number.
+//! What lies deeper, after a long folder was moved into another, has no path any more and is reached by its number
+//! (`open_by_number`, `nearby`).
 //! Listing takes one call per 64 KiB of entries, which bring size, time, attributes and the kind of link along.
 
 use std::cell::RefCell;
@@ -18,10 +19,11 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_BASIC_INFORMATION, FILE_COMPRESSION_INFORMATION, FILE_DIRECTORY_FILE, FILE_FULL_DIR_INFORMATION,
     FILE_ID_INFORMATION, FILE_INFORMATION_CLASS, FILE_INTERNAL_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_BY_FILE_ID, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_STANDARD_INFORMATION,
-    FILE_SYNCHRONOUS_IO_NONALERT, FileAttributeTagInformation, FileBasicInformation, FileCompressionInformation,
-    FileFullDirectoryInformation, FileIdExtdDirectoryInformation, FileIdFullDirectoryInformation, FileIdInformation,
-    FileInternalInformation, FileStandardInformation, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile,
+    FILE_OPEN_BY_FILE_ID, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+    FILE_STANDARD_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAttributeTagInformation, FileBasicInformation,
+    FileCompressionInformation, FileFullDirectoryInformation, FileIdExtdDirectoryInformation,
+    FileIdFullDirectoryInformation, FileIdInformation, FileInternalInformation, FileRenameInformation,
+    FileStandardInformation, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION, RtlNtStatusToDosError, STATUS_INVALID_PARAMETER,
@@ -130,8 +132,12 @@ fn shared_id(number: u128, size: i64, written: i64) -> Option<FileId> {
 
 /// Opens a folder by its path, only to be asked about and to start from. A link as the last part is opened itself.
 pub(crate) fn open_path(path: &Path) -> io::Result<Handle> {
+    open_at(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+}
+
+fn open_at(path: &Path, access: u32) -> io::Result<Handle> {
     let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .access_mode(access)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
         .open(path)?;
     Ok(OwnedHandle::from(file))
@@ -160,7 +166,7 @@ fn open_child(parent: &Handle, name: &OsStr, access: u32, options: u32) -> io::R
 }
 
 /// Opens a child whose whole path is longer than Windows allows. Opened by its number it has none, and what lies in it
-/// opens as usual. Only the child itself can neither be moved nor removed like that.
+/// opens as usual. Only the child itself can neither be moved nor removed like that: see `nearby`.
 ///
 /// A number alone would also lead somewhere else. So the folder is asked once more afterwards whether the child was
 /// still in it.
@@ -327,13 +333,12 @@ fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
     }
 }
 
-/// Fills in when the content was written, and the latest time there is. Zero stands for a time the file system does
-/// not know: FAT has no change time, for example.
+/// Fills in when the content was written, and the latest time there is.
 fn times(info: &mut Info, all: [i64; 3]) {
     // From 100 ns since 1601 to seconds since 1970.
     let seconds = |time: i64| time / 10_000_000 - 11_644_473_600;
     info.modified = seconds(all[0]).max(0);
-    info.touched = all.into_iter().filter(|&time| time > 0).max().map_or(i64::MAX, seconds);
+    info.touched = crate::latest(all.map(seconds));
 }
 
 /// Whether a junction stands for a whole drive (`mountvol`) and not for a folder. Unknown counts as yes.
@@ -368,6 +373,12 @@ pub(crate) fn is_root(handle: &Handle) -> io::Result<bool> {
     final_path(handle, VOLUME_NAME_NONE).map(|path| path == [0x5c])
 }
 
+/// Whether an open file lies in the recycle bin of its drive.
+pub(crate) fn in_bin(handle: &Handle) -> io::Result<bool> {
+    let path = final_path(handle, VOLUME_NAME_NONE)?;
+    Ok(String::from_utf16_lossy(&path).to_ascii_lowercase().starts_with(r"\$recycle.bin\"))
+}
+
 fn final_path(handle: &Handle, volume_name: u32) -> io::Result<Vec<u16>> {
     let mut buf = vec![0u16; 512];
     loop {
@@ -394,7 +405,7 @@ fn final_path(handle: &Handle, volume_name: u32) -> io::Result<Vec<u16>> {
 }
 
 /// `\\?\C:\x` as `C:\x` and `\\?\UNC\server\share` as `\\server\share`.
-fn plain(path: &[u16]) -> OsString {
+pub(crate) fn plain(path: &[u16]) -> OsString {
     const VERBATIM: [u16; 4] = [0x5c, 0x5c, 0x3f, 0x5c];
     const UNC: [u16; 4] = [0x55, 0x4e, 0x43, 0x5c];
     let Some(rest) = path.strip_prefix(&VERBATIM) else { return OsString::from_wide(path) };
@@ -593,19 +604,78 @@ pub(crate) fn hold(file: File) -> io::Result<Handle> {
     open_wide(&file, &[], FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0)
 }
 
-pub(crate) fn delete_file(_: &Handle, _: &OsStr, file: File) -> io::Result<()> {
-    delete(&file).map_err(|e| match e.raw_os_error() {
+/// Fails with `InvalidFilename` when that only works `nearby`.
+pub(crate) fn delete_file(parent: &Handle, name: &OsStr, file: &File) -> io::Result<()> {
+    delete(file).map_err(|e| match e.raw_os_error() {
         // The right to remove it was checked when it was opened. What is left is a program that runs from it.
         Some(code) if code as u32 == ERROR_ACCESS_DENIED => {
             io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32)
         }
-        _ => e,
+        _ => or_beyond_paths(e, parent, name),
     })
 }
 
-/// Removes a folder that is empty.
-pub(crate) fn delete_folder(_: &Handle, _: &OsStr, folder: Handle) -> io::Result<()> {
-    delete_place(folder)
+/// Removes a folder that is empty. Fails with `InvalidFilename` when that only works `nearby`.
+pub(crate) fn delete_folder(parent: &Handle, name: &OsStr, folder: Handle) -> io::Result<()> {
+    delete_place(folder).map_err(|e| or_beyond_paths(e, parent, name))
+}
+
+/// Windows refuses to remove what was opened by its number as "invalid". Says when that was the reason.
+fn or_beyond_paths(e: io::Error, parent: &Handle, name: &OsStr) -> io::Error {
+    if e.kind() != io::ErrorKind::InvalidInput {
+        return e;
+    }
+    let text: Vec<u16> = name.encode_wide().collect();
+    match open_wide(parent, &text, SYNCHRONIZE, 0) {
+        Err(long) if long.kind() == io::ErrorKind::InvalidFilename => long,
+        _ => e,
+    }
+}
+
+/// Where paths end, Windows opens and removes only what has a path. So for as long as `work` takes, the folder `name`
+/// moves from `parent` into `top`, where the paths in it are short. Nothing in it may be open.
+pub(crate) fn nearby(top: &Handle, parent: &Handle, name: &OsStr, work: &mut dyn FnMut(&Handle)) -> io::Result<()> {
+    let folder = open_child(parent, name, DELETE | SYNCHRONIZE, FILE_DIRECTORY_FILE)?;
+    let mut tries = 0;
+    let short = loop {
+        let short = OsString::from(format!("~{tries}"));
+        match rename(&folder, top, &short) {
+            Ok(()) => break short,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let done = open_folder(top, &short).map(|folder| work(&folder));
+    rename(&folder, parent, name).and(done)
+}
+
+/// Moves what is open for removal into another folder of its drive, under a name nobody has.
+fn rename(from: &Handle, to: &Handle, name: &OsStr) -> io::Result<()> {
+    const NAME_AT: usize = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let text: Vec<u16> = name.encode_wide().collect();
+    let bytes = size_of_val(&*text);
+    let target = FILE_RENAME_INFORMATION {
+        RootDirectory: to.as_raw_handle(),
+        FileNameLength: bytes as u32,
+        ..Default::default()
+    };
+    let mut buf = vec![0u64; size_of_val(&target).max(NAME_AT + bytes).div_ceil(8)];
+    let mut io = IO_STATUS_BLOCK::default();
+    // SAFETY: the buffer is aligned to eight bytes and has room for the struct and for the name in its last field. Its
+    // length is passed, and both handles are open
+    let status = unsafe {
+        buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>().write(target);
+        buf.as_mut_ptr().cast::<u8>().add(NAME_AT).cast::<u16>().copy_from_nonoverlapping(text.as_ptr(), text.len());
+        let len = size_of_val(&*buf) as u32;
+        NtSetInformationFile(from.as_raw_handle(), &mut io, buf.as_ptr().cast(), len, FileRenameInformation)
+    };
+    if status < 0 { Err(status_error(status)) } else { Ok(()) }
+}
+
+/// What lies at `path` in the bin goes into `folder` under `name`, if nobody took that name meanwhile.
+pub(crate) fn out_of_bin(path: &Path, folder: &Handle, name: &OsStr) -> io::Result<()> {
+    let file = open_at(path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)?;
+    if in_bin(&file)? { rename(&file, folder, name) } else { Err(io::ErrorKind::NotFound.into()) }
 }
 
 /// Removes the folder a place stands for, if it is empty.
@@ -625,27 +695,27 @@ fn delete(handle: &Handle) -> io::Result<()> {
         Err(e) if !matches!(e.raw_os_error().map(|c| c as u32), Some(ERROR_ACCESS_DENIED | ERROR_DIR_NOT_EMPTY)) => {
             // FAT, exFAT and most shares only know the old way, which refuses what is read-only.
             let old = || set(handle, FileDispositionInfo, &FILE_DISPOSITION_INFO { DeleteFile: true });
-            old().or_else(|e| match writable(handle) {
-                Ok(true) => old(),
-                _ => Err(e),
-            })
+            old().or_else(|e| without_read_only(handle, &old).unwrap_or(Err(e)))
         }
         done => done,
     }
 }
 
-/// Takes the read-only attribute away. False when there is none.
-fn writable(handle: &Handle) -> io::Result<bool> {
+/// Tries once more without the read-only attribute, and puts it back when that fails too: a folder that is not empty
+/// needs it for its icon. `None` when there is no such attribute, or it cannot be taken away.
+fn without_read_only(handle: &Handle, delete: &dyn Fn() -> io::Result<()>) -> Option<io::Result<()>> {
     let mut basic = FILE_BASIC_INFORMATION::default();
-    query(handle, FileBasicInformation, &mut basic)?;
-    if basic.FileAttributes & FILE_ATTRIBUTE_READONLY == 0 {
-        return Ok(false);
+    query(handle, FileBasicInformation, &mut basic).ok()?;
+    let before = basic.FileAttributes;
+    if before & FILE_ATTRIBUTE_READONLY == 0 {
+        return None;
     }
+    let change = open_wide(handle, &[], FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, 0).ok()?;
     // Times of zero stay as they are.
-    let attributes = basic.FileAttributes & !FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL;
-    let basic = FILE_BASIC_INFO { FileAttributes: attributes, ..Default::default() };
-    set(&open_wide(handle, &[], FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, 0)?, FileBasicInfo, &basic)?;
-    Ok(true)
+    let put =
+        |attributes| set(&change, FileBasicInfo, &FILE_BASIC_INFO { FileAttributes: attributes, ..Default::default() });
+    put(before & !FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL).ok()?;
+    Some(delete().inspect_err(|_| _ = put(before)))
 }
 
 fn set<T>(handle: &Handle, class: FILE_INFO_BY_HANDLE_CLASS, value: &T) -> io::Result<()> {

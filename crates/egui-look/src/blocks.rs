@@ -1,5 +1,6 @@
 //! The building blocks. Each one brings its own distances and colours, whatever the [`Ui`] around it has set: in a
 //! `MenuBar`, for example, egui leaves two pixels beside the text of a button and takes its colour away.
+use crate::keyboard::{self, Kind};
 use crate::{CARD_CORNER, DIALOG_CORNER, Pal, pal, sizes, step, theme};
 use egui::{
     Atom, Button, Color32, Frame, Label, Layout, Margin, Modal, ModalResponse, Response, RichText, Stroke, Style,
@@ -39,12 +40,18 @@ fn filled(style: &mut Style, pal: &Pal, fill: Color32) {
 
 /// The button for what the window is there for. One per window, and the one Enter presses.
 pub fn main_button(ui: &mut Ui, text: &str) -> Response {
-    filled_button(ui, text, pal(ui).accent)
+    filled_button(ui, Kind::Main, text, pal(ui).accent)
 }
 
-/// Instead of [`main_button`] when something is lost for good. Enter should not press it.
+/// Instead of [`main_button`] when something is lost for good. In a [`dialog`] Enter presses the button after it.
 pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
-    filled_button(ui, text, pal(ui).danger)
+    // An id of its own. egui counts them, and a main button that was in this place a moment ago would leave the focus
+    // to it: the next Enter would delete.
+    let own = egui::Id::unique(text).value() as usize;
+    ui.skip_ahead_auto_ids(own);
+    let response = filled_button(ui, Kind::Danger, text, pal(ui).danger);
+    ui.skip_ahead_auto_ids(own.wrapping_neg());
+    response
 }
 
 /// With its text in the middle, where egui follows the `Ui` around it, and never on two lines.
@@ -53,15 +60,15 @@ fn text_button(ui: &Ui, text: &str) -> Button<'static> {
     Button::new(atoms).gap(0.0).wrap_mode(TextWrapMode::Extend).min_size(vec2(sizes(ui.ctx()).button, 0.0))
 }
 
-fn filled_button(ui: &mut Ui, text: &str, fill: Color32) -> Response {
+fn filled_button(ui: &mut Ui, kind: Kind, text: &str, fill: Color32) -> Response {
     let (pal, button) = (pal(ui), text_button(ui, text));
-    own(ui, |style| filled(style, pal, fill), button)
+    keyboard::block(ui, kind, |ui| own(ui, |style| filled(style, pal, fill), button))
 }
 
 /// Every other button.
 pub fn button(ui: &mut Ui, text: &str) -> Response {
     let button = text_button(ui, text);
-    own(ui, |_| {}, button)
+    keyboard::block(ui, Kind::Other, |ui| own(ui, |_| {}, button))
 }
 
 /// A button that is only a sign from [`crate::icon`]. `name` is what it does: for the tooltip and for programs that
@@ -99,6 +106,7 @@ pub fn menu_bar<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     let bar = move |style: &mut Style| {
         menu(style);
         style.spacing.item_spacing.x = 0.0;
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, pal.text);
     };
     let config = egui::containers::menu::MenuConfig::new().style(menu);
     egui::MenuBar::new().style(bar).config(config).ui(ui, content).inner
@@ -130,16 +138,19 @@ pub(crate) fn border(pal: &Pal) -> Color32 {
     pal.weak.gamma_multiply(0.7)
 }
 
-/// A label and what it is for beside it. All rows of a window have the same column for the labels.
+/// A label and what it is for beside it. All rows of a window have the same column for the labels. It may be empty for
+/// something with a text of its own, such as a checkbox.
 pub fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> Response) -> Response {
     let sizes = sizes(ui.ctx());
     ui.horizontal(|ui| {
         let size = vec2(sizes.label, sizes.height);
-        let label = ui.allocate_ui_with_layout(size, Layout::left_to_right(egui::Align::Center), |ui| {
+        let shown = ui.allocate_ui_with_layout(size, Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(size.x);
             ui.add(Label::new(label).wrap())
         });
-        add(ui).labelled_by(label.inner.id)
+        let response = add(ui);
+        // an empty one would take the place of its own name
+        if label.is_empty() { response } else { response.labelled_by(shown.inner.id) }
     })
     .inner
 }
@@ -147,7 +158,8 @@ pub fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> Response) -> R
 /// A line to type into, with its label.
 pub fn field(ui: &mut Ui, label: &str, text: &mut String) -> Response {
     row(ui, label, |ui| {
-        own(ui, |_| {}, TextEdit::singleline(text).desired_width(f32::INFINITY).align(egui::Align2::LEFT_CENTER))
+        let edit = TextEdit::singleline(text).desired_width(f32::INFINITY).align(egui::Align2::LEFT_CENTER);
+        keyboard::block(ui, Kind::Field, |ui| own(ui, |_| {}, edit))
     })
 }
 
@@ -172,6 +184,11 @@ pub fn dialog_frame(ctx: &egui::Context) -> Frame {
 
 /// A question in the middle of the window: title, content and, at the end of `content`, [`buttons`].
 ///
+/// It opens with the keyboard on the first [`field`], or else on the [`main_button`], but after a [`danger_button`] on
+/// the button behind that, Cancel. Enter presses the main button, from a field too; so a program does not look for
+/// Enter itself. What the program gives the focus to keeps it. After it is closed with the keyboard, the focus goes back
+/// to where it was; for the rows of a list see [`modal_keyboard`](crate::modal_keyboard).
+///
 /// `should_close` of the answer is true after Esc and after a click beside it; whoever may lose what was typed only
 /// looks at Esc.
 pub fn dialog<R>(ctx: &egui::Context, title: &str, width: f32, content: impl FnOnce(&mut Ui) -> R) -> ModalResponse<R> {
@@ -182,7 +199,10 @@ pub fn dialog<R>(ctx: &egui::Context, title: &str, width: f32, content: impl FnO
             ui.set_width(width.min(ctx.content_rect().width() - 2.0 * (sizes(ctx).dialog + step::S)));
             ui.heading(title);
             ui.add_space(step::S);
-            content(ui)
+            keyboard::begin(ui, true);
+            let answer = content(ui);
+            keyboard::end(ui);
+            answer
         })
 }
 
@@ -349,6 +369,159 @@ mod tests {
         // the third one is cut off at the bottom
         assert_eq!(scrolled(|rig| rig.get_by_label("2").click()), 0.0);
         assert_eq!(scrolled(|rig| rig.get_by_label("8").focus()), 0.0);
+    }
+
+    /// Opens a dialog with Enter on a button behind it, then does what `act` says. Answers what was pressed.
+    fn pressed(content: fn(&mut Ui, &mut String) -> &'static str, act: impl FnOnce(&mut Harness)) -> Vec<&'static str> {
+        let (mut open, mut text, mut pressed) = (false, String::new(), vec![]);
+        let mut rig = rig(Density::Normal, |ui| {
+            if ui.button("Open").clicked() {
+                pressed.push("Open");
+                open = true;
+            }
+            if open {
+                match dialog(ui.ctx(), "Title", 400.0, |ui| content(ui, &mut text)).inner {
+                    "" => (),
+                    name => pressed.push(name),
+                }
+            }
+        });
+        press(&mut rig, egui::Key::Tab);
+        press(&mut rig, egui::Key::Enter);
+        act(&mut rig);
+        drop(rig);
+        assert_eq!(pressed.remove(0), "Open");
+        pressed
+    }
+
+    fn press(rig: &mut Harness, key: egui::Key) {
+        rig.key_press(key);
+        rig.run_steps(3);
+    }
+
+    /// The main button or the danger button, and Cancel.
+    fn answers(ui: &mut Ui, yes: Block, name: &'static str) -> &'static str {
+        buttons(ui, |ui| {
+            let yes = yes(ui, name).clicked();
+            let no = button(ui, "Cancel").clicked();
+            assert!(!(yes && no));
+            if yes { name } else { ["", "Cancel"][no as usize] }
+        })
+    }
+
+    #[test]
+    fn enter_presses_the_main_button_once() {
+        let save = |ui: &mut Ui, _: &mut String| answers(ui, main_button, "Save");
+        // the Enter that opens the dialog does not answer it
+        assert_eq!(pressed(save, |_| ()), [""; 0]);
+        assert_eq!(pressed(save, |rig| press(rig, egui::Key::Enter)), ["Save"]);
+        // after a click on nothing as well
+        let nothing = |rig: &mut Harness| {
+            rig.get_by_label("Title").click();
+            rig.run_steps(3);
+            assert_eq!(rig.ctx.memory(|memory| memory.focused()), None);
+            press(rig, egui::Key::Enter);
+        };
+        assert_eq!(pressed(save, nothing), ["Save"]);
+        let tab = |rig: &mut Harness| [egui::Key::Tab, egui::Key::Enter].map(|key| press(rig, key));
+        assert_eq!(pressed(save, |rig| _ = tab(rig)), ["Cancel"]);
+        let locked = |ui: &mut Ui, _: &mut String| {
+            let save = ui.add_enabled_ui(false, |ui| main_button(ui, "Save")).inner;
+            ["", "Save"][save.clicked() as usize]
+        };
+        assert_eq!(pressed(locked, |rig| press(rig, egui::Key::Enter)), [""; 0]);
+    }
+
+    #[test]
+    fn enter_never_presses_a_danger_button_by_itself() {
+        let delete = |ui: &mut Ui, _: &mut String| answers(ui, danger_button, "Delete");
+        assert_eq!(pressed(delete, |rig| press(rig, egui::Key::Enter)), ["Cancel"]);
+        let typed = |ui: &mut Ui, text: &mut String| {
+            field(ui, "Name", text);
+            answers(ui, danger_button, "Delete")
+        };
+        assert_eq!(pressed(typed, |rig| (0..3).for_each(|_| press(rig, egui::Key::Enter))), [""; 0]);
+        // only who goes there presses it
+        let back = |rig: &mut Harness| {
+            rig.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+            rig.run_steps(3);
+            press(rig, egui::Key::Enter);
+        };
+        assert_eq!(pressed(delete, back), ["Delete"]);
+    }
+
+    #[test]
+    fn a_dialog_opens_in_its_field_and_enter_saves() {
+        let content = |ui: &mut Ui, text: &mut String| {
+            let id = field(ui, "Name", text).id;
+            let answer = answers(ui, main_button, "Save");
+            if answer == "Save" {
+                assert_eq!(text, "abc");
+            }
+            assert!(!ui.memory(|memory| memory.has_focus(id)) || text.is_empty() || text == "abc");
+            answer
+        };
+        let type_and_save = |rig: &mut Harness| {
+            rig.event(egui::Event::Text("abc".into()));
+            rig.run_steps(3);
+            press(rig, egui::Key::Enter);
+        };
+        assert_eq!(pressed(content, type_and_save), ["Save"]);
+    }
+
+    #[test]
+    fn enter_is_for_the_dialog_in_front() {
+        let mut pressed = vec![];
+        let mut rig = rig(Density::Normal, |ui| {
+            for name in ["Behind", "In front"] {
+                if !pressed.contains(&name) && dialog(ui.ctx(), name, 400.0, |ui| main_button(ui, "OK")).inner.clicked()
+                {
+                    pressed.push(name);
+                }
+            }
+        });
+        // a click on nothing: neither has the keyboard any more
+        rig.get_by_label("In front").click();
+        rig.run_steps(3);
+        press(&mut rig, egui::Key::Enter);
+        press(&mut rig, egui::Key::Enter);
+        drop(rig);
+        assert_eq!(pressed, ["In front", "Behind"]);
+    }
+
+    /// A program may have fields of its own, and Tab reaches what is not from here.
+    #[test]
+    fn a_dialog_takes_the_keyboard_from_nobody() {
+        let content = |ui: &mut Ui, text: &mut String| {
+            let own = ui.text_edit_singleline(text);
+            if text.is_empty() {
+                own.request_focus();
+            }
+            ui.checkbox(&mut false, "Check");
+            answers(ui, main_button, "Save")
+        };
+        let focused = |rig: &Harness, label: &str| rig.get_by_label(label).is_focused();
+        pressed(content, |rig| {
+            rig.event(egui::Event::Text("abc".into()));
+            rig.run_steps(3);
+            assert_eq!(rig.get_by_role(egui::accesskit::Role::TextInput).value().as_deref(), Some("abc"));
+            for label in ["Check", "Save", "Cancel"] {
+                press(rig, egui::Key::Tab);
+                assert!(focused(rig, label), "{label}");
+            }
+            // once around
+            press(rig, egui::Key::Tab);
+            press(rig, egui::Key::Tab);
+            assert!(focused(rig, "Check"));
+        });
+    }
+
+    #[test]
+    fn without_a_label_a_row_keeps_the_name_of_what_is_in_it() {
+        rig(Density::Normal, |ui| {
+            row(ui, "", |ui| ui.checkbox(&mut false, "Look for updates"));
+        })
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Look for updates");
     }
 
     #[test]

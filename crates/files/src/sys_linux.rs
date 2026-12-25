@@ -108,7 +108,7 @@ fn info_of(found: &libc::statx) -> Info {
         bytes: found.stx_size,
         on_disk: found.stx_blocks * 512,
         modified: found.stx_mtime.tv_sec.max(0),
-        touched: found.stx_mtime.tv_sec.max(found.stx_ctime.tv_sec),
+        touched: crate::latest([found.stx_mtime.tv_sec, found.stx_ctime.tv_sec]),
         file: (!folder && found.stx_nlink > 1).then(|| file_id(found)),
         names: found.stx_nlink.into(),
         ..Info::default()
@@ -208,13 +208,18 @@ pub(crate) fn id(file: &File) -> Option<FileId> {
     Some(*file)
 }
 
-pub(crate) fn delete_file(parent: &Handle, name: &OsStr, _: File) -> io::Result<()> {
+pub(crate) fn delete_file(parent: &Handle, name: &OsStr, _: &File) -> io::Result<()> {
     unlink(parent, name, 0)
 }
 
 /// Removes a folder that is empty.
 pub(crate) fn delete_folder(parent: &Handle, name: &OsStr, _: Handle) -> io::Result<()> {
     unlink(parent, name, libc::AT_REMOVEDIR)
+}
+
+/// Only Windows needs this: `unlinkat` never says that a name of a listing is too long.
+pub(crate) fn nearby(_: &Handle, _: &Handle, _: &OsStr, _: &mut dyn FnMut(&Handle)) -> io::Result<()> {
+    Err(io::ErrorKind::InvalidFilename.into())
 }
 
 pub(crate) fn unlink(parent: &Handle, name: &OsStr, flags: i32) -> io::Result<()> {

@@ -1,5 +1,5 @@
 """python ablauf/test_version.py, prüft auch in einem Wegwerf-Repo"""
-import os, pathlib, subprocess, tempfile
+import os, pathlib, subprocess, tempfile, unittest
 
 from version import by_hand, complaint, following, last_tag, main, new_texts, placeholder, tidy, upcoming, with_version
 
@@ -19,15 +19,19 @@ assert following("v1.4.3", ["feat: x"], library=True) == "1.5.0"
 
 toml = '[package]\nname = "a"\nversion = "0.0.0"\n\n[dependencies]\nb = { version = "0.0.0" }\n'
 lock = '[[package]]\nname = "a"\nversion = "0.0.0"\ndependencies = []\n\n[[package]]\nname = "b"\nversion = "0.0.0"\nsource = "registry+x"\n'
-assert placeholder(toml) and not placeholder('version = "0.0.1"')
+assert placeholder(toml)
+assert not placeholder('version = "0.0.1"')
 assert with_version(toml, "1.2.3") == toml.replace('"0.0.0"', '"1.2.3"', 1)
 assert with_version(lock, "1.2.3") == lock.replace('"0.0.0"', '"1.2.3"', 1)
 
 good = "## Neu\n\n- a\n\n## New\n\n- b\n"
-assert complaint("fix: x", {"n.md": good}) is None and complaint("chore: x", {}) is None
+assert complaint("fix: x", {"n.md": good}) is None
+assert complaint("chore: x", {}) is None
 assert complaint("feat: x", {"n.md": "## Für Entwickler\n\n- c\n"}) is None
-assert "Titel" in complaint("Neues Feld", {"n.md": good}) and "Titel" in complaint("feat:x", {})
-assert "nächste Version" in complaint("fix: x", {}) and "nächste Version" in complaint("refactor!: x", {})
+assert "Titel" in complaint("Neues Feld", {"n.md": good})
+assert "Titel" in complaint("feat:x", {})
+assert "nächste Version" in complaint("fix: x", {})
+assert "nächste Version" in complaint("refactor!: x", {})
 assert complaint("fix: x", {}, bot=True) is None
 for bad in ["", "## Neu\n\n- a\n", "## Neu\n\nohne Punkt\n\n## New\n\n- b\n"]:
     assert "n.md" in complaint("fix: x", {"n.md": bad})
@@ -66,11 +70,9 @@ with tempfile.TemporaryDirectory() as folder:
     main("aktuell")
     # ein alter Lauf, wiederholt nach der neueren Version
     git("checkout", "-q", "v0.9.0")
-    try:
+    with unittest.TestCase().assertRaises(SystemExit) as stopped:
         main("aktuell")
-        raise AssertionError("v0.9.0 gilt als aktuell")
-    except SystemExit as problem:
-        assert "v0.10.0" in problem.code
+    assert "v0.10.0" in stopped.exception.code
     git("checkout", "-q", "-")
     pathlib.Path("NEUERUNGEN.md").write_text("## Neu in 0.9.0\n\n- alt\n", "utf-8", newline="\n")
     for _ in range(2):  # ein wiederholter Job schreibt nichts doppelt

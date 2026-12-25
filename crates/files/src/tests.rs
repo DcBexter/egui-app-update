@@ -98,6 +98,7 @@ fn unpacked_files_are_new() {
     });
     assert_eq!((gone.files, gone.folders, gone.skipped.len()), (0, 0, 0));
     assert_eq!(Info::default().touched, i64::MAX, "an unknown time is not an old one");
+    assert_eq!((latest([0, 0]), latest([0, 5, 3])), (i64::MAX, 5), "zero stands for an unknown time");
 }
 
 /// Sockets and pipes are told apart, not counted and not removed.
@@ -177,6 +178,15 @@ fn every_kind_of_drive() {
         });
         assert!(said.into_inner(), "{base:?}");
         assert_eq!((gone.files, gone.folders, gone.skipped.len()), (1, 1, 0), "{base:?}: {:?}", gone.skipped);
+
+        // A folder that is not empty keeps its attribute: with it goes its icon.
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(&kept, b"1").unwrap();
+        read_only(&dir.join("sub"), cfg!(windows));
+        let gone = clean(&dir, &|e| e.is_folder);
+        assert_eq!((gone.folders, gone.skipped.len()), (0, 0), "{base:?}");
+        assert_eq!(fs::metadata(dir.join("sub")).unwrap().permissions().readonly(), cfg!(windows), "{base:?}");
+        assert_eq!(clean(&dir, &|_| true).folders, 1, "{base:?}");
 
         // More than one part of files, and names of every length.
         for n in 0..300 {
@@ -263,27 +273,66 @@ fn lock_up(folder: &Path, on: bool) {
     }
 }
 
-/// A drive that is mounted in a folder looks like a junction. It stays, and so does everything on it.
-#[cfg(windows)]
+/// Something mounted in a folder is another place, as a link is: it stays, and so does everything on it. Needs the
+/// rights of an administrator, so only with `FILES_SYSTEM_TESTS=1`.
 #[test]
 fn mounted_drives_stay() {
-    let Some(drive) = places().into_iter().find(|base| base.components().count() == 2) else { return };
-    let mountvol = |args: &[&OsStr]| {
-        let done = std::process::Command::new("mountvol").args(args).output().unwrap();
-        assert!(done.status.success(), "{done:?}");
-        String::from_utf8_lossy(&done.stdout).trim().to_string()
-    };
-    let (dir, there) = (scratch(), scratch_in(&drive));
-    let point = dir.join("sub").join("empty");
-    let volume = mountvol(&[drive.as_os_str(), OsStr::new("/L")]);
-    mountvol(&[point.as_os_str(), OsStr::new(&volume)]);
-    let inside = Place::open_if(&point.join(""), &|_| true).is_ok();
-    let gone = clean(&dir, &|_| true);
-    mountvol(&[point.as_os_str(), OsStr::new("/D")]);
-    assert!(!inside);
-    assert_eq!((gone.files, gone.folders, gone.links), (3, 0, 0));
-    assert_eq!(gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>(), [Why::Link]);
-    assert_eq!(measure(&there, &GO).files, 3);
+    if !system_tests() {
+        return;
+    }
+    // Windows mounts whole drives, Linux here a folder of the same drive and one of another.
+    for base in places().into_iter().filter(|base| cfg!(unix) || base.components().count() == 2) {
+        let (dir, there) = (scratch(), scratch_in(&base));
+        let point = dir.join("sub").join("empty");
+        let undo = mount(&base, &there, &point);
+        let inside = Place::open_if(&point.join(""), &|_| true).is_ok();
+        // What was mounted after the folder was listed is not entered either.
+        let sub = sys::reopen(&open_plain(&dir.join("sub")).unwrap()).unwrap();
+        let mut seen = 0;
+        if let Ok(point) = sys::open_folder(&sub, OsStr::new("empty")) {
+            let _ = sys::list(&point, &sys::Volume::default(), &mut |_, _| {
+                seen += 1;
+                true
+            });
+        }
+        drop(sub);
+        let sum = measure(&dir, &GO);
+        let gone = clean(&dir, &|_| true);
+        run(undo);
+        assert!(!inside && seen == 0, "{base:?}");
+        assert_eq!((sum.files, sum.folders, sum.denied), (3, 1, 0), "{base:?}");
+        assert_eq!((gone.files, gone.folders, gone.links), (3, 0, 0), "{base:?}");
+        assert_eq!(gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>(), [Why::Link], "{base:?}");
+        assert_eq!(measure(&there, &GO).files, 3, "{base:?}");
+    }
+}
+
+/// Mounts `there`, or on Windows its whole drive, and returns the command that undoes it.
+fn mount(drive: &Path, there: &Path, point: &Path) -> std::process::Command {
+    let mut undo;
+    if cfg!(windows) {
+        let mut ask = std::process::Command::new("mountvol");
+        ask.arg(drive).arg("/L");
+        let volume = run(ask);
+        let mut mount = std::process::Command::new("mountvol");
+        mount.arg(point).arg(volume.trim());
+        run(mount);
+        undo = std::process::Command::new("mountvol");
+        undo.arg(point).arg("/D");
+    } else {
+        let mut mount = std::process::Command::new("sudo");
+        mount.args(["-n", "mount", "--bind"]).arg(there).arg(point);
+        run(mount);
+        undo = std::process::Command::new("sudo");
+        undo.args(["-n", "umount"]).arg(point);
+    }
+    undo
+}
+
+fn run(mut command: std::process::Command) -> String {
+    let done = command.output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    String::from_utf8_lossy(&done.stdout).into_owned()
 }
 
 /// Regression for finding P5: an unreadable folder is reported as denied, not silently skipped.
@@ -382,24 +431,24 @@ fn strange_names() {
     assert_eq!((gone.files, gone.folders, gone.skipped.len()), (15, 8, 0), "{:?}", gone.skipped);
 }
 
-/// Hangs `levels` folders below each other: two halves, the second one moved into the first. Returns its place there
-/// and where it came from.
-fn deep(dir: &Path, name: &str, levels: usize) -> [PathBuf; 2] {
+/// Hangs `levels` folders below each other, each with a file whose name is as long: two halves, the second one moved
+/// into the first as `joint`.
+fn deep(dir: &Path, name: &str, levels: usize, joint: &str) {
     let real = fs::canonicalize(dir).unwrap();
     let half = |root: &str| {
         let mut path = real.join(root);
         fs::create_dir(&path).unwrap();
         for _ in 0..levels / 2 {
+            fs::write(path.join("g".repeat(name.len())), b"").unwrap();
             path.push(name);
             fs::create_dir(&path).unwrap();
         }
         fs::write(path.join("f"), [0; 50]).unwrap();
         path
     };
-    let there = half("top").join("o");
+    let top = half("top");
     half("other");
-    fs::rename(real.join("other"), &there).unwrap();
-    [there, real.join("other")]
+    fs::rename(real.join("other"), top.join(joint)).unwrap();
 }
 
 /// Regression for finding P7: no depth may overflow the stack, use up the handles or stay on the disk.
@@ -409,9 +458,10 @@ fn deeper_and_longer_than_any_path() {
     let long = "n".repeat(200);
     for (name, levels) in if cfg!(windows) { [("d", 2000), (&*long, 160)] } else { [("d", 3800), (&*long, 36)] } {
         let dir = scratch();
-        deep(&dir, name, levels);
+        deep(&dir, name, levels, "o");
         let sum = measure(&dir, &GO);
-        assert_eq!((sum.files, sum.folders, sum.bytes, sum.denied), (5, 2 + 2 + levels as u64, 109, 0));
+        let levels = levels as u64;
+        assert_eq!((sum.files, sum.folders, sum.bytes, sum.denied), (5 + levels, 4 + levels, 109, 0));
         let tree = tree::build(&dir, u32::MAX, &GO);
         assert_eq!(tree.sum, sum);
         let mut depth = 0;
@@ -419,7 +469,7 @@ fn deeper_and_longer_than_any_path() {
         while let Some(child) = node.children.first() {
             (node, depth) = (child, depth + 1);
         }
-        assert_eq!(depth, (levels + 2).min(1000));
+        assert_eq!(depth, (levels as usize + 2).min(1000));
 
         // Stopped at the bottom, everything above is let go of at once.
         let stop = AtomicBool::new(false);
@@ -438,19 +488,40 @@ fn deeper_and_longer_than_any_path() {
     }
 }
 
-/// Where paths end on Windows, the numbers of the files go on: everything is counted, and all files go. Of the folders
-/// Windows refuses the one that crosses the line. That is reported, and it stays with those above it.
+/// Where paths end on Windows, the numbers of the folders go on: everything is counted, and everything goes.
 #[cfg(windows)]
 #[test]
 fn deeper_than_windows() {
-    let dir = scratch();
-    let [there, back] = deep(&dir, &"n".repeat(200), 200);
-    let (sum, gone) = (measure(&dir, &GO), clean(&dir, &|_| true));
-    fs::rename(there, back).unwrap();
-    assert_eq!((sum.files, sum.folders, sum.denied), (5, 204, 0));
-    assert_eq!((gone.files, gone.skipped.len(), gone.skipped[0].why), (5, 1, Why::Failed));
-    let gone = clean(&dir, &|_| true);
-    assert_eq!((gone.files, gone.skipped.len(), measure(&dir, &GO).folders), (0, 0, 0));
+    // Windows counts the path from the root of the drive. One folder ends at each of these places.
+    for end in 32_735..=32_775 {
+        let dir = scratch();
+        let before =
+            fs::canonicalize(&*dir).unwrap().as_os_str().len() - r"\\?\C:".len() + r"\top".len() + 100 * 201 + 1;
+        deep(&dir, &"n".repeat(200), 200, &"o".repeat((end - before - 1) % 201 + 1));
+        let (sum, gone) = (measure(&dir, &GO), clean(&dir, &|_| true));
+        // On some computers a driver puts the name of the drive in front (`\Device\HarddiskVolume12`) and then refuses
+        // what would only fit without it. Nothing leads there, so it is reported.
+        let refused = sum.denied > 0 && (32_740..=32_767).contains(&end);
+        assert_eq!((sum.files, sum.folders, sum.denied) == (205, 204, 0), !refused, "{end}: {sum:?}");
+        assert_eq!((gone.files, gone.folders) == (205, 204), !refused, "{end}: {} {}", gone.files, gone.folders);
+        assert_eq!(gone.skipped.is_empty(), !refused, "{end}: {:?}", gone.skipped.first().map(|s| s.why));
+        assert!(refused || open(&dir).remove_empty().is_ok());
+    }
+    // Other file systems may not reach everything there. What they miss is reported.
+    for base in places().into_iter().filter(|base| base.components().count() == 2) {
+        let dir = scratch_in(&base);
+        deep(&dir, &"n".repeat(200), 200, "o");
+        let (sum, gone) = (measure(&dir, &GO), clean(&dir, &|_| true));
+        println!(
+            "{base:?}: {} files, {} denied, {} gone, {} left",
+            sum.files,
+            sum.denied,
+            gone.files,
+            gone.skipped.len()
+        );
+        assert_eq!((sum.files, sum.folders) == (205, 204), sum.denied == 0, "{base:?}");
+        assert_eq!((gone.files, gone.folders) == (205, 204), gone.skipped.is_empty(), "{base:?}");
+    }
 }
 
 /// A deep tree with something left to do on every level keeps many folders open, more than a program gets at first.
@@ -577,13 +648,19 @@ fn swapped_links_during_removal_leave_outside_alone() {
     assert_eq!(measure(&outside, &GO).files, 3);
 }
 
-/// A file with two names takes up its bytes once, and frees them only when both are gone. On every drive that has such
-/// files: not on FAT.
+/// A file with two names takes up its bytes once, and frees them only when both are gone. FAT and exFAT have no such
+/// files, all other drives must.
 #[test]
 fn hard_links_count_once() {
     for base in places() {
         let (dir, outside) = (scratch_in(&base), scratch_in(&base));
-        if fs::hard_link(dir.join("a.log"), dir.join("sub").join("twin.log")).is_err() {
+        let linked = fs::hard_link(dir.join("a.log"), dir.join("sub").join("twin.log"));
+        #[cfg(windows)]
+        let fat = matches!(sys::Volume::of(&open_plain(&base).unwrap()), sys::Volume::Without);
+        #[cfg(unix)]
+        let fat = base.ends_with("fat32");
+        assert_eq!(linked.is_err(), fat, "{base:?}: {linked:?}");
+        if fat {
             continue;
         }
         fs::hard_link(dir.join("sub").join("b.log"), outside.join("other.txt")).unwrap();
@@ -770,15 +847,24 @@ fn files_go_into_the_recycle_bin() {
             fs::write(dir.join("sub").join(format!("many{i}.log")), b"12").unwrap();
         }
         read_only(&dir.join("a.log"), true);
+        // Longer than most programs take.
+        let long = fs::canonicalize(&*dir).unwrap().join("n".repeat(120)).join("n".repeat(120));
+        fs::create_dir_all(&long).unwrap();
+        fs::write(long.join("long.log"), b"12").unwrap();
         let started = std::time::Instant::now();
         let gone = remove(&open(&dir), &|e| e.is_folder || is_log(e), Way::Bin, &GO);
         println!("{base:?}: {} files into the bin in {:?}", gone.files, started.elapsed());
         assert!(dir.join("sub").join("keep.txt").exists());
         let left = measure(&dir, &GO).files - 1;
-        assert_eq!((gone.files + left, gone.skipped.len() as u64), (202, left), "{base:?}: {:?}", gone.skipped.first());
+        assert_eq!((gone.files + left, gone.skipped.len() as u64), (203, left), "{base:?}: {:?}", gone.skipped.first());
         assert_eq!(empty_from_bin(&open(&dir)), gone.files, "{base:?}");
-        // A share is the only place here without a bin.
-        assert_eq!(left, if base.to_string_lossy().starts_with(r"\\") { 202 } else { 0 }, "{:?}", gone.skipped.first());
+        // A share is the only place here without a bin. In that of Windows no path has more than 259 characters.
+        let expected = match () {
+            () if base.to_string_lossy().starts_with(r"\\") => 203,
+            () => u64::from(cfg!(windows)),
+        };
+        assert_eq!(left, expected, "{base:?}: {:?}", gone.skipped.first());
+        assert!(!cfg!(windows) || long.join("long.log").exists());
     }
 }
 
