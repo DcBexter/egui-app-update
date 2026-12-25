@@ -19,9 +19,9 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_BASIC_INFORMATION, FILE_COMPRESSION_INFORMATION, FILE_DIRECTORY_FILE, FILE_FULL_DIR_INFORMATION,
     FILE_ID_INFORMATION, FILE_INFORMATION_CLASS, FILE_INTERNAL_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_BY_FILE_ID, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
-    FILE_STANDARD_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAttributeTagInformation, FileBasicInformation,
-    FileCompressionInformation, FileFullDirectoryInformation, FileIdExtdDirectoryInformation,
+    FILE_OPEN_BY_FILE_ID, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
+    FILE_RENAME_INFORMATION, FILE_STANDARD_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAttributeTagInformation,
+    FileBasicInformation, FileCompressionInformation, FileFullDirectoryInformation, FileIdExtdDirectoryInformation,
     FileIdFullDirectoryInformation, FileIdInformation, FileInternalInformation, FileRenameInformation,
     FileStandardInformation, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile, NtSetInformationFile,
 };
@@ -60,6 +60,10 @@ pub(crate) type Handle = OwnedHandle;
 pub(crate) type File = OwnedHandle;
 
 const LIST: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+/// Folders to be listed. The second only counts for a program that has switched on the right for backups, which nothing
+/// here does: then it sees locked folders as well.
+const LISTED: u32 = FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT;
 
 /// The volume a listing is on, as far as its files have numbers that tell them apart.
 #[derive(Default)]
@@ -145,12 +149,12 @@ fn open_at(path: &Path, access: u32) -> io::Result<Handle> {
 
 /// Opens the folder once more, for listing: every handle has its own position in the listing.
 pub(crate) fn reopen(folder: &Handle) -> io::Result<Handle> {
-    open_wide(folder, &[], LIST, FILE_DIRECTORY_FILE)
+    open_wide(folder, &[], LIST, LISTED)
 }
 
 /// Opens a subfolder for listing. If a link took its place, the link itself is opened, which holds nothing.
 pub(crate) fn open_folder(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
-    open_child(parent, name, LIST, FILE_DIRECTORY_FILE)
+    open_child(parent, name, LIST, LISTED)
 }
 
 /// Opens `name` inside `parent`. Names with a separator or a colon (streams) and `.` or `..` are refused.

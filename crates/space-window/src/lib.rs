@@ -174,8 +174,6 @@ pub struct View {
     version: u64,
     note: String,
     message: Option<Message>,
-    /// A question that has just appeared takes the keyboard.
-    fresh: bool,
     list: Option<egui::Id>,
     widths: HashMap<&'static str, Vec<f32>>,
     /// Shown as soon as it is read.
@@ -240,7 +238,6 @@ impl View {
             version: 0,
             note: String::new(),
             message: None,
-            fresh: false,
             list: None,
             widths: HashMap::new(),
             wanted: None,
@@ -296,6 +293,26 @@ impl View {
         *set != before
     }
 
+    /// What can be done with what is chosen, for the menu of a program that has one.
+    pub fn edit(&mut self, ui: &mut Ui) {
+        let Some(tree) = self.session.tree().cloned() else { return };
+        if self.sel.cur != NONE && !self.sel.ids.is_empty() {
+            let (cur, in_list) = (self.sel.cur, self.tab != Tab::Folders);
+            let mut rows = rows::Rows {
+                session: &self.session,
+                tree: &tree,
+                sel: &self.sel,
+                colors: &self.colors,
+                todo: &mut self.todo,
+            };
+            rows.entry(ui, cur, in_list);
+            ui.separator();
+        }
+        if parts::item(ui, true, t("Dateien suchen", "Search files"), t("Strg+F", "Ctrl+F")) {
+            self.files.focus = true;
+        }
+    }
+
     /// The entries that are chosen, for a program that offers more to do with them.
     pub fn chosen(&self) -> Vec<PathBuf> {
         let Some(tree) = self.session.tree() else { return Vec::new() };
@@ -308,7 +325,6 @@ impl View {
 
     fn tell(&mut self, title: impl Into<String>, lines: Vec<String>, bad: bool) {
         self.message = Some(Message { title: title.into(), lines, bad });
-        self.fresh = true;
     }
 
     // ---- what other threads bring
@@ -396,7 +412,6 @@ impl View {
             self.session.answer(false);
             return self.tell(t("Bleibt besser stehen", "Better left alone"), lines, false);
         }
-        self.fresh = true;
         if q.way == Way::Bin && !self.settings.ask_bin && q.stays.is_empty() && q.lost == 0 {
             self.todo.push(Do::Answer(true));
         }

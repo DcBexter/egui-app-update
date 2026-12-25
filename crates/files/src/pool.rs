@@ -55,7 +55,9 @@ impl<D> Shared<D> {
                 return false;
             }
             if !queue.items.is_empty() {
-                let from = queue.items.len().saturating_sub(BATCH);
+                // Whoever still waits should find some too: near the end of a tree there are few, but each may be large.
+                let fair = (queue.items.len() / (queue.waiting + 1)).clamp(1, BATCH);
+                let from = queue.items.len() - fair;
                 local.extend(queue.items.drain(from..));
                 queue.busy += 1;
                 return true;

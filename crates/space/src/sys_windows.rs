@@ -337,7 +337,15 @@ mod tests {
         let second = Backup::new();
         drop(first);
         drop(second);
-        // switching it off finds nothing to change
-        assert!(!switch_backup(false));
+        // other tests read as well, and need it meanwhile
+        loop {
+            let now = BACKUP.lock().unwrap();
+            if now.0 == 0 {
+                // switching it off finds nothing to change
+                return assert!(!switch_backup(false));
+            }
+            drop(now);
+            std::thread::yield_now();
+        }
     }
 }

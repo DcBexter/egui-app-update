@@ -89,9 +89,15 @@ fn skipped(_: &Entry) -> bool {
 }
 
 pub fn folders(path: &Path, p: &Progress) -> Result<Tree, String> {
-    let mut tree = one_drive(path, p)?;
-    // what `files` takes for other drives, but is only another part of this one
+    let tree = one_drive(path, p)?;
     #[cfg(target_os = "linux")]
+    let tree = with_subvolumes(tree, path, p)?;
+    Ok(tree)
+}
+
+/// Adds what `files` takes for other drives, but is only another part of this one.
+#[cfg(target_os = "linux")]
+fn with_subvolumes(mut tree: Tree, path: &Path, p: &Progress) -> Result<Tree, String> {
     for dir in sys::same_drive(sys::mounts().unwrap_or_default(), path) {
         let Some(id) = tree.find(std::slice::from_ref(&dir))[0] else { continue };
         match one_drive(&dir, p) {
@@ -101,7 +107,6 @@ pub fn folders(path: &Path, p: &Progress) -> Result<Tree, String> {
             Err(_) => {}
         }
     }
-    tree.path = path.into();
     Ok(tree)
 }
 
@@ -128,7 +133,7 @@ fn one_drive(path: &Path, p: &Progress) -> Result<Tree, String> {
     if p.stop.load(Relaxed) {
         return Err(t("Abgebrochen.", "Stopped.").into());
     }
-    join(locals, file_table(path))
+    join(locals, file_table(path), path)
 }
 
 /// Windows lists the file table nowhere, but tells its size, often several GB.
@@ -144,7 +149,7 @@ fn file_table(_: &Path) -> Option<u64> {
 }
 
 /// Brings together what the threads found: numbers of folders become places in the tree.
-fn join(locals: Vec<Local>, file_table: Option<u64>) -> Result<Tree, String> {
+fn join(locals: Vec<Local>, file_table: Option<u64>, path: &Path) -> Result<Tree, String> {
     let mut root = Part::default();
     root.add(std::ffi::OsStr::new(""), Node { parent: NONE, ext: NONE, flags: DIR, ..Default::default() });
     let (mut parts, mut names, mut denied) = (vec![root], Vec::new(), Vec::new());
@@ -179,7 +184,7 @@ fn join(locals: Vec<Local>, file_table: Option<u64>) -> Result<Tree, String> {
         all.nodes[d as usize].flags |= DENIED;
     }
     tree::join_names(&mut all.nodes, names);
-    Ok(Tree::build(all, 0, Path::new("").into()))
+    Ok(Tree::build(all, 0, path.into()))
 }
 
 #[cfg(test)]
@@ -224,6 +229,26 @@ mod tests {
         let not = |path: &str| folders(Path::new(path), &Progress::default()).err().unwrap();
         assert_eq!(not(&std::env::current_exe().unwrap().display().to_string()), "Das ist kein Ordner.");
         assert_eq!(not(&tree::native("/gibt es nicht")), "Das gibt es nicht (mehr).");
+    }
+
+    /// Administrators read it all the same, as programs for backups do. Everyone else sees that it is locked.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_folder_needs_administrator_rights() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("zu");
+        std::fs::create_dir_all(locked.join("tief")).unwrap();
+        std::fs::write(locked.join("tief/x"), "x").unwrap();
+        let rights = |args: &[&str]| {
+            let done = std::process::Command::new("icacls").arg(&locked).args(args).output().unwrap();
+            assert!(done.status.success());
+        };
+        rights(&["/deny", "*S-1-1-0:(OI)(CI)(RX)"]);
+        let found = crate::scan::scan(dir.path(), false, &Default::default());
+        rights(&["/remove:d", "*S-1-1-0"]);
+        let t = found.unwrap().tree;
+        let zu = t.node(t.find(&[t.path.join("zu")])[0].unwrap());
+        assert_eq!((zu.files, zu.is(DENIED)), if sys::is_admin() { (1, false) } else { (0, true) });
     }
 
     /// The name is reported a second time when the folder cannot be read; that must not become an entry.

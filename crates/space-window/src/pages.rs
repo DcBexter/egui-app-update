@@ -230,7 +230,12 @@ impl View {
     fn options_button(&mut self, ui: &mut Ui) {
         let r = icon_button(ui, icon::SLIDERS_HORIZONTAL, t("Ansicht", "View"));
         let open = egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        let changed = open.show(|ui| egui_look::menu_rows(ui, Some(r.rect), |ui| self.options(ui)));
+        let changed = open.show(|ui| {
+            // egui takes the border away in menus, and an empty box would not be seen
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, pal(ui).weak);
+            ui.spacing_mut().button_padding.x = step::S;
+            egui_look::menu_rows(ui, Some(r.rect), |ui| self.options(ui))
+        });
         if changed.is_some_and(|c| c.inner) {
             self.actions.push(Action::Save);
         }
@@ -708,7 +713,6 @@ impl View {
     // ---- questions and messages
 
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
-        let fresh = std::mem::take(&mut self.fresh);
         if let Some(m) = self.message.take() {
             let sign = if m.bad { icon::WARNING } else { icon::INFO };
             let r = egui_look::dialog(ctx, &format!("{sign}  {}", m.title), 500.0, |ui| {
@@ -717,13 +721,7 @@ impl View {
                         ui.add(egui::Label::new(l).wrap().selectable(true));
                     }
                 });
-                egui_look::buttons(ui, |ui| {
-                    let ok = egui_look::main_button(ui, "OK");
-                    if fresh {
-                        ok.request_focus();
-                    }
-                    ok.clicked()
-                })
+                egui_look::buttons(ui, |ui| egui_look::main_button(ui, "OK").clicked())
             });
             if !(r.inner || r.should_close()) {
                 self.message = Some(m);
@@ -774,7 +772,7 @@ impl View {
                 );
                 self.settings.ask_bin = !never;
             }
-            egui_look::buttons(ui, |ui| yes_or_no(ui, fresh, for_good))
+            egui_look::buttons(ui, |ui| yes_or_no(ui, for_good))
         });
         if r.inner.is_some() || r.should_close() {
             let yes = r.inner == Some(true);
@@ -789,17 +787,14 @@ impl View {
     }
 }
 
-/// The buttons below the question. When deleting for good, Enter must not do it at once: "Cancel" has the keyboard.
-fn yes_or_no(ui: &mut Ui, fresh: bool, for_good: bool) -> Option<bool> {
+/// The buttons below the question.
+fn yes_or_no(ui: &mut Ui, for_good: bool) -> Option<bool> {
     let go = if for_good {
         egui_look::danger_button(ui, t("Endgültig löschen", "Delete for good"))
     } else {
         egui_look::main_button(ui, t("In den Papierkorb", "Recycle"))
     };
     let no = egui_look::button(ui, t("Abbrechen", "Cancel"));
-    if fresh {
-        if for_good { &no } else { &go }.request_focus();
-    }
     go.clicked().then_some(true).or(no.clicked().then_some(false))
 }
 

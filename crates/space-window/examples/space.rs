@@ -2,7 +2,8 @@
 //! vom Computer wird nichts gelesen. Mit `--real` zeigt sie die echten Laufwerke, löscht aber auch dann nichts.
 //!
 //! Für Bilder: `--screenshot <datei>` speichert eines und beendet das Programm, dazu `--dark`, `--lang en`,
-//! `--size 1060x640` und `--view drives|folders|files|dups|question|message`. `--read <ordner>` liest wirklich ein.
+//! `--size 1060x640` und `--view drives|folders|files|dups|question|message`. `--click 1036x23` klickt vorher an diese
+//! Stelle, `--menu 300x200` mit der rechten Taste. `--read <ordner>` liest wirklich ein.
 use eframe::egui::{self, ThemePreference, vec2};
 use egui_look::{Density, step};
 use space::dups::Group;
@@ -172,6 +173,7 @@ struct Example {
     frames: u32,
     look: String,
     said: String,
+    click: Option<(egui::Pos2, egui::PointerButton)>,
 }
 
 impl Example {
@@ -245,6 +247,19 @@ impl Example {
 }
 
 impl eframe::App for Example {
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        let Some((pos, button)) = self.click else { return };
+        let event = match self.frames {
+            30 => egui::Event::PointerMoved(pos),
+            31 | 32 => {
+                let pressed = self.frames == 31;
+                egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
+            }
+            _ => return,
+        };
+        raw.events.push(event);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frames += 1;
@@ -269,8 +284,14 @@ fn main() -> eframe::Result {
     let has = |name: &str| args.iter().any(|arg| arg == name);
     let value = |name: &str| args.iter().position(|arg| arg == name).and_then(|at| args.get(at + 1)).cloned();
     text::set_german(value("--lang").as_deref() != Some("en"));
-    let size = value("--size").and_then(|s| s.split_once('x').map(|(w, h)| (w.parse(), h.parse())));
-    let size = if let Some((Ok(w), Ok(h))) = size { vec2(w, h) } else { vec2(1060.0, 640.0) };
+    let pair = |name: &str| {
+        let text = value(name)?;
+        let (a, b) = text.split_once('x')?;
+        Some(vec2(a.parse().ok()?, b.parse().ok()?))
+    };
+    let size = pair("--size").unwrap_or(vec2(1060.0, 640.0));
+    let click = pair("--click").map(|at| (at.to_pos2(), egui::PointerButton::Primary));
+    let click = click.or(pair("--menu").map(|at| (at.to_pos2(), egui::PointerButton::Secondary)));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size(size),
         ..Default::default()
@@ -291,7 +312,7 @@ fn main() -> eframe::Result {
         let real = read.is_some() || has("--real");
         let look = value("--view").unwrap_or(if real { "drives".into() } else { "folders".into() });
         let shot = value("--screenshot").map(PathBuf::from);
-        Ok(Box::new(Example { view, shot, frames: 0, look, said: String::new() }) as Box<dyn eframe::App>)
+        Ok(Box::new(Example { view, shot, frames: 0, look, said: String::new(), click }) as Box<dyn eframe::App>)
     };
     eframe::run_native("space", options, Box::new(start))
 }

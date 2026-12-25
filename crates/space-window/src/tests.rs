@@ -211,6 +211,37 @@ fn signs_lead_to_the_program() {
     assert_eq!(rig.state().asked, [Action::Mark(42)]);
 }
 
+/// A program with a menu bar puts the same things there.
+#[test]
+fn the_menus_of_the_program() {
+    let ctx = Context::default();
+    let mut view = View::new(&ctx, Arc::new(nothing_stays));
+    view.session.invent(Vec::new(), sample(), Duration::ZERO);
+    view.go_to(&PathBuf::from("X:").join("gross"));
+    let draw = |ui: &mut Ui, view: &mut View| {
+        egui_look::menu_bar(ui, |ui| {
+            egui_look::menu_button(ui, "Bearbeiten", |ui| view.edit(ui));
+            egui_look::menu_button(ui, "Schalter", |ui| view.options(ui));
+        });
+        view.show(ui);
+    };
+    let mut rig = Harness::builder()
+        .with_size(vec2(900.0, 700.0))
+        .with_context_setup(|ctx| egui_look::set_up(ctx, Density::Normal))
+        .build_ui_state(draw, view);
+    rig.run_steps(3);
+    let mut press = |menu: &str, entry: &str| {
+        for name in [menu, entry] {
+            rig.get_by_label_contains(name).click();
+            rig.run_steps(4);
+        }
+    };
+    press("Bearbeiten", "Auf der Karte vergrößern");
+    press("Schalter", "Freier Speicher");
+    let view = rig.state();
+    assert!(view.tiles.root == view.sel.cur && view.tiles.root != 0 && view.settings.free);
+}
+
 /// What the page says aloud, and that the keys are heard in one list.
 #[test]
 fn everything_has_a_name() {

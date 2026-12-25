@@ -7,6 +7,7 @@ use crate::tree::{GONE, Tree};
 use crate::{dups, sys};
 use files::Way;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, mpsc};
@@ -135,6 +136,7 @@ struct Deleting {
 enum Change {
     Deleted(Vec<Outcome>),
     Replace(u32, Tree),
+    Remove(u32),
 }
 
 pub struct Session {
@@ -302,9 +304,11 @@ impl Session {
         self.job = Some((scan::start(path, true, self.waker()), None));
     }
 
-    /// Reads this folder of the tree again, or everything when it is the root.
+    /// Reads this folder of the tree again, or everything when it is the root. Several one after the other are queued.
+    /// Also for a program that has changed something there by itself: a folder that is gone leaves the tree.
     pub fn read_again(&mut self, id: u32) {
-        let Some(tree) = self.tree.clone().filter(|_| !self.is_busy()) else { return };
+        let all = matches!(self.job, Some((_, None)));
+        let Some(tree) = self.tree.clone().filter(|_| !all && self.deleting.is_none()) else { return };
         if id == tree.root {
             self.read(&tree.path);
         } else if self.invented.is_none() {
@@ -539,6 +543,9 @@ impl Session {
         match (read, into) {
             (Ok(found), None) => return self.found(found, took),
             (Ok(found), Some(id)) => self.changes.push(Change::Replace(id, found.tree)),
+            (Err(_), Some(id)) if job.path.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) => {
+                self.changes.push(Change::Remove(id));
+            }
             (Err(_), Some(_)) if self.quiet => {}
             (Err(e), _) => {
                 let title = format!("{} {}", job.path.display(), t("lässt sich nicht lesen", "cannot be read"));
@@ -569,8 +576,21 @@ impl Session {
                         self.changed();
                     }
                 }
+                Change::Remove(id) => {
+                    let Some(tree) = self.tree.as_mut() else { continue };
+                    Arc::make_mut(tree).remove(&[id]);
+                    self.changed();
+                }
             }
         }
+    }
+}
+
+/// Nobody would hear of what the threads find any more.
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+        self.stop_dups();
     }
 }
 
@@ -741,6 +761,29 @@ mod tests {
         s.deleted(vec![Outcome { path: dir.join("a"), left: Left::Nothing, why: None }]);
         settle(&mut s);
         assert_eq!(s.groups().unwrap().len(), 1);
+    }
+
+    /// The program did something by itself, perhaps in another of its pages.
+    #[test]
+    fn folders_that_changed_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        for name in ["a/x", "b/x", "c/x"] {
+            write(dir.join(name), 9_000);
+        }
+        let mut s = session("");
+        s.read(&dir);
+        settle(&mut s);
+        std::fs::remove_dir_all(dir.join("a")).unwrap();
+        std::fs::remove_file(dir.join("b/x")).unwrap();
+        write(dir.join("c/neu"), 9_000);
+        let tree = s.tree().unwrap().clone();
+        let ids: Vec<u32> = tree.find(&["a", "b", "c"].map(|n| dir.join(n))).into_iter().flatten().collect();
+        drop(tree);
+        ids.iter().for_each(|&id| s.read_again(id));
+        assert!(!settle(&mut s).iter().any(|n| matches!(n, News::Failed(..))));
+        let tree = s.tree().unwrap();
+        assert_eq!((tree.node(0).files, tree.node(0).dirs, tree.node(ids[0]).is(GONE)), (2, 2, true));
     }
 
     #[test]
