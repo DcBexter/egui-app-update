@@ -241,7 +241,7 @@ impl Updater {
         if deaf && ctx.input_mut(|input| input.events.extract_if(.., typed).count()) > 0 {
             self.deaf_until = now + 1.0;
         }
-        let (program, mut stay) = (self.program, true);
+        let mut stay = true;
         let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(egui_look::dialog_frame(ctx));
         let response = modal.show(ctx, |ui| {
             // not `dialog`: this window can open by itself, and an Enter on its way elsewhere would install the version
@@ -262,26 +262,9 @@ impl Updater {
                 // with ids of its own, or a button gets the focus of the one that was in its place in the window before,
                 // and the next Enter installs a version
                 let own = egui::IdSalt::new((std::mem::discriminant(&window), &settings.found));
-                ui.push_id(own, |ui| match &window {
-                    Window::About => stay = self.about(ui, logo, settings, &mut event),
-                    Window::Newer => stay = self.newer_window(ui, settings, &mut event),
-                    // the heading, the row with the button and the distances need the rest
-                    Window::News(news) => stay = news_window(&program, ui, news, height - 130.0 * larger),
-                    Window::Versions(versions) => stay = list(&program, ui, versions, &mut event),
-                    Window::Message(title, text) => {
-                        ui.heading(title);
-                        ui.label(text);
-                        ui.add_space(step::S);
-                        stay = !main_button(ui, &program.text("OK", &[])) && !enter(ui);
-                    }
-                    Window::Busy(title) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(title);
-                        });
-                        downloading(&program, ui, &self.progress);
-                    }
-                });
+                // the heading, the row with the button and the distances need the rest
+                let news_height = height - 130.0 * larger;
+                stay = ui.push_id(own, |ui| self.content(ui, &window, logo, news_height, settings, &mut event)).inner;
                 self.scroll_to_reached(ui);
                 if let Some(id) = self.reached.filter(|_| deaf) {
                     ui.memory_mut(|memory| memory.surrender_focus(id));
@@ -298,6 +281,39 @@ impl Updater {
             self.window = Some(window);
         }
         event
+    }
+
+    /// What stands in the window. `false` closes it.
+    fn content(
+        &mut self,
+        ui: &mut egui::Ui,
+        window: &Window,
+        logo: egui::TextureId,
+        news_height: f32,
+        settings: &mut Settings,
+        event: &mut Option<Event>,
+    ) -> bool {
+        let program = self.program;
+        match window {
+            Window::About => self.about(ui, logo, settings, event),
+            Window::Newer => self.newer_window(ui, settings, event),
+            Window::News(news) => news_window(&program, ui, news, news_height),
+            Window::Versions(versions) => list(&program, ui, versions, event),
+            Window::Message(title, text) => {
+                ui.heading(title);
+                ui.label(text);
+                ui.add_space(step::S);
+                !main_button(ui, &program.text("OK", &[])) && !enter(ui)
+            }
+            Window::Busy(title) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(title);
+                });
+                downloading(&program, ui, &self.progress);
+                true
+            }
+        }
     }
 
     /// egui does not scroll to what the keyboard reaches, and the links and the checkbox are its own. A click has no
