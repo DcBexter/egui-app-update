@@ -1,0 +1,279 @@
+//! Menus that stay beside their button, whatever the height of the window. In egui a menu that is too high covers the
+//! menu bar, and its last entries are below the window where nothing reaches them. These scroll instead.
+use egui::containers::menu::{MenuButton, SubMenu, SubMenuButton, is_in_menu};
+use egui::{Button, Frame, Id, InnerResponse, IntoAtoms, Popup, Rect, Response, ScrollArea, Ui, style::ScrollStyle};
+
+/// Instead of `ui.menu_button`, in menus too.
+pub fn menu_button<'a, R>(
+    ui: &mut Ui,
+    atoms: impl IntoAtoms<'a>,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> InnerResponse<Option<R>> {
+    let (response, inner) = if is_in_menu(ui) {
+        let button = Button::new(atoms.into_atoms()).right_text(SubMenuButton::arrow_atom(None));
+        let open = {
+            let id = SubMenu::id_from_widget_id(ui.next_auto_id());
+            egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(id))
+        };
+        let inactive = ui.visuals().widgets.inactive;
+        if open {
+            ui.visuals_mut().widgets.inactive = ui.visuals().widgets.open;
+        }
+        let response = ui.add(button);
+        ui.visuals_mut().widgets.inactive = inactive;
+        let mut seen = response.clone();
+        seen.rect = response.rect.intersect(ui.clip_rect());
+        if !seen.rect.is_positive() {
+            // egui would open it under the pointer, too, where the button is scrolled out of sight
+            seen.rect = Rect::NOTHING;
+        } else if let Some(menu) = ui.memory(|memory| memory.area_rect(ui.layer_id().id)) {
+            // over the scroll bar, for the pointer on its way as well
+            let right = menu.right() - Frame::menu(ui.style()).total_margin().right;
+            seen.rect.max.x = seen.rect.right().max(right);
+            seen.interact_rect.max.x = seen.rect.right();
+        }
+        let inner = SubMenu::new().show(ui, &seen, |ui| menu_rows(ui, Some(response.rect), content));
+        (response, inner)
+    } else {
+        // the menu opens after a click, so the button has been there before
+        let beside = ui.ctx().read_response(ui.next_auto_id()).map(|button| button.rect);
+        MenuButton::new(atoms).ui(ui, |ui| menu_rows(ui, beside, content))
+    };
+    InnerResponse::new(inner.map(|inner| inner.inner), response)
+}
+
+/// Instead of `response.context_menu`.
+pub fn context_menu<R>(response: &Response, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
+    Popup::context_menu(response).show(|ui| menu_rows(ui, None, content))
+}
+
+/// What is in a menu, for a [`Popup`] of the program's own. `beside` is the button it opens at, which it leaves free.
+pub fn menu_rows<R>(ui: &mut Ui, beside: Option<Rect>, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let window = ui.ctx().content_rect();
+    // a submenu starts at the upper or lower edge of its button, every other menu at the opposite one
+    let room =
+        beside.map_or(window.height(), |button| (window.bottom() - button.bottom()).max(button.top() - window.top()));
+    let frame = Frame::popup(ui.style()).total_margin().sum().y;
+    let least = 3.0 * ui.spacing().interact_size.y;
+    // egui looks for another place if the menu is a fraction of a pixel too high
+    let height = (room - frame - 1.0).max(least).min(window.height() - frame);
+    ui.set_max_height(height);
+
+    let scroll = std::mem::replace(&mut ui.spacing_mut().scroll, ScrollStyle::thin());
+    let mut area = ScrollArea::vertical().max_height(height).min_scrolled_height(0.0);
+    if ui.is_sizing_pass() {
+        // it has just opened
+        area = area.vertical_scroll_offset(0.0);
+    }
+    let rows = area.show(ui, |ui| {
+        ui.spacing_mut().scroll = scroll;
+        let inner = content(ui);
+        show_reached(ui);
+        inner
+    });
+    if rows.content_size.y > rows.inner_rect.height() {
+        // egui measures the menu without the scroll bar, which would take its room from the longest entry
+        ui.set_min_width(rows.content_size.x + ScrollStyle::thin().allocated_width());
+    }
+    rows.inner
+}
+
+/// egui does not scroll to what the arrow keys reach.
+fn show_reached(ui: &Ui) {
+    let last = ui.unique_id().with("reached");
+    let reached = ui.memory(|memory| memory.focused());
+    let before = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default::<Option<Id>>(last), reached));
+    if reached != before
+        && let Some(row) = reached.and_then(|id| ui.ctx().read_response(id))
+        && row.layer_id == ui.layer_id()
+    {
+        row.scroll_to_me(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Density, menu_bar, set_up};
+    use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase, vec2};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    const HEIGHT: f32 = 300.0;
+
+    fn rig<'a>(density: Density, draw: impl FnMut(&mut Ui) + 'a) -> Harness<'a> {
+        let mut rig = Harness::builder()
+            .with_size([700.0, HEIGHT])
+            .with_context_setup(move |ctx| set_up(ctx, density))
+            .build_ui(draw);
+        rig.run_steps(3);
+        rig
+    }
+
+    fn click(rig: &mut Harness, name: &str) {
+        rig.get_by_label(name).click();
+        rig.run_steps(5);
+    }
+
+    fn wheel(rig: &mut Harness, at: egui::Pos2, lines: f32) {
+        rig.hover_at(at);
+        rig.run_steps(2);
+        rig.event(Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, lines),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        rig.run_steps(40);
+    }
+
+    fn rows(ui: &mut Ui, count: usize, pressed: &mut String) {
+        for i in 0..count {
+            if ui.button(format!("Row {i}")).clicked() {
+                *pressed = format!("Row {i}");
+                ui.close();
+            }
+        }
+    }
+
+    fn menu_rect(rig: &Harness, row: &str) -> Rect {
+        let layer = rig.ctx.layer_id_at(rig.get_by_label(row).rect().center()).unwrap();
+        rig.ctx.memory(|memory| memory.area_rect(layer.id)).unwrap()
+    }
+
+    #[test]
+    fn a_high_menu_leaves_the_bar_free_and_reaches_its_last_entry() {
+        for density in [Density::Compact, Density::Normal, Density::Large] {
+            for by_keyboard in [false, true] {
+                let mut pressed = String::new();
+                let mut rig = rig(density, |ui| {
+                    menu_bar(ui, |ui| menu_button(ui, "File", |ui| rows(ui, 30, &mut pressed)));
+                });
+                click(&mut rig, "File");
+                let (bar, menu) = (rig.get_by_label("File").rect(), menu_rect(&rig, "Row 1"));
+                assert!(menu.top() >= bar.bottom() - 0.5, "{density:?}: {menu:?} covers {bar:?}");
+                assert!(menu.bottom() <= HEIGHT, "{density:?}: {menu:?}");
+                assert!(rig.get_by_label("Row 29").rect().top() > HEIGHT);
+                if by_keyboard {
+                    rig.key_press(Key::ArrowUp);
+                    rig.run_steps(40);
+                } else {
+                    wheel(&mut rig, menu.center(), -100.0);
+                }
+                let last = rig.get_by_label("Row 29").rect();
+                assert!(menu.contains_rect(last), "{density:?}, {by_keyboard}: {last:?} in {menu:?}");
+                click(&mut rig, "Row 29");
+                assert!(rig.query_by_label("Row 29").is_none());
+
+                // opened again it starts at the top
+                click(&mut rig, "File");
+                assert!(menu.contains_rect(rig.get_by_label("Row 0").rect()));
+                drop(rig);
+                assert_eq!(pressed, "Row 29");
+            }
+        }
+    }
+
+    #[test]
+    fn the_scroll_bar_takes_no_room_from_the_entries() {
+        let long = "An entry that is a good deal longer than all the others";
+        let mut rig = rig(Density::Normal, |ui| {
+            menu_bar(ui, |ui| {
+                menu_button(ui, "File", |ui| {
+                    _ = ui.button(long);
+                    rows(ui, 30, &mut String::new());
+                })
+            });
+        });
+        click(&mut rig, "File");
+        let height = |name: &str| rig.get_by_label(name).rect().height();
+        assert_eq!(height(long), height("Row 1"));
+        let before = menu_rect(&rig, long);
+        rig.run_steps(20);
+        assert_eq!(menu_rect(&rig, long), before);
+    }
+
+    #[test]
+    fn a_menu_with_room_stays_as_it_was() {
+        let size = |own: bool| {
+            let mut rig = rig(Density::Normal, |ui| {
+                let sub = |ui: &mut Ui| rows(ui, 2, &mut String::new());
+                menu_bar(ui, |ui| match own {
+                    true => _ = menu_button(ui, "File", |ui| (menu_button(ui, "Sub", sub), ui.button("Last"))),
+                    false => _ = ui.menu_button("File", |ui| (ui.menu_button("Sub", sub), ui.button("Last"))),
+                });
+            });
+            click(&mut rig, "File");
+            click(&mut rig, "Sub");
+            ["Sub", "Last", "Row 1"].map(|row| menu_rect(&rig, row).union(rig.get_by_label(row).rect()))
+        };
+        for (own, before) in size(true).into_iter().zip(size(false)) {
+            // the scroll area rounds its width
+            assert!((own.min - before.min).length() < 1.0 && (own.max - before.max).length() < 1.0, "{own} {before}");
+        }
+    }
+
+    #[test]
+    fn a_menu_at_the_bottom_opens_upwards() {
+        let mut rig = rig(Density::Normal, |ui| {
+            ui.add_space(HEIGHT - 60.0);
+            menu_button(ui, "More", |ui| rows(ui, 30, &mut String::new()));
+        });
+        click(&mut rig, "More");
+        let (button, menu) = (rig.get_by_label("More").rect(), menu_rect(&rig, "Row 1"));
+        assert!(menu.top() >= 0.0 && menu.bottom() <= button.top() + 0.5, "{menu:?} {button:?}");
+    }
+
+    #[test]
+    fn submenus_and_context_menus_reach_their_last_entry() {
+        let mut pressed = String::new();
+        let mut rig = rig(Density::Normal, |ui| {
+            let field = ui.allocate_response(vec2(600.0, 250.0), egui::Sense::click());
+            field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Picture"));
+            context_menu(&field, |ui| {
+                rows(ui, 3, &mut String::new());
+                menu_button(ui, "Sub", |ui| {
+                    (0..30).for_each(|i| {
+                        if ui.button(format!("Sub {i}")).clicked() {
+                            pressed = i.to_string();
+                        }
+                    })
+                });
+                (3..30).for_each(|i| _ = ui.button(format!("Row {i}")));
+            });
+        });
+        rig.get_by_label("Picture").click_secondary();
+        rig.run_steps(5);
+        let menu = menu_rect(&rig, "Row 1");
+        assert!(menu.top() >= 0.0 && menu.bottom() <= HEIGHT, "{menu:?}");
+        click(&mut rig, "Sub");
+        let sub = menu_rect(&rig, "Sub 1");
+        assert!(sub.left() >= menu.right() - 1.0 && sub.top() >= 0.0 && sub.bottom() <= HEIGHT, "{sub:?} {menu:?}");
+        wheel(&mut rig, sub.center(), -100.0);
+        assert!(sub.contains_rect(rig.get_by_label("Sub 29").rect()));
+        click(&mut rig, "Sub 29");
+        drop(rig);
+        assert_eq!(pressed, "29");
+    }
+
+    #[test]
+    fn a_submenu_scrolled_out_of_sight_stays_closed() {
+        let mut rig = rig(Density::Normal, |ui| {
+            menu_bar(ui, |ui| {
+                menu_button(ui, "File", |ui| {
+                    menu_button(ui, "Sub", |ui| ui.button("Inside"));
+                    rows(ui, 30, &mut String::new());
+                })
+            });
+        });
+        click(&mut rig, "File");
+        let menu = menu_rect(&rig, "Row 1");
+        // the button of the submenu is then behind the menu bar
+        wheel(&mut rig, menu.center(), -1.2);
+        let hidden = rig.get_by_label_contains("Sub").rect();
+        assert!(hidden.bottom() < menu.top(), "{hidden:?} {menu:?}");
+        rig.hover_at(hidden.center());
+        rig.run_steps(5);
+        assert!(rig.query_by_label("Inside").is_none());
+    }
+}

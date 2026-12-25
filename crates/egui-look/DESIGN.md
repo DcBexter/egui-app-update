@@ -32,6 +32,8 @@ Die Dichte ändert Schrift, Höhe und Abstände gemeinsam. Ein Programm wählt e
 | `icon_button` | bekannte Handlungen in Werkzeugleisten, immer mit Namen |
 | `bar_button` | farbiger Knopf in der Menüleiste, etwa für eine neue Version |
 | `menu_bar` | statt `egui::MenuBar`: dort bleiben neben dem Text nur 2 Pixel |
+| `menu_button`, `context_menu` | statt `ui.menu_button` und `response.context_menu`: dort verdeckt ein hohes Menü in einem kleinen Fenster die Menüleiste, und das Ende ist nicht zu erreichen |
+| `menu_rows` | dasselbe für den Inhalt eines eigenen `egui::Popup::menu` |
 | `field`, `row` | Beschriftung links, Feld oder Auswahl rechts |
 | `slider` | statt `ui.add(Slider)`: dessen Schiene ist kaum zu sehen |
 | `card` | was zusammengehört |

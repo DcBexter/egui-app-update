@@ -8,9 +8,11 @@
 //! ```
 mod blocks;
 pub mod check;
+mod menu;
 
 pub use blocks::*;
 pub use egui_phosphor::regular as icon;
+pub use menu::*;
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Theme, vec2};
 use std::sync::Arc;
