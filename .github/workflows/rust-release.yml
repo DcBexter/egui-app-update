@@ -1,5 +1,6 @@
 # Veröffentlicht die Pakete aus rust-pakete.yml als GitHub-Release. Ohne Tag läuft alles außer dem Veröffentlichen.
-# Der aufrufende Job braucht „contents: write“ und wartet auf Prüfungen und Pakete.
+# Der aufrufende Job wartet auf Prüfungen und Pakete und braucht „contents: write“. Mit „id-token: write“ und
+# „attestations: write“ bekommt jede Datei dazu den Nachweis, aus welchem Lauf und Commit sie stammt.
 name: Rust-Release
 
 on:
@@ -14,15 +15,13 @@ on:
         type: string
         required: true
 
-permissions: {}
-
+# Keine „permissions“: Es gelten die des aufrufenden Jobs. Stünden die zwei für den Nachweis hier, startete das Release
+# eines Programms nicht mehr, das sie noch nicht gibt.
 jobs:
   release:
     name: Veröffentlichen
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -38,6 +37,20 @@ jobs:
           cd dist
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Darf der Lauf die Herkunft nachweisen?
+        id: herkunft
+        run: |
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo ja=true >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Ohne Nachweis der Herkunft: Dem Job fehlen die Rechte id-token und attestations."
+          fi
+      # vor dem Veröffentlichen: Danach lässt sich am Release nichts mehr ändern
+      - name: Herkunft nachweisen
+        if: inputs.tag != '' && steps.herkunft.outputs.ja == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
       # Die Dateinamen bleiben von Version zu Version gleich: README und Update-Funktion verweisen darauf.
       - name: Release veröffentlichen
         if: inputs.tag != ''
