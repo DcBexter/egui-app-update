@@ -532,6 +532,47 @@ fn deeper_than_windows() {
     }
 }
 
+/// Where paths end on Windows, nothing changes its place, not even for a moment: what was not accepted is still where it
+/// was, and every path in the report leads to something. At each length around the end, because Windows opens some
+/// things there that it would not let back in.
+#[cfg(windows)]
+#[test]
+fn nothing_moves_where_paths_end() {
+    for end in 32_736..=32_770 {
+        let dir = scratch();
+        let real = fs::canonicalize(&*dir).unwrap();
+        let (mut top, other) = (real.join("top"), real.join("other"));
+        top.extend(vec!["n".repeat(200); 81]);
+        let mut below = PathBuf::new();
+        below.extend(vec!["n".repeat(200); 81]);
+        below.push("node");
+        fs::create_dir_all(&top).unwrap();
+        fs::create_dir_all(other.join(&below).join("in")).unwrap();
+        fs::write(other.join(&below).join("keep.txt"), b"1").unwrap();
+        fs::write(other.join(&below).join("in").join("f".repeat(40)), b"1").unwrap();
+        // From the root of the drive, `node` ends at `end`.
+        let rest = end - (top.as_os_str().len() - r"\\?\C:".len()) - below.as_os_str().len() - 2;
+        let joint = top.join("o".repeat(rest));
+        fs::rename(&other, &joint).unwrap();
+
+        let gone = clean(&dir, &|e| e.name == "in" || e.name.to_string_lossy().starts_with("ff"));
+        let mut names: Vec<_> = fs::read_dir(&*dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["a.log", "sub", "top"], "{end}");
+        // Back to where paths are short, to see what is there.
+        fs::rename(&joint, &other).unwrap();
+        assert!(other.join(&below).join("keep.txt").exists(), "{end}");
+        let joint = joint.strip_prefix(&real).unwrap();
+        for skip in &gone.skipped {
+            let inside = skip.path.strip_prefix(open(&dir).real()).unwrap().strip_prefix(joint).unwrap();
+            assert!(other.join(inside).exists(), "{end}: {:?}", skip.why);
+        }
+        // What was accepted is gone or reported.
+        let left = other.join(&below).join("in").exists();
+        assert_eq!(left, !gone.skipped.is_empty(), "{end}: {} {}", gone.files, gone.folders);
+    }
+}
+
 /// A deep tree with something left to do on every level keeps many folders open, more than a program gets at first.
 /// Afterwards the limit is what it was. In a process of its own, because the limit is for all tests at once.
 #[cfg(unix)]
