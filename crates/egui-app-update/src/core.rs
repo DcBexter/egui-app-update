@@ -444,8 +444,15 @@ fn again(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
 
 fn pause() {
     std::thread::sleep(if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(500) });
-    #[cfg(test)]
-    tests::after_a_pause();
+    #[cfg(all(test, windows))]
+    tests::scanner::after_a_pause();
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)?;
+    #[cfg(all(test, windows))]
+    tests::scanner::after_a_rename(to);
+    Ok(())
 }
 
 /// Either all files are new afterwards or none is.
@@ -463,7 +470,7 @@ fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
 fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
     let (new, old) = (with_ending(exe, ".neu"), with_ending(exe, ".alt"));
     // the one before comes back, if need be on the next try. It is not there when another window has replaced it on Linux
-    let is_there = || exe.exists() || again(|| std::fs::rename(&old, exe)).is_ok();
+    let is_there = || exe.exists() || again(|| rename(&old, exe)).is_ok();
     if !is_there() {
         return Err(IN_THE_WAY.into());
     }
@@ -495,10 +502,10 @@ fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
         again(|| {
             // away already when the one before could not come back on the last try
             if exe.exists() {
-                std::fs::rename(exe, &old)?;
+                rename(exe, &old)?;
             }
             // back at once and not after the pauses: meanwhile there would be no program
-            std::fs::rename(&new, exe).inspect_err(|_| _ = std::fs::rename(&old, exe))
+            rename(&new, exe).inspect_err(|_| _ = rename(&old, exe))
         })
     });
     done.inspect_err(|_| {
@@ -517,8 +524,8 @@ fn restore(exe: &Path) -> io::Result<()> {
     // moved away and not deleted: if the one before cannot come back, there is still a program
     let bad = with_ending(exe, ".neu");
     again(|| {
-        let _ = std::fs::rename(exe, &bad);
-        std::fs::rename(&old, exe).inspect_err(|_| _ = std::fs::rename(&bad, exe))
+        let _ = rename(exe, &bad);
+        rename(&old, exe).inspect_err(|_| _ = rename(&bad, exe))
     })?;
     let _ = std::fs::remove_file(bad);
     Ok(())
@@ -608,28 +615,49 @@ mod tests {
     use super::*;
     use crate::tests::PROGRAM;
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
 
-    thread_local! {
-        /// The files a virus scanner holds, and for how many pauses after the first.
-        static HELD: Arc<Mutex<(u32, Vec<std::fs::File>)>> = Arc::default();
-    }
-
-    pub fn after_a_pause() {
-        let held = HELD.with(Arc::clone);
-        let mut held = held.lock().unwrap();
-        match held.0.checked_sub(1) {
-            Some(left) => held.0 = left,
-            None => held.1.clear(),
-        }
-    }
-
-    /// As a virus scanner opens it: others may read it, but not rename it.
+    /// A virus scanner, without the chance of a real one: it takes a file between two steps and lets it go at a pause.
     #[cfg(windows)]
-    fn scan(file: &Path) -> io::Result<std::fs::File> {
-        use std::os::windows::fs::OpenOptionsExt;
-        const SHARE_READ: u32 = 1;
-        std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(file)
+    pub mod scanner {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+
+        thread_local! {
+            /// what it holds, and for how many pauses after the next one
+            static HELD: RefCell<Vec<(u32, std::fs::File)>> = const { RefCell::new(Vec::new()) };
+            /// so long it holds "….neu" and "….alt", from when the program is moved away
+            pub static SWAP: Cell<Option<[u32; 2]>> = const { Cell::new(None) };
+        }
+
+        /// Others may read the file, but not rename or delete it.
+        pub fn hold(file: &Path, pauses: u32) {
+            use std::os::windows::fs::OpenOptionsExt;
+            const SHARE_READ: u32 = 1;
+            let file = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(file).unwrap();
+            HELD.with_borrow_mut(|held| held.push((pauses, file)));
+        }
+
+        pub fn holds_nothing() -> bool {
+            HELD.with_borrow(Vec::is_empty)
+        }
+
+        pub fn let_go() {
+            HELD.take();
+        }
+
+        pub fn after_a_pause() {
+            HELD.with_borrow_mut(|held| {
+                held.retain(|(pauses, _)| *pauses > 0);
+                held.iter_mut().for_each(|(pauses, _)| *pauses -= 1);
+            });
+        }
+
+        pub fn after_a_rename(to: &Path) {
+            if let Some([new, old]) = SWAP.take() {
+                hold(&to.with_extension("neu"), new);
+                hold(to, old);
+            }
+        }
     }
 
     const NEW: &[u8] = if cfg!(windows) { b"MZ new" } else { b"\x7fELF new" };
@@ -793,68 +821,65 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let exe = folder.path().join("my-tool.exe");
         std::fs::write(&exe, "old").unwrap();
-        let held = HELD.with(Arc::clone);
-        let hold = || held.lock().unwrap().1.push(scan(&exe).unwrap());
-        hold();
+        scanner::hold(&exe, 0);
         replace(&exe, NEW).unwrap();
-        assert!(held.lock().unwrap().1.is_empty());
+        assert!(scanner::holds_nothing());
         assert_eq!(std::fs::read(&exe).unwrap(), NEW);
-        hold();
+        scanner::hold(&exe, 0);
         restore(&exe).unwrap();
-        assert!(held.lock().unwrap().1.is_empty());
+        assert!(scanner::holds_nothing());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    }
+
+    /// A swap while the scanner holds "….neu" and "….alt" for so many pauses after the first.
+    #[cfg(windows)]
+    fn replace_while_held(exe: &Path, pauses: [u32; 2]) -> io::Result<()> {
+        std::fs::write(exe, "old").unwrap();
+        scanner::SWAP.set(Some(pauses));
+        let swapped = replace(exe, NEW);
+        assert_eq!(scanner::SWAP.take(), None, "nothing was held");
+        swapped
     }
 
     #[cfg(windows)]
     #[test]
-    fn a_virus_scanner_never_costs_the_program() {
-        let held = HELD.with(Arc::clone);
-        // whether the scanner gets both files in time is up to chance
-        let (mut rounds, mut gone) = (0, 0);
-        while gone < 3 {
-            assert!(rounds < 1000, "never held both files");
-            // until the next try, until only the one before can still come back, and to the end
-            let pauses = [0, 20, u32::MAX][rounds % 3];
-            rounds += 1;
-            let folder = tempfile::tempdir().unwrap();
-            let exe = folder.path().join("my-tool.exe");
-            std::fs::write(&exe, "old").unwrap();
-            *held.lock().unwrap() = (pauses, Vec::new());
-            let done = AtomicBool::new(false);
-            let swapped = std::thread::scope(|scope| {
-                for ending in [".neu", ".alt"] {
-                    let (held, done, file) = (&held, &done, with_ending(&exe, ending));
-                    scope.spawn(move || {
-                        while !done.load(Relaxed) {
-                            if let Ok(file) = scan(&file) {
-                                return held.lock().unwrap().1.push(file);
-                            }
-                        }
-                    });
-                }
-                let swapped = replace(&exe, NEW);
-                done.store(true, Relaxed);
-                swapped
-            });
-            if exe.exists() {
-                assert_eq!(std::fs::read(&exe).unwrap(), if swapped.is_ok() { NEW } else { b"old" });
-                continue;
-            }
-            assert_eq!(pauses, u32::MAX, "{swapped:?}");
-            gone += 1;
-            // nothing is thrown away, and nobody is told to close the only window left
-            for error in [swapped.unwrap_err(), replace(&exe, NEW).unwrap_err()] {
-                let text = not_replaced(&PROGRAM, &exe, &error);
-                assert!(
-                    text.contains("Bitte das Programm neu herunterladen.") && !text.contains("schließen"),
-                    "{text}"
-                );
-                assert!([".neu", ".alt"].iter().all(|ending| with_ending(&exe, ending).exists()));
-            }
-            *held.lock().unwrap() = Default::default();
-            replace(&exe, NEW).unwrap();
-            assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+    fn a_swap_goes_on_when_both_files_were_held() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        let swapped = replace_while_held(&exe, [0, 0]);
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+        swapped.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_program_before_comes_back_after_the_last_try() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        // longer than all tries to swap
+        let swapped = replace_while_held(&exe, [20, 20]);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        assert!(swapped.is_err());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn without_a_program_nothing_is_thrown_away() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        // the new one could be deleted at the end
+        let swapped = replace_while_held(&exe, [20, u32::MAX]);
+        assert!(!exe.exists());
+        for error in [swapped.unwrap_err(), replace(&exe, NEW).unwrap_err()] {
+            assert!([".neu", ".alt"].iter().all(|ending| with_ending(&exe, ending).exists()));
+            // nobody is told to close the only window left
+            let text = not_replaced(&PROGRAM, &exe, &error);
+            assert!(text.contains("Bitte das Programm neu herunterladen.") && !text.contains("schließen"), "{text}");
         }
+        scanner::let_go();
+        replace(&exe, NEW).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW);
     }
 
     #[cfg(windows)]
