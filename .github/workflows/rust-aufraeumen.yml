@@ -73,4 +73,4 @@ jobs:
           if [ -z "$(gh pr list --head "$branch" --json number --jq '.[].number')" ]; then
             gh pr create --base "$MAIN" --head "$branch" --title "$titel" --body 'Vom Ablauf nach dem Release angelegt. Unten „Approve workflows to run“ anklicken und mergen, sobald die Prüfungen grün sind.'
           fi
-          echo "::notice::Das Release ist fertig. Von Hand bleibt: $(gh pr view "$branch" --json url --jq .url) öffnen, „Approve workflows to run“ anklicken und mergen, sobald die Prüfungen grün sind."
+          echo "::notice::Das Release ist fertig. Von Hand bleibt: $(gh pr view "$branch" --json url --jq .url) öffnen, 'Approve workflows to run' anklicken und mergen, sobald die Prüfungen grün sind."
