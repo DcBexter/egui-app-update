@@ -87,6 +87,20 @@ Die Pflichtprüfung (`ablauf/pruefen`) lehnt einen PR ab, wenn die Art im Titel 
 
 4. Einstellungen des Repos auf GitHub: Beim Squash gilt der Titel des PRs. Ist `main` geschützt, darf Actions PRs anlegen. Nach dem Release gibt ein Mensch die Prüfungen dieses PRs frei und mergt ihn, der Link steht am Lauf. Verlangt `main` auch Prüfungen, die nur ein PR auslöst (etwa „CodeQL“), bekommt `aufraeumen` dazu `pruefungen: ''`. Dann entsteht nur der Branch `neuerungen-<Tag>`, und ein Mensch legt den PR mit dem Befehl an, der am Lauf steht.
 
+## Herkunft der Dateien nachweisen
+
+Mit zwei weiteren Rechten bekommt jede Datei des Release einen signierten Nachweis, aus welchem Lauf und Commit sie stammt. In der `release.yml` des Programms:
+
+```yaml
+release:
+  permissions:
+    contents: write
+    id-token: write
+    attestations: write
+```
+
+Ohne sie läuft das Release wie bisher, nur ohne Nachweis, und der Lauf weist darauf hin. Prüfen kann ihn jeder: `gh attestation verify <Datei> --repo DcBexter/<Programm> --signer-repo DcBexter/rust-bausteine`.
+
 ## Was nur ein Programm hat
 
 Dafür ruft `rust-pakete.yml` diese Dateien auf, wenn es sie gibt:
@@ -101,7 +115,7 @@ Eigene Schriften und Symbole: Ihre Lizenz liegt als `<Name>-LICENSE.txt` in `pac
 
 ## SonarQube
 
-Läuft nur auf dem eigenen Rechner und braucht Docker und Node. Im Programm steht als `tools/sonar.ps1` nur der Aufruf. Er nimmt das Skript aus der Version von `rust-bausteine`, die in der `Cargo.toml` steht:
+Läuft nur auf dem eigenen Rechner und braucht Docker mit 3,5 GB freiem Speicher und Node. Im Programm steht als `tools/sonar.ps1` nur der Aufruf. Er nimmt das Skript aus der Version von `rust-bausteine`, die in der `Cargo.toml` steht:
 
 ```powershell
 $ErrorActionPreference = 'Stop'
