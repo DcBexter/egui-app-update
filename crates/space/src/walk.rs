@@ -119,7 +119,7 @@ fn one_drive(path: &Path, p: &Progress) -> Result<Tree, String> {
         return Err(reason(&std::io::ErrorKind::NotADirectory.into()));
     }
     std::fs::read_dir(&long).map_err(|e| reason(&e))?;
-    let threads = if sys::spinning(path) { 4 } else { 0 };
+    let threads = if sys::spinning(path) { 4 } else { threads() };
     let init = || Local {
         p,
         part: Part::default(),
@@ -134,6 +134,26 @@ fn one_drive(path: &Path, p: &Progress) -> Result<Tree, String> {
         return Err(t("Abgebrochen.", "Stopped.").into());
     }
     join(locals, file_table(path), path)
+}
+
+/// Opening folders goes through locks of Windows that all threads share. Measured on 16 cores with 32 threads, in
+/// seconds, in turns:
+///
+/// | folder                                | 32 threads | 16 threads |
+/// |---------------------------------------|------------|------------|
+/// | 2.4 million files, 340,000 folders    | 6.8        | 4.4        |
+/// | 560,000 files in 39,000 folders       | 0.23       | 0.27       |
+///
+/// So more only helps where a few folders hold very many files, and there it is a matter of hundredths.
+// ponytail: not measured under Linux, there it stays one for each core
+#[cfg(windows)]
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 16))
+}
+
+#[cfg(target_os = "linux")]
+fn threads() -> usize {
+    0
 }
 
 /// Windows lists the file table nowhere, but tells its size, often several GB.
