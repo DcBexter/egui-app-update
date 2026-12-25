@@ -26,8 +26,13 @@ else
 fi
 $install tar gzip >/dev/null
 # das große Paket und das kleine fürs Terminal liegen beide in /p, sie passen nicht zusammen
-big=$(ls /p/*.$ext | grep -v -e '-cli-')
-small=$(ls /p/*-cli-*.$ext || true)
+big='' small='' archiv=''
+for file in /p/*.$ext; do
+  case $file in *-cli-*) small=$file ;; *) big=$file ;; esac
+done
+for file in /p/*.tar.gz; do
+  case $file in *-cli-*) ;; *) archiv=$file ;; esac
+done
 if [ "${GUI:-}" = ja ]; then
   # 24 Bit: openSUSE nimmt sonst 8, damit findet das Programm keine Grafik
   # shellcheck disable=SC2086 # mehrere Pakete
@@ -52,7 +57,7 @@ $remove "$PROGRAMM"
 test -z "$(find /usr -name "$PROGRAMM*")"
 own entfernt
 mkdir /tmp/archiv
-tar -xzf "$(ls /p/*.tar.gz | grep -v -e '-cli-')" -C /tmp/archiv
+tar -xzf "$archiv" -C /tmp/archiv
 if [ "${GUI:-}" = ja ]; then
   show "/tmp/archiv/bin/$PROGRAMM" /tmp/archiv.png
 elif [ -n "${TERMINAL:-}" ]; then
