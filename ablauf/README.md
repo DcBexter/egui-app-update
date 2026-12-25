@@ -8,7 +8,7 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 | [`rust-vorbereiten.yml`](../.github/workflows/rust-vorbereiten.yml) | Bestimmt die nächste Version und stellt die Neuerungen bereit |
 | [`rust-pakete.yml`](../.github/workflows/rust-pakete.yml) | Baut Setup, `.deb`, `.rpm` und `.tar.gz`. Installiert, startet und entfernt jedes, das Setup auch über die letzte Version. |
 | [`rust-release.yml`](../.github/workflows/rust-release.yml) | Veröffentlicht als GitHub-Release, wenn es eine neue Version gibt |
-| [`installer/basis.iss`](../installer/basis.iss) | Der gemeinsame Teil des Setups. `packaging/windows.iss` im Programm bindet ihn ein. |
+| [`installer/basis.iss`](../installer/basis.iss) | Der gemeinsame Teil des Setups, auch für Updates aus dem Programm heraus. `packaging/windows.iss` im Programm bindet ihn ein. [`test_setup.ps1`](test_setup.ps1) spielt Updates durch. |
 | [`rust-aufraeumen.yml`](../.github/workflows/rust-aufraeumen.yml) | Nimmt nach dem Release die Texte aus `neuerungen` in `NEUERUNGEN.md` auf |
 | [`ablauf/sonar.ps1`](sonar.ps1) | Prüft den Code mit SonarQube auf dem eigenen Rechner, siehe [unten](#sonarqube) |
 | [`rust.json`](../rust.json) | Vorgabe für Renovate: `"extends": ["github>DcBexter/rust-bausteine:rust"]` |
