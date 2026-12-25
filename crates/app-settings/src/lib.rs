@@ -116,8 +116,8 @@ pub fn save(file: &Path, settings: &impl Serialize) -> IoResult<()> {
 }
 
 /// Writes a file whole or not at all, by way of a second one beside it. Only where the folder allows no new files is it
-/// written directly. Makes the folder when it is missing. A link
-/// stays a link. On Linux only the person can read the file. Two windows may save at once, the last one wins.
+/// written directly, and a crash in that moment can damage it. Makes the folder when it is missing. A link stays a link.
+/// On Linux only the person can read the file. Two windows may save at once, the last one wins.
 pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
     let file = real(file);
     if unread().iter().any(|held| real(held) == file) && file.try_exists().unwrap_or(true) {
@@ -128,7 +128,7 @@ pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
     let mut part = match tempfile::NamedTempFile::new_in(folder) {
         // no new file is allowed there, but this one may be written
         Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
-            return std::fs::write(&file, bytes);
+            return write_directly(&file, bytes);
         }
         part => part?,
     };
@@ -145,6 +145,14 @@ pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
         done = part.persist(&file);
     }
     done.map_err(|failed| failed.error)
+}
+
+/// Not `fs::write`: that empties the file first, and a power cut or a full disk would leave it so.
+fn write_directly(file: &Path, bytes: &[u8]) -> IoResult<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(file)?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    file.sync_all()
 }
 
 /// Tries again when a file is held by someone else. One that is missing stays missing.
@@ -344,6 +352,16 @@ mod tests {
         let numbers = load::<Numbers>(&file).unwrap().unwrap();
         assert!(numbers.len() == 5000 && numbers.iter().all(|number| *number == numbers[0]));
         assert_eq!(names(folder.path()), ["settings.json"]);
+    }
+
+    #[test]
+    fn a_shorter_text_leaves_nothing_of_the_one_before() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        for text in ["[1, 2, 3]", "[4]"] {
+            write_directly(&file, text.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
     }
 
     #[cfg(unix)]

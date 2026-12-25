@@ -4,7 +4,7 @@ Einstellungen finden, laden und speichern, ohne dass dabei etwas verloren geht. 
 
 - **Beschädigte Datei:** Sie bleibt als `settings.damaged.json` liegen, das Programm beginnt mit einer neuen.
 - **Gesperrte Datei:** Hält sie etwa ein Virenscanner fest, wird es kurz noch einmal versucht. Klappt es nicht, startet das Programm mit Standardwerten, überschreibt die Datei aber nicht. Beim nächsten Start sind die Einstellungen wieder da.
-- **Absturz oder Stromausfall beim Speichern:** Die alte Datei bleibt ganz.
+- **Absturz oder Stromausfall beim Speichern:** Die alte Datei bleibt ganz, solange das Programm im Ordner neue Dateien anlegen darf.
 
 ## Einbinden
 
