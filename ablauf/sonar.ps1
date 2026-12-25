@@ -48,7 +48,10 @@ try {
     }
     $pw = 'Pw1!' + [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(12))
     $null = Send-Sonar 'users/change_password' @{ login = 'admin'; previousPassword = 'admin'; password = $pw } 'admin'
-    $null = Send-Sonar 'qualityprofiles/set_default' @{ language = 'rust'; qualityProfile = 'Sonar way comprehensive' } $pw
+    # ein frischer Server prüft jede Sprache sonst nur mit der kleinen Auswahl „Sonar way core“
+    $full = (Send-Sonar 'qualityprofiles/search' @{ qualityProfile = 'Sonar way comprehensive' } $pw 'Get').profiles
+    if (!$full) { throw 'SonarQube kennt „Sonar way comprehensive“ nicht.' }
+    foreach ($one in $full) { $null = Send-Sonar 'qualityprofiles/set_default' @{ language = $one.language; qualityProfile = $one.name } $pw }
     $env:SONAR_TOKEN = (Send-Sonar 'user_tokens/generate' @{ name = 'scan'; type = 'USER_TOKEN' } $pw).token
     npx -y '@sonar/scan@5.1.0' "-Dsonar.host.url=$url" @settings *> target/sonar.log
     $failed = $LASTEXITCODE
