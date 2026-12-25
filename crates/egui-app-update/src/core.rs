@@ -467,9 +467,12 @@ fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
     if !is_there() {
         return Err(IN_THE_WAY.into());
     }
-    // before anything is touched. A window from before the last update runs from the old file, and Windows keeps that
+    // before anything is touched. A window from before the last update runs from the old file, and Windows keeps that.
+    // Linux does not, there it is something else, such as missing rights
     match std::fs::remove_file(&old) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(IN_THE_WAY.into()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(if cfg!(windows) { IN_THE_WAY.into() } else { error });
+        }
         _ => (),
     }
     let write = || {
@@ -868,6 +871,17 @@ mod tests {
         assert_eq!(updates[1].as_ref().unwrap_err().kind(), IN_THE_WAY);
         assert_eq!(std::fs::read(&exe).unwrap(), NEW);
         assert!(!with_ending(&exe, ".neu").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_file_that_cannot_go_is_no_window_in_the_way() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::create_dir(with_ending(&exe, ".alt")).unwrap();
+        assert_ne!(replace(&exe, NEW).unwrap_err().kind(), IN_THE_WAY);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
     }
 
     #[test]
