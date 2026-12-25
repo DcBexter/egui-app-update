@@ -238,6 +238,10 @@ fn parent_references_are_refused() {
 fn drives_are_never_a_place() {
     let root = std::env::temp_dir().ancestors().last().unwrap().to_path_buf();
     assert!(Place::open_if(&root, &|_| true).is_err());
+    #[cfg(unix)]
+    for base in places().iter().skip(1) {
+        assert!(Place::open_if(base, &|_| true).is_err(), "{base:?} is mounted in a folder");
+    }
     let dir = scratch();
     assert!(Place::open_if(&dir, &|_| false).is_err());
     assert!(Place::open_if(&dir.join("a.log"), &|_| true).is_err(), "a file is no place");
@@ -257,6 +261,29 @@ fn lock_up(folder: &Path, on: bool) {
         let folder = folder.components().collect::<PathBuf>();
         assert!(std::process::Command::new("icacls").arg(folder).args([what, whom]).output().unwrap().status.success());
     }
+}
+
+/// A drive that is mounted in a folder looks like a junction. It stays, and so does everything on it.
+#[cfg(windows)]
+#[test]
+fn mounted_drives_stay() {
+    let Some(drive) = places().into_iter().find(|base| base.components().count() == 2) else { return };
+    let mountvol = |args: &[&OsStr]| {
+        let done = std::process::Command::new("mountvol").args(args).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+        String::from_utf8_lossy(&done.stdout).trim().to_string()
+    };
+    let (dir, there) = (scratch(), scratch_in(&drive));
+    let point = dir.join("sub").join("empty");
+    let volume = mountvol(&[drive.as_os_str(), OsStr::new("/L")]);
+    mountvol(&[point.as_os_str(), OsStr::new(&volume)]);
+    let inside = Place::open_if(&point.join(""), &|_| true).is_ok();
+    let gone = clean(&dir, &|_| true);
+    mountvol(&[point.as_os_str(), OsStr::new("/D")]);
+    assert!(!inside);
+    assert_eq!((gone.files, gone.folders, gone.links), (3, 0, 0));
+    assert_eq!(gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>(), [Why::Link]);
+    assert_eq!(measure(&there, &GO).files, 3);
 }
 
 /// Regression for finding P5: an unreadable folder is reported as denied, not silently skipped.

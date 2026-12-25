@@ -130,4 +130,21 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// The shell takes a path, so no folder on it may move between the check and the call.
+    #[test]
+    fn no_folder_moves_while_a_file_is_held() {
+        let dir = std::env::temp_dir().join(format!("files-test-held-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/f"), b"1").unwrap();
+        let folder = sys::reopen(&sys::open_path(&dir.join("a/b")).unwrap()).unwrap();
+        let (file, _) = sys::look(&folder, OsStr::new("f")).unwrap();
+        let held = sys::hold(file).unwrap();
+        drop(folder);
+        assert!(std::fs::rename(dir.join("a/b"), dir.join("a/c")).is_err());
+        assert!(std::fs::rename(dir.join("a"), dir.join("c")).is_err());
+        drop(held);
+        std::fs::rename(dir.join("a"), dir.join("c")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

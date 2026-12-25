@@ -120,9 +120,10 @@ impl Gone {
 ///
 /// Files that say they are read-only go, and of an accepted link only the link. Locked files and cloud files are
 /// reported, not forced. Linux locks nothing: there a file goes although a program has it open, so the caller has to
-/// know which programs run. Several threads work at once. Each
-/// folder is held open while it is worked on, and every file is checked once more right before it goes. `Way::Bin` is
-/// for files: folders are empty by then and links hold nothing, so they simply go.
+/// know which programs run.
+///
+/// Several threads work at once. Each folder is held open while it is worked on, and every file is checked once more
+/// right before it goes. `Way::Bin` is for files: folders are empty by then and links hold nothing, so they simply go.
 pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, stop: &AtomicBool) -> Gone {
     let mut total = Gone::default();
     let root = match sys::reopen(&place.handle) {
