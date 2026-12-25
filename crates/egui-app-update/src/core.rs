@@ -424,8 +424,16 @@ fn with_ending(path: &Path, ending: &str) -> PathBuf {
 /// Another window of this program is installing, or still runs from a file that has to go.
 const IN_THE_WAY: io::ErrorKind = io::ErrorKind::ExecutableFileBusy;
 
+/// The same for all programs in a folder, since each swaps those beside it too. The name is not one a person would give:
+/// the file goes when the lock ends.
+#[cfg(windows)]
+const LOCK: &str = ".rust-bausteine.sperre";
+
 /// Only one window at a time may swap the files: two at once could leave no program at all. The lock ends with the
 /// file, also after a crash.
+// ponytail: a program that has nothing to do with this one cannot install in these seconds either, if it is in the same
+// folder. A lock for each set of programs would need a name all of them know, and on Linux a file that is taken away
+// safely and is not in the way after a crash.
 #[cfg(windows)]
 fn alone(exe: &Path) -> io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -435,15 +443,13 @@ fn alone(exe: &Path) -> io::Result<std::fs::File> {
     const HELD_BY_ANOTHER: i32 = 32;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).share_mode(0).custom_flags(DELETE_ON_CLOSE | OPEN_REPARSE_POINT);
-    options.open(with_ending(exe, ".sperre")).map_err(|error| match error.raw_os_error() {
+    options.open(exe.with_file_name(LOCK)).map_err(|error| match error.raw_os_error() {
         Some(HELD_BY_ANOTHER) => IN_THE_WAY.into(),
         _ => error,
     })
 }
 
 /// See above. Linux can lock the folder itself; where the disk knows no locks it goes on without one.
-// ponytail: another program in the same folder cannot install in these seconds. A lock file for each program could, but it
-// has to be taken away safely and must not be in the way after a crash.
 #[cfg(unix)]
 fn alone(exe: &Path) -> io::Result<std::fs::File> {
     let folder = std::fs::File::open(exe.parent().unwrap_or(exe))?;
@@ -820,7 +826,8 @@ mod tests {
         let exe = folder.path().join("my-tool");
         std::fs::write(&exe, "old").unwrap();
         let first = alone(&exe).unwrap();
-        let error = alone(&exe).unwrap_err();
+        // the program beside it swaps the same files
+        let error = alone(&folder.path().join("my-tool-cli")).unwrap_err();
         let text = not_replaced(&PROGRAM, &exe, &error);
         assert!(text.contains("Bitte alle seine Fenster schließen"), "{text}");
         drop(first);
@@ -835,9 +842,9 @@ mod tests {
         let (exe, other) = (folder.path().join("my-tool.exe"), folder.path().join("other"));
         std::fs::write(&other, "keep").unwrap();
         // Windows allows a symbolic link only to administrators
-        std::fs::hard_link(&other, with_ending(&exe, ".sperre")).unwrap();
+        std::fs::hard_link(&other, exe.with_file_name(LOCK)).unwrap();
         drop(alone(&exe).unwrap());
-        assert!(!with_ending(&exe, ".sperre").exists());
+        assert!(!exe.with_file_name(LOCK).exists());
         assert_eq!(std::fs::read(&other).unwrap(), b"keep");
     }
 
