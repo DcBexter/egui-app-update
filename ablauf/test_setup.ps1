@@ -48,7 +48,8 @@ Set-Content "$work\packaging\windows.iss" -Encoding utf8BOM @"
 [Files]
 Source: "..\target\release\kleiner-test.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 #if Version == "5.0.0"
-Source: "..\LICENSE"; DestDir: "{app}"; DestName: "kaputt.txt"; BeforeInstall: Fail
+; fehlt: bricht ab, wenn das neue Programm schon da ist
+Source: "{tmp}\fehlt.txt"; DestDir: "{app}"; Flags: external
 #endif
 
 #if Version == "4.0.0"
@@ -58,12 +59,6 @@ Name: "neu"; Description: "Neue Option"
 [Registry]
 Root: HKA; Subkey: "Software\KleinerSetupTest"; ValueType: string; ValueName: "Neu"; ValueData: "ja"; Flags: uninsdeletekey; Tasks: neu
 #endif
-
-[Code]
-procedure Fail;
-begin
-  RaiseException('Absichtlich');
-end;
 "@
 [IO.File]::WriteAllText("$work\LICENSE", 'Test')
 [IO.File]::WriteAllText("$work\target\LIZENZEN.txt", 'Test')
