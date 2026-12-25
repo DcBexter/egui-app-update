@@ -20,6 +20,8 @@ enum Window {
     About,
     Newer,
     Versions(Vec<Release>),
+    /// what is new in all versions, or why that is not there
+    News(Result<String, String>),
     Message(String, String),
     /// what is going on; it stays until the answer is there
     Busy(String),
@@ -28,6 +30,7 @@ enum Window {
 enum Answer {
     Looked(Result<Found, String>),
     Versions(Result<Vec<Release>, String>),
+    News(Result<String, String>),
     Installed(Result<(), String>),
 }
 
@@ -146,6 +149,12 @@ impl Updater {
         self.run(ctx, title, |program, _| Answer::Versions(core::all_versions(program)));
     }
 
+    /// Shows what is new in all versions, with a link to them on GitHub.
+    pub fn whats_new(&mut self, ctx: &egui::Context) {
+        let title = self.program.text("Loading what is new", &[]);
+        self.run(ctx, title, |program, _| Answer::News(core::all_news(program)));
+    }
+
     /// Installs this version, starts it and closes the window of this one.
     pub fn install(&mut self, ctx: &egui::Context, version: String) {
         let title = self.program.text("Installing version {}", &[&version]);
@@ -194,6 +203,7 @@ impl Updater {
                 note(found);
             }
             Answer::Versions(Ok(versions)) => self.window = Some(Window::Versions(versions)),
+            Answer::News(news) => self.window = Some(Window::News(news)),
             // the window stays as it is until it is gone
             Answer::Installed(Ok(())) => {
                 self.replaced = true;
@@ -223,14 +233,17 @@ impl Updater {
             let space = ctx.content_rect().size() - vec2(80.0, 80.0);
             // room for the same text where the program writes larger than egui does by itself
             let larger = (egui::TextStyle::Body.resolve(ui.style()).size / 13.0).max(1.0);
-            ui.set_width(space.x.min(460.0 * larger));
+            let width = if matches!(window, Window::News(_)) { 760.0 } else { 460.0 };
+            ui.set_width(space.x.min(width * larger));
             // in a small window everything can still be reached; by itself egui takes 400 at most
             let height = space.y.max(100.0);
             ui.set_max_height(height);
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                 match &window {
                     Window::About => stay = self.about(ui, logo, settings, &mut event),
-                    Window::Newer => stay = newer(&program, ui, settings, &mut event),
+                    Window::Newer => stay = self.newer_window(ui, settings, &mut event),
+                    // the heading, the row with the button and the distances need the rest
+                    Window::News(news) => stay = news_window(&program, ui, news, height - 130.0 * larger),
                     Window::Versions(versions) => stay = list(&program, ui, versions, &mut event),
                     Window::Message(title, text) => {
                         ui.heading(title);
@@ -339,40 +352,74 @@ impl Updater {
             if button(ui, &program.text("Another version …", &[])) {
                 self.list_versions(ui.ctx());
             }
+            if button(ui, &program.text("What is new?", &[])) {
+                self.whats_new(ui.ctx());
+            }
+        });
+        stay
+    }
+
+    fn newer_window(&mut self, ui: &mut egui::Ui, settings: &Settings, event: &mut Option<Event>) -> bool {
+        let program = self.program;
+        ui.heading(program.text("Version {} is here", &[&settings.found]));
+        ui.label(program.text("Installed is version {}.", &[program.version]));
+        ui.label(
+            program
+                .text("The program loads the new version and then starts again by itself. All settings are kept.", &[]),
+        );
+        if !settings.notes.is_empty() {
+            ui.add_space(step::S);
+            // in a small window the buttons below have to stay in sight
+            let height = (ui.ctx().content_rect().height() - 340.0).clamp(80.0, 300.0);
+            notes_box(ui, &settings.notes, height);
+        }
+        ui.add_space(step::S);
+        let mut stay = true;
+        ui.horizontal(|ui| {
+            if main_button(ui, &program.text("Install now", &[])) {
+                *event = Some(Event::Install(settings.found.clone()));
+                stay = false;
+            }
+            stay &= !button(ui, &program.text("Later", &[]));
+            // the release had no text, or an older version of the program found it without loading that
+            if settings.notes.is_empty() && button(ui, &program.text("What is new?", &[])) {
+                self.whats_new(ui.ctx());
+            }
         });
         stay
     }
 }
 
-fn newer(program: &Program, ui: &mut egui::Ui, settings: &Settings, event: &mut Option<Event>) -> bool {
-    ui.heading(program.text("Version {} is here", &[&settings.found]));
-    ui.label(program.text("Installed is version {}.", &[program.version]));
-    ui.label(
-        program.text("The program loads the new version and then starts again by itself. All settings are kept.", &[]),
-    );
-    if !settings.notes.is_empty() {
-        ui.add_space(step::S);
-        egui::Frame::new().fill(egui_look::pal(ui).back).corner_radius(6).inner_margin(step::M).show(ui, |ui| {
-            // in a small window the buttons below have to stay in sight
-            let height = (ui.ctx().content_rect().height() - 340.0).clamp(80.0, 300.0);
-            let area = egui::ScrollArea::vertical().id_salt("news").max_height(height).auto_shrink([false, true]);
-            area.show(ui, |ui| show_notes(ui, &settings.notes));
-        });
+fn news_window(program: &Program, ui: &mut egui::Ui, news: &Result<String, String>, height: f32) -> bool {
+    ui.heading(program.text("What is new?", &[]));
+    ui.add_space(step::S);
+    match news {
+        Ok(notes) => notes_box(ui, notes, height.max(80.0)),
+        Err(error) => _ = ui.label(error),
     }
     ui.add_space(step::S);
-    let mut stay = true;
-    ui.horizontal(|ui| {
-        if main_button(ui, &program.text("Install now", &[])) {
-            *event = Some(Event::Install(settings.found.clone()));
-            stay = false;
-        }
-        stay &= !button(ui, &program.text("Later", &[]));
-        // the release had no text, or an older version of the program found it without loading that
-        if settings.notes.is_empty() && button(ui, &program.text("What is new?", &[])) {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{}/releases", program.repo)));
-        }
+    let mut stay = !enter(ui);
+    ui.horizontal_wrapped(|ui| {
+        stay &= !main_button(ui, &program.text("Close", &[]));
+        ui.hyperlink_to(program.text("All versions on GitHub", &[]), format!("{}/releases", program.repo));
     });
     stay
+}
+
+/// The text of releases, with the mouse or the page keys to its end.
+fn notes_box(ui: &mut egui::Ui, notes: &str, height: f32) {
+    egui::Frame::new().fill(egui_look::pal(ui).back).corner_radius(6).inner_margin(step::M).show(ui, |ui| {
+        let area = egui::ScrollArea::vertical().id_salt("news").max_height(height).auto_shrink([false, true]);
+        area.show(ui, |ui| {
+            let pages = ui.input(|input| {
+                input.num_presses(egui::Key::PageUp) as f32 - input.num_presses(egui::Key::PageDown) as f32
+            });
+            if pages != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, pages * height * 0.9));
+            }
+            show_notes(ui, notes);
+        });
+    });
 }
 
 /// How far the download is. After it there is no way back until the new version runs.
@@ -542,6 +589,44 @@ mod tests {
     }
 
     #[test]
+    fn what_is_new_in_all_versions() {
+        let notes: String = (0..60).rev().map(|minor| format!("## Neu in 1.{minor}.0\n- **A:** b\n")).collect();
+        for (density, size) in [(Density::Compact, [700.0, 600.0]), (Density::Large, [1400.0, 900.0])] {
+            let news = Window::News(Ok(notes.clone()));
+            let mut rig = rig(|updater| updater.window = Some(news), Settings::default());
+            egui_look::set_up(&rig.ctx, density);
+            rig.set_size(size.into());
+            rig.run_steps(3);
+            // large, and the row below it is in sight without scrolling
+            assert!(rig.get_by_label("Neu in 1.59.0").rect().top() < 200.0);
+            let below = rig.get_by_label("Alle Versionen auf GitHub").rect().bottom();
+            assert!(below > size[1] * 0.8 && below < size[1] - 40.0, "{density:?}: {below}");
+            for _ in 0..40 {
+                rig.key_press(egui::Key::PageDown);
+                rig.run_steps(20);
+            }
+            let last = rig.get_by_label("Neu in 1.0.0").rect().bottom();
+            assert!(last < below, "{density:?}: {last}");
+            click(&mut rig, "Schließen");
+            assert!(!is_open(&rig));
+        }
+    }
+
+    /// Without the internet the way to GitHub stays.
+    #[test]
+    fn news_that_did_not_load() {
+        let news = Window::News(Err("kaputt".into()));
+        let mut rig = rig(|updater| updater.window = Some(news), Settings::default());
+        rig.get_by_label("kaputt");
+        rig.get_by_label("Alle Versionen auf GitHub").click();
+        rig.run_steps(1);
+        let opened = rig.output().platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::OpenUrl(open) if open.url == "https://github.com/DcBexter/my-tool/releases")
+        });
+        assert!(opened);
+    }
+
+    #[test]
     fn what_is_new_stands_out_in_bold() {
         let mut rig = Harness::builder()
             .with_context_setup(|ctx| egui_look::set_up(ctx, Default::default()))
@@ -604,14 +689,14 @@ mod tests {
         }
     }
 
-    /// WCAG 2.4.7: four links, the licence text, the checkbox and three buttons.
+    /// WCAG 2.4.7: four links, the licence text, the checkbox and four buttons.
     #[test]
     fn the_keyboard_brings_everything_into_sight() {
         let mut rig = rig(Updater::open_about, Settings::default());
         egui_look::set_up(&rig.ctx, Density::Normal);
         rig.set_size([720.0, 460.0].into());
         rig.run_steps(3);
-        for step in 1..=9 {
+        for step in 1..=10 {
             rig.key_press(egui::Key::Tab);
             rig.run_steps(40);
             let reached = rig.ctx.memory(|memory| memory.focused()).and_then(|id| rig.ctx.read_response(id)).unwrap();
