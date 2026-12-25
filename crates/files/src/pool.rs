@@ -1,5 +1,6 @@
 //! Work that finds more work, spread over threads. Used to read folders and to remove them.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ const BATCH: usize = 16;
 
 struct Queue<D> {
     /// Items no thread holds yet.
-    items: Vec<D>,
+    items: VecDeque<D>,
     /// How many threads hold items.
     busy: usize,
     waiting: usize,
@@ -57,8 +58,9 @@ impl<D> Shared<D> {
             if !queue.items.is_empty() {
                 // Whoever still waits should find some too: near the end of a tree there are few, but each may be large.
                 let fair = (queue.items.len() / (queue.waiting + 1)).clamp(1, BATCH);
-                let from = queue.items.len() - fair;
-                local.extend(queue.items.drain(from..));
+                // The oldest first: they are nearer to the root, and a long chain of folders below one of them would
+                // otherwise be begun last, when nothing is left to do beside it.
+                local.extend(queue.items.drain(..fair).rev());
                 queue.busy += 1;
                 return true;
             }
@@ -146,7 +148,7 @@ pub(crate) fn spread<S: Send, D: Send>(
         here = Some(state);
     }
     let shared = Shared {
-        queue: Mutex::new(Queue { items, busy: 0, waiting: 0, over: false }),
+        queue: Mutex::new(Queue { items: items.into(), busy: 0, waiting: 0, over: false }),
         ready: Condvar::new(),
         waiting: AtomicUsize::new(0),
     };

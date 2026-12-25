@@ -573,6 +573,15 @@ fn entry(rest: &[u64], class: FILE_INFORMATION_CLASS) -> Option<(FILE_FULL_DIR_I
 
 /// The name as an `OsStr`. Valid UTF-16 goes through `text`, which keeps its memory. Any other name is kept exactly.
 fn name_of<'a>(name: &[u16], text: &'a mut String, exact: &'a mut OsString) -> &'a OsStr {
+    // Nearly all names are plain ASCII. Letter by letter they take as long as everything else here, which counts in a
+    // folder with hundred thousands of entries: only one thread can list it.
+    if name.iter().fold(0, |all, unit| all | unit) < 128 {
+        let mut ascii = std::mem::take(text).into_bytes();
+        ascii.clear();
+        ascii.extend(name.iter().map(|&unit| unit as u8));
+        *text = String::from_utf8(ascii).unwrap_or_default();
+        return OsStr::new(text.as_str());
+    }
     text.clear();
     if char::decode_utf16(name.iter().copied()).all(|c| c.map(|c| text.push(c)).is_ok()) {
         return OsStr::new(text.as_str());
