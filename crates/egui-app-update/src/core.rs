@@ -841,10 +841,15 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let (exe, other) = (folder.path().join("my-tool.exe"), folder.path().join("other"));
         std::fs::write(&other, "keep").unwrap();
-        // Windows allows a symbolic link only to administrators
-        std::fs::hard_link(&other, exe.with_file_name(LOCK)).unwrap();
+        let link = exe.with_file_name(LOCK);
+        const NOT_ALLOWED: i32 = 1314;
+        match std::os::windows::fs::symlink_file(&other, &link) {
+            // only administrators may, such as the runners on GitHub; a hard link would not show the mistake
+            Err(error) if error.raw_os_error() == Some(NOT_ALLOWED) => return eprintln!("skipped: {error}"),
+            made => made.unwrap(),
+        }
         drop(alone(&exe).unwrap());
-        assert!(!exe.with_file_name(LOCK).exists());
+        assert!(std::fs::symlink_metadata(&link).is_err());
         assert_eq!(std::fs::read(&other).unwrap(), b"keep");
     }
 
