@@ -96,8 +96,8 @@ Dafür ruft `rust-pakete.yml` diese Dateien auf, wenn es sie gibt:
 | `packaging/pakete.sh Windows` oder `Linux` | nach dem Bauen | weitere Dateien für das Release nach `dist` legen |
 | `packaging/pruefen.ps1 installiert <Ordner>` und `entfernt <Ordner>` | nach dem Installieren und nach dem Entfernen des Setups | Plugins, Dateitypen, PATH |
 | `packaging/pruefen.sh installiert` und `entfernt` | dasselbe unter Linux, als root im Container. Mit `terminal` für beide Pakete (`$TEIL` ist `gross`, `klein` oder `wechsel`) und als `gewechselt`, nachdem das große das kleine abgelöst hat | zweites Programm im Paket |
-| `packaging/entfernen.sh entfernen` | im Linux-Paket, als root, bevor das Programm verschwindet. Nicht beim Aktualisieren und nicht, wenn das große Paket das kleine ablöst. Umgekehrt entfernt `apt` das große wie jedes andere, dann läuft es. | Zeitpläne herausnehmen |
-| `packaging/entfernen.sh vollstaendig` | nur Debian und Ubuntu, bei `apt purge`, danach | Daten in `/var/lib`. Unter RPM gibt es das nicht, dort bleiben sie. |
+| `packaging/entfernen.sh entfernen` | im Linux-Paket, als root, bevor das Programm verschwindet. Nicht beim Aktualisieren und nicht, wenn das große Paket das kleine ablöst (`dpkg -i`, `rpm -U`, `dnf`, `zypper`). `apt` entfernt beim Wechsel das andere zuerst, dann läuft es | Zeitpläne herausnehmen |
+| `packaging/entfernen.sh vollstaendig` | nur Debian und Ubuntu, bei `apt purge`, danach | Daten in `/var/lib`. Unter RPM gibt es das nicht, dort bleiben sie |
 
 Eigene Schriften und Symbole: Ihre Lizenz liegt als `packaging/<Name>-LICENSE.txt` im Programm und kommt von selbst in `LIZENZEN.txt`.
 

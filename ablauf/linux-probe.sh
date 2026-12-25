@@ -142,7 +142,7 @@ wechsel)
   if [ $ext = deb ]; then
     dpkg -i "$gross"
     gewechselt "$PROGRAMM" "$TERMINAL"
-    # apt entfernt das große dafür wie jedes andere und fragt vorher
+    # apt entfernt das andere dafür zuerst wie jedes Paket, entfernen.sh läuft also. Beim großen fragt es vorher.
     $install "$klein" >/dev/null
     nur "$TERMINAL" "$PROGRAMM"
     $remove "$TERMINAL"
@@ -159,6 +159,6 @@ wechsel)
   nur "$TERMINAL" "$PROGRAMM"
   own installiert
   $install "$gross" >/dev/null
-  gewechselt "$PROGRAMM" "$TERMINAL"
+  if [ $ext = deb ]; then nur "$PROGRAMM" "$TERMINAL"; else gewechselt "$PROGRAMM" "$TERMINAL"; fi
   ;;
 esac
