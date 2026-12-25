@@ -98,23 +98,35 @@ fn info_of(found: &libc::statx) -> Info {
     Info {
         folder,
         link: kind == libc::S_IFLNK,
+        special: !matches!(kind, libc::S_IFDIR | libc::S_IFREG | libc::S_IFLNK),
         cloud: false,
         remote: false,
         readonly: found.stx_mode & 0o222 == 0,
         bytes: found.stx_size,
         on_disk: found.stx_blocks * 512,
         modified: found.stx_mtime.tv_sec.max(0),
+        touched: found.stx_mtime.tv_sec.max(found.stx_ctime.tv_sec),
         file: (!folder && found.stx_nlink > 1).then(|| file_id(found)),
         names: found.stx_nlink.into(),
+        ..Info::default()
     }
 }
 
 /// The same for a child. Another drive mounted there stands for another place, as a link does.
 fn child_info(dir: RawFd, name: &CStr) -> io::Result<Info> {
     let found = ask(dir, name)?;
-    let mounted = found.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0;
+    let mounted = is_mount(&found);
     let info = info_of(&found);
-    Ok(Info { link: info.link || mounted, ..info })
+    Ok(Info { link: info.link || mounted, mounted, ..info })
+}
+
+fn is_mount(found: &libc::statx) -> bool {
+    found.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0
+}
+
+/// Whether the folder is the root of a drive, wherever that is mounted.
+pub(crate) fn is_root(handle: &Handle) -> io::Result<bool> {
+    ask(handle.as_raw_fd(), c"").map(|found| is_mount(&found))
 }
 
 pub(crate) fn info(handle: &Handle) -> io::Result<Info> {

@@ -55,7 +55,7 @@ fn is_log(e: &Entry) -> bool {
     e.name.to_string_lossy().ends_with(".log")
 }
 
-/// Removes for good whatever `which` takes. The scratch folders on a share or below the profile are allowed here.
+/// Removes for good whatever `which` takes.
 fn clean(dir: &Path, which: &(dyn Fn(&Entry) -> bool + Sync)) -> Gone {
     remove(&open(dir), which, Way::ForGood, &GO)
 }
@@ -84,6 +84,73 @@ fn unlink(link: &Path) {
     let _ = fs::remove_file(link);
 }
 
+/// A file from an archive has an old time and is new all the same.
+#[test]
+fn unpacked_files_are_new() {
+    let dir = scratch();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(1000 * 24 * 60 * 60);
+    fs::File::options().write(true).open(dir.join("a.log")).unwrap().set_modified(old).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let day = now - 24 * 60 * 60;
+    let gone = clean(&dir, &|e| {
+        assert!(e.name != "a.log" || e.modified < day);
+        e.touched() < day
+    });
+    assert_eq!((gone.files, gone.folders, gone.skipped.len()), (0, 0, 0));
+    assert_eq!(Info::default().touched, i64::MAX, "an unknown time is not an old one");
+}
+
+/// Sockets and pipes are told apart, not counted and not removed.
+#[test]
+fn special_files_stay() {
+    let dir = scratch();
+    let sum = measure(&dir, &GO);
+    #[cfg(unix)]
+    let _socket = std::os::unix::net::UnixListener::bind(dir.join("socket")).unwrap();
+    #[cfg(windows)]
+    let _socket = windows_socket(&dir.join("socket"));
+    assert_eq!(Sum { newest: sum.newest, ..measure(&dir, &GO) }, sum);
+    let gone = clean(&dir, &|e| {
+        assert_eq!(e.special(), e.name == "socket");
+        true
+    });
+    assert_eq!((gone.files, gone.folders), (3, 2));
+    assert_eq!(gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>(), [Why::Special]);
+    assert!(fs::symlink_metadata(dir.join("socket")).is_ok());
+}
+
+/// Listens on a socket in the file system, as `std` does on Linux.
+#[cfg(windows)]
+fn windows_socket(path: &Path) -> std::os::windows::io::OwnedSocket {
+    use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket};
+    use windows_sys::Win32::Networking::WinSock::{AF_UNIX, SOCK_STREAM, SOCKADDR_UN, bind, socket};
+    // This starts the network of Windows for the program.
+    drop(std::net::UdpSocket::bind("127.0.0.1:0"));
+    let mut address = SOCKADDR_UN { sun_family: AF_UNIX, sun_path: [0; 108] };
+    let text = path.to_str().unwrap();
+    assert!(text.len() < 108);
+    address.sun_path.iter_mut().zip(text.bytes()).for_each(|(to, from)| *to = from as _);
+    // SAFETY: the address lives through the call, its size is passed, and the socket is new and owned by nobody else
+    unsafe {
+        let socket = OwnedSocket::from_raw_socket(socket(AF_UNIX.into(), SOCK_STREAM, 0) as u64);
+        let done = bind(socket.as_raw_socket() as usize, (&raw const address).cast(), size_of_val(&address) as i32);
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        socket
+    }
+}
+
+/// Every file is asked about for the last time exactly once, so that a caller can count along.
+#[test]
+fn the_last_question_is_marked() {
+    let dir = scratch();
+    let last = AtomicUsize::new(0);
+    let gone = clean(&dir, &|e| {
+        last.fetch_add(usize::from(e.last()), Relaxed);
+        true
+    });
+    assert_eq!((last.into_inner(), gone.files, gone.folders), (5, 3, 2));
+}
+
 /// Counting, removing by name, read-only files, folders, and the place itself, on every kind of drive there is.
 #[test]
 fn every_kind_of_drive() {
@@ -102,19 +169,22 @@ fn every_kind_of_drive() {
 
         let kept = dir.join("sub").join("keep.txt");
         read_only(&kept, true);
-        let gone = clean(&dir, &|_| true);
-        assert_eq!((gone.files, gone.folders), (0, 0), "{base:?}");
-        let real = Place::open_if(&dir, &|_| true).unwrap().real().join("sub").join("keep.txt");
-        assert_eq!(gone.skipped, [Skip { path: real, why: Why::ReadOnly }]);
-        read_only(&kept, false);
+        read_only(&dir.join("sub"), cfg!(windows));
+        let said = AtomicBool::new(false);
+        let gone = clean(&dir, &|e| {
+            said.fetch_or(e.readonly() && !e.is_folder, Relaxed);
+            true
+        });
+        assert!(said.into_inner(), "{base:?}");
+        assert_eq!((gone.files, gone.folders, gone.skipped.len()), (1, 1, 0), "{base:?}: {:?}", gone.skipped);
 
         // More than one part of files, and names of every length.
         for n in 0..300 {
             fs::write(dir.join(format!("{n}-{}", "x".repeat(n % 200))), [0; 10]).unwrap();
         }
-        assert_eq!(measure(&dir, &GO).bytes, 3001);
+        assert_eq!(measure(&dir, &GO).bytes, 3000);
         let gone = clean(&dir, &|_| true);
-        assert_eq!((gone.files, gone.folders, gone.bytes), (301, 1, 3001), "{base:?}: {:?}", gone.skipped);
+        assert_eq!((gone.files, gone.folders, gone.bytes), (300, 0, 3000), "{base:?}: {:?}", gone.skipped);
         open(&dir).remove_empty().unwrap();
         assert!(!dir.exists(), "{base:?}");
     }
@@ -161,7 +231,7 @@ fn flat_leaves_subfolders_alone() {
 #[test]
 fn parent_references_are_refused() {
     let dir = scratch();
-    assert!(Place::open(&dir.join("sub/empty/..")).is_err());
+    assert!(Place::open_if(&dir.join("sub/empty/.."), &|_| true).is_err());
 }
 
 #[test]
@@ -171,25 +241,6 @@ fn drives_are_never_a_place() {
     let dir = scratch();
     assert!(Place::open_if(&dir, &|_| false).is_err());
     assert!(Place::open_if(&dir.join("a.log"), &|_| true).is_err(), "a file is no place");
-}
-
-/// Regression for finding P2: system and user folders are refused, also in other spelling and below.
-#[cfg(windows)]
-#[test]
-fn protected_folders_refused_in_any_spelling() {
-    let var = |name| std::env::var(name).unwrap();
-    let windows = PathBuf::from(var("WINDIR"));
-    for folder in [var("USERPROFILE").to_uppercase().into(), windows.join("System32"), windows.join("Temp")] {
-        assert_eq!(Place::open(&folder).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied), "{folder:?}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn protected_folders_refused_below_system_trees() {
-    for path in ["/usr/lib", "/etc", "/", "/home", "/var"] {
-        assert!(Place::open(Path::new(path)).is_err(), "{path} must be refused");
-    }
 }
 
 /// Takes the right to list a folder from everybody, and gives it back.
@@ -382,11 +433,14 @@ fn links_are_not_followed() {
     assert!(point_at(&link, &outside));
     assert_eq!(measure(&dir, &GO), Sum { newest: measure(&dir, &GO).newest, ..measure(&outside, &GO) });
     assert_eq!(measure(&link, &GO), Sum { denied: 1, ..Sum::default() }, "a link is not a folder to measure");
-    assert!(Place::open(&link).is_err());
-    assert!(Place::open(&link.join("")).is_err(), "nor with a separator at the end");
-    let gone = clean(&dir, &|_| true);
-    assert_eq!(gone.skipped.iter().map(|s| s.why).collect::<Vec<_>>(), [Why::Link]);
-    assert_eq!(measure(&outside, &GO).files, 3);
+    assert!(Place::open_if(&link, &|_| true).is_err());
+    assert!(Place::open_if(&link.join(""), &|_| true).is_err(), "nor with a separator at the end");
+    let gone = clean(&dir, &|e| !e.is_link);
+    assert_eq!(
+        (gone.files, gone.links, gone.folders, gone.skipped.len()),
+        (3, 0, 1, 0),
+        "a link stays unless accepted"
+    );
 
     // Swapped in after the listing: opened from the parent it shows nothing of the target.
     let sub = open_plain(&dir.join("sub")).unwrap();
@@ -399,7 +453,13 @@ fn links_are_not_followed() {
         .unwrap();
     }
     assert_eq!(seen, 0);
-    unlink(&link);
+    drop(sub);
+
+    // Accepted, the link goes itself, and so its folder can go too. The target stays.
+    let gone = clean(&dir, &|_| true);
+    assert_eq!((gone.files, gone.links, gone.folders, gone.skipped.len()), (0, 1, 1, 0), "{:?}", gone.skipped);
+    assert!(!dir.join("sub").exists());
+    assert_eq!(measure(&outside, &GO).files, 3);
 }
 
 /// A link in the middle of the path is resolved, and `real` says where it led to. The same folder opened directly
@@ -409,8 +469,8 @@ fn real_names_the_place_behind_a_link() {
     let dir = scratch();
     let link = dir.join("link");
     assert!(point_at(&link, &dir.join("sub")));
-    let through = Place::open(&link.join("empty")).unwrap();
-    let direct = Place::open(&dir.join("sub").join("empty")).unwrap();
+    let through = open(&link.join("empty"));
+    let direct = open(&dir.join("sub").join("empty"));
     assert_eq!(through.real(), direct.real());
     assert!(through.real().ends_with("sub/empty"), "{:?}", through.real());
     assert!(!through.real().to_string_lossy().starts_with(r"\\?\"));

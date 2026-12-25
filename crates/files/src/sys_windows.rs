@@ -23,22 +23,29 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileInternalInformation, FileStandardInformation, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION, RtlNtStatusToDosError, STATUS_NO_MORE_FILES,
-    STATUS_NO_SUCH_FILE, STATUS_SUCCESS, UNICODE_STRING,
+    ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION, RtlNtStatusToDosError, STATUS_INVALID_PARAMETER,
+    STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_SUCCESS, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-    FileDispositionInfoEx, FileRemoteProtocolInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    DELETE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileRemoteProtocolInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    MAXIMUM_REPARSE_DATA_BUFFER_SIZE, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_WOF};
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
+use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
+use windows_sys::Win32::System::SystemServices::{
+    IO_REPARSE_TAG_APPEXECLINK, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_DEDUP,
+    IO_REPARSE_TAG_FILE_PLACEHOLDER, IO_REPARSE_TAG_HSM, IO_REPARSE_TAG_HSM2, IO_REPARSE_TAG_MOUNT_POINT,
+    IO_REPARSE_TAG_ONEDRIVE, IO_REPARSE_TAG_PROJFS, IO_REPARSE_TAG_SIS, IO_REPARSE_TAG_STORAGE_SYNC,
+    IO_REPARSE_TAG_WCI, IO_REPARSE_TAG_WOF,
+};
 
 use crate::Info;
 
@@ -133,7 +140,7 @@ fn open_wide(parent: &Handle, text: &[u16], access: u32, options: u32) -> io::Re
     };
     let (mut handle, mut io) = (null_mut(), IO_STATUS_BLOCK::default());
     // SAFETY: everything pointed to lives until the call returns
-    let status = unsafe {
+    let mut open = || unsafe {
         NtCreateFile(
             &mut handle,
             access,
@@ -148,6 +155,15 @@ fn open_wide(parent: &Handle, text: &[u16], access: u32, options: u32) -> io::Re
             0,
         )
     };
+    let mut status = open();
+    // Under load Windows sometimes gives this answer to a call that is fine: measured about once in 100,000 opens on
+    // a system drive, never twice in a row. Taken as final, a whole folder would be missing.
+    for _ in 0..5 {
+        if status != STATUS_INVALID_PARAMETER {
+            break;
+        }
+        status = open();
+    }
     if status < 0 {
         return Err(status_error(status));
     }
@@ -180,7 +196,8 @@ pub(crate) fn info(handle: &Handle) -> io::Result<Info> {
         query(handle, FileAttributeTagInformation, &mut tag)?;
     }
     let mut info = facts(basic.FileAttributes, tag.ReparseTag, standard.EndOfFile, standard.AllocationSize);
-    info.modified = unix_seconds(basic.LastWriteTime);
+    times(&mut info, [basic.LastWriteTime, basic.CreationTime, basic.ChangeTime]);
+    info.mounted = tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT && is_mount(handle);
     info.names = standard.NumberOfLinks.into();
     if info.names > 1 && !info.folder {
         let mut id = FILE_INTERNAL_INFORMATION::default();
@@ -197,13 +214,35 @@ fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
     // Bit 29 of the tag: stands for another place (symbolic link, junction). Without a tag nobody knows.
     let link = reparse && (tag == 0 || tag & 0x2000_0000 != 0);
     let remote = has(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE);
-    // Kinds that are plain files or sockets of this computer. All others belong to a program that keeps the content:
-    // the clouds have 16 tags, and older storage programs have their own.
-    let plain = matches!(tag, IO_REPARSE_TAG_WOF | IO_REPARSE_TAG_DEDUP | IO_REPARSE_TAG_AF_UNIX);
+    // Kinds that are plain files of this computer. The last one starts an app from the store.
+    let plain = matches!(
+        tag,
+        IO_REPARSE_TAG_WOF
+            | IO_REPARSE_TAG_DEDUP
+            | IO_REPARSE_TAG_SIS
+            | IO_REPARSE_TAG_WCI
+            | IO_REPARSE_TAG_APPEXECLINK
+    );
+    // Kinds of programs that keep the content elsewhere: clouds have 16 tags, storage programs their own.
+    // Numbers without the highest bit are not from Microsoft, and nearly all of them belong to storage programs.
+    let kept = tag & 0x8000_0000 == 0
+        || tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
+        || matches!(
+            tag,
+            IO_REPARSE_TAG_ONEDRIVE
+                | IO_REPARSE_TAG_HSM
+                | IO_REPARSE_TAG_HSM2
+                | IO_REPARSE_TAG_STORAGE_SYNC
+                | IO_REPARSE_TAG_FILE_PLACEHOLDER
+                | IO_REPARSE_TAG_PROJFS
+        );
+    let cloud = !link && (remote || (reparse && kept));
     Info {
         folder: has(FILE_ATTRIBUTE_DIRECTORY),
         link,
-        cloud: !link && (remote || (reparse && !plain)),
+        // Sockets, and what nobody here knows.
+        special: reparse && !link && !cloud && !plain,
+        cloud,
         remote,
         readonly: has(FILE_ATTRIBUTE_READONLY),
         bytes: bytes.max(0) as u64,
@@ -212,13 +251,48 @@ fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
     }
 }
 
-/// From the time of Windows (100 ns since 1601) to seconds since 1970, never below zero.
-fn unix_seconds(filetime: i64) -> i64 {
-    (filetime / 10_000_000 - 11_644_473_600).max(0)
+/// Fills in when the content was written, and the latest time there is. Zero stands for a time the file system does
+/// not know: FAT has no change time, for example.
+fn times(info: &mut Info, all: [i64; 3]) {
+    // From 100 ns since 1601 to seconds since 1970.
+    let seconds = |time: i64| time / 10_000_000 - 11_644_473_600;
+    info.modified = seconds(all[0]).max(0);
+    info.touched = all.into_iter().filter(|&time| time > 0).max().map_or(i64::MAX, seconds);
+}
+
+/// Whether a junction stands for a whole drive (`mountvol`) and not for a folder. Unknown counts as yes.
+fn is_mount(junction: &Handle) -> bool {
+    let mut buf = [0u16; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize / 2];
+    let mut len = 0;
+    // SAFETY: the buffer is writable for the length passed and the handle is open
+    let ok = unsafe {
+        DeviceIoControl(
+            junction.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut len,
+            null_mut(),
+        )
+    };
+    // Tag and length take 8 bytes, where the two names lie another 8, beginning with the target.
+    let from = 8 + usize::from(buf[4]) / 2;
+    ok == 0 || buf.get(from..from + 11).is_none_or(|target| target.iter().copied().eq(r"\??\Volume{".encode_utf16()))
 }
 
 /// The path of an open file or folder as Windows resolves it, without the `\\?\` prefix.
 pub(crate) fn real_path(handle: &Handle) -> io::Result<PathBuf> {
+    final_path(handle, VOLUME_NAME_DOS).map(|path| PathBuf::from(plain(&path)))
+}
+
+/// Whether the folder is the root of a drive, wherever that is mounted.
+pub(crate) fn is_root(handle: &Handle) -> io::Result<bool> {
+    final_path(handle, VOLUME_NAME_NONE).map(|path| path == [0x5c])
+}
+
+fn final_path(handle: &Handle, volume_name: u32) -> io::Result<Vec<u16>> {
     let mut buf = vec![0u16; 512];
     loop {
         // SAFETY: the buffer is writable for the length passed and the handle is open
@@ -227,13 +301,16 @@ pub(crate) fn real_path(handle: &Handle) -> io::Result<PathBuf> {
                 handle.as_raw_handle(),
                 buf.as_mut_ptr(),
                 buf.len() as u32,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                FILE_NAME_NORMALIZED | volume_name,
             )
         } as usize;
         match len {
             0 => return Err(io::Error::last_os_error()),
             // The length, without the closing NUL.
-            fits if fits < buf.len() => return Ok(PathBuf::from(plain(&buf[..fits]))),
+            fits if fits < buf.len() => {
+                buf.truncate(fits);
+                return Ok(buf);
+            }
             // The size needed, with it.
             needed => buf.resize(needed + 1, 0),
         }
@@ -328,7 +405,7 @@ fn batches(
             };
             if !is_dot(name) {
                 let mut info = facts(entry.FileAttributes, entry.EaSize, entry.EndOfFile, entry.AllocationSize);
-                info.modified = unix_seconds(entry.LastWriteTime);
+                times(&mut info, [entry.LastWriteTime, entry.CreationTime, entry.ChangeTime]);
                 let shown = name_of(name, &mut text, &mut exact);
                 if !info.folder && !info.link {
                     // Of compressed and sparse files the listing does not say what they really take up.
@@ -416,7 +493,7 @@ pub(crate) fn path_of(_: &Handle, _: &OsStr, file: File) -> io::Result<PathBuf> 
 }
 
 pub(crate) fn delete_file(_: &Handle, _: &OsStr, file: File) -> io::Result<()> {
-    delete(&file, 0).map_err(|e| match e.raw_os_error() {
+    delete(&file).map_err(|e| match e.raw_os_error() {
         // The right to remove it was checked when it was opened. What is left is a program that runs from it.
         Some(code) if code as u32 == ERROR_ACCESS_DENIED => {
             io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32)
@@ -425,7 +502,7 @@ pub(crate) fn delete_file(_: &Handle, _: &OsStr, file: File) -> io::Result<()> {
     })
 }
 
-/// Removes a folder that is empty. On a folder, read-only only means that it has an icon or a name of its own.
+/// Removes a folder that is empty.
 pub(crate) fn delete_folder(_: &Handle, _: &OsStr, folder: Handle) -> io::Result<()> {
     delete_place(folder)
 }
@@ -434,20 +511,40 @@ pub(crate) fn delete_folder(_: &Handle, _: &OsStr, folder: Handle) -> io::Result
 pub(crate) fn delete_place(place: Handle) -> io::Result<()> {
     let folder = open_wide(&place, &[], DELETE | SYNCHRONIZE, FILE_DIRECTORY_FILE)?;
     drop(place);
-    delete(&folder, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE)
+    delete(&folder)
 }
 
-/// Removes what the handle is open on. It is gone when the handle is closed.
-fn delete(handle: &Handle, more: u32) -> io::Result<()> {
+/// Removes what the handle is open on, also when it is read-only. It is gone when the handle is closed.
+fn delete(handle: &Handle) -> io::Result<()> {
     // The name goes at once, even while a virus scanner still has the file open. Only then can its folder go too.
-    let flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | more;
+    let flags = FILE_DISPOSITION_FLAG_DELETE
+        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+        | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
     match set(handle, FileDispositionInfoEx, &FILE_DISPOSITION_INFO_EX { Flags: flags }) {
         Err(e) if !matches!(e.raw_os_error().map(|c| c as u32), Some(ERROR_ACCESS_DENIED | ERROR_DIR_NOT_EMPTY)) => {
-            // FAT, exFAT and most shares only know the old way.
-            set(handle, FileDispositionInfo, &FILE_DISPOSITION_INFO { DeleteFile: true })
+            // FAT, exFAT and most shares only know the old way, which refuses what is read-only.
+            let old = || set(handle, FileDispositionInfo, &FILE_DISPOSITION_INFO { DeleteFile: true });
+            old().or_else(|e| match writable(handle)? {
+                true => old(),
+                false => Err(e),
+            })
         }
         done => done,
     }
+}
+
+/// Takes the read-only attribute away. False when there is none.
+fn writable(handle: &Handle) -> io::Result<bool> {
+    let mut basic = FILE_BASIC_INFORMATION::default();
+    query(handle, FileBasicInformation, &mut basic)?;
+    if basic.FileAttributes & FILE_ATTRIBUTE_READONLY == 0 {
+        return Ok(false);
+    }
+    // Times of zero stay as they are.
+    let attributes = basic.FileAttributes & !FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL;
+    let basic = FILE_BASIC_INFO { FileAttributes: attributes, ..Default::default() };
+    set(&open_wide(handle, &[], FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, 0)?, FileBasicInfo, &basic)?;
+    Ok(true)
 }
 
 fn set<T>(handle: &Handle, class: FILE_INFO_BY_HANDLE_CLASS, value: &T) -> io::Result<()> {

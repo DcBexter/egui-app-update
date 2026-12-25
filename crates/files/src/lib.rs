@@ -23,14 +23,19 @@ pub mod tree;
 pub use drives::{Drive, Kind, drives};
 pub use remove::{Gone, Place, Skip, Way, Why, remove};
 
-/// Totals of a folder. `denied` counts entries that could not be read.
+/// Totals of a folder.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Sum {
     pub files: u64,
     pub folders: u64,
+    /// How long the files are.
     pub bytes: u64,
+    /// What they take up on the drive: less than `bytes` for compressed files and for those in a cloud, otherwise a
+    /// little more.
     pub on_disk: u64,
+    /// When something was last worked on (`Entry::modified`), in seconds since 1970. Zero when nothing says so.
     pub newest: i64,
+    /// Entries that could not be read. The folder itself counts too, also when it does not exist.
     pub denied: u32,
 }
 
@@ -44,12 +49,12 @@ impl Sum {
         self.denied += other.denied;
     }
 
-    /// Links are not counted: their target is counted where it lives.
+    /// Links are not counted: their target is counted where it lives. Sockets and the like hold nothing.
     fn count(&mut self, entry: &Entry, seen: &HardLinks) {
         if entry.denied {
             self.denied += 1;
         }
-        if entry.is_link || entry.lost {
+        if entry.is_link || entry.special() || entry.lost {
             return;
         }
         if entry.is_folder {
@@ -88,15 +93,18 @@ pub struct Entry<'a> {
     /// A cloud or another storage program keeps it (OneDrive and the like). Reading it may download it, and
     /// removing it removes it from the cloud and from every other device. `remove` leaves it alone.
     pub is_cloud: bool,
+    /// How long the file is, and what it takes up on the drive.
     pub bytes: u64,
     pub on_disk: u64,
+    /// When the content was last written, in seconds since 1970: for "when was this worked on". Unpacked and copied
+    /// files bring the time of their original along, so whether something is new is what `touched` says.
     pub modified: i64,
     /// The attributes of this entry could not be read, or it could not be listed.
     pub denied: bool,
     /// Nothing about this entry is known, or it was reported before and could not be opened.
     pub(crate) lost: bool,
-    /// Volume and number of a file that has, or on Windows may have, more than one name.
-    pub(crate) file: Option<(u64, u64)>,
+    pub(crate) last: bool,
+    pub(crate) info: Info,
     /// Numbers of this folder and of the one it is in, for `tree`. A folder's number is larger than its parent's.
     pub(crate) id: u32,
     pub(crate) within: u32,
@@ -115,10 +123,34 @@ impl<'a> Entry<'a> {
             modified: info.modified,
             denied: false,
             lost: false,
-            file: info.file,
+            last: false,
+            info: *info,
             id: 0,
             within: 0,
         }
+    }
+
+    /// The latest time known of this entry, in seconds since 1970: written, created, moved or given other rights. For
+    /// rules like "older than a day". When no time is known this is `i64::MAX`, so the entry counts as new.
+    pub fn touched(&self) -> i64 {
+        self.info.touched
+    }
+
+    /// The file is protected against writing. `remove` takes it all the same when it is accepted.
+    pub fn readonly(&self) -> bool {
+        self.info.readonly
+    }
+
+    /// Neither file, folder nor link: a socket, a pipe, a device, or a kind only another program knows. It is not
+    /// counted, not entered, and never removed.
+    pub fn special(&self) -> bool {
+        self.info.special
+    }
+
+    /// `remove` does not ask about this entry again: when it is accepted now, it goes next. About files and links it
+    /// asks twice, the first time while it lists the folder.
+    pub fn last(&self) -> bool {
+        self.last
     }
 
     fn lost(folder: &'a Path, name: &'a OsStr, within: u32) -> Entry<'a> {
@@ -142,7 +174,7 @@ impl Default for HardLinks {
 impl HardLinks {
     /// True unless another name of the same file was asked about before.
     pub fn first(&self, entry: &Entry) -> bool {
-        entry.file.is_none_or(|file| lock(&self.seen[file.1 as usize % self.seen.len()]).insert(file))
+        entry.info.file.is_none_or(|file| lock(&self.seen[file.1 as usize % self.seen.len()]).insert(file))
     }
 }
 
@@ -160,10 +192,14 @@ pub fn walk(folder: &Path, each: &(dyn Fn(&Entry) -> Go + Sync)) {
 }
 
 /// What the system says about one file or folder.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Info {
     pub folder: bool,
     pub link: bool,
+    /// Another drive is mounted here. On Windows a listing does not say so: there it is only a link.
+    pub mounted: bool,
+    /// See `Entry::special`.
+    pub special: bool,
     pub cloud: bool,
     /// The content is not on this computer: listing or reading it would fetch it.
     pub remote: bool,
@@ -171,10 +207,40 @@ pub(crate) struct Info {
     pub bytes: u64,
     pub on_disk: u64,
     pub modified: i64,
-    /// See `Entry::file`.
+    /// See `Entry::touched`.
+    pub touched: i64,
+    /// Volume and number of a file that has, or on Windows may have, more than one name.
     pub file: Option<(u64, u64)>,
     /// How many names the file has. Zero when nobody said.
     pub names: u64,
+}
+
+impl Default for Info {
+    /// Nothing is known. So the time is unknown too, which must not look old.
+    fn default() -> Info {
+        Info {
+            folder: false,
+            link: false,
+            mounted: false,
+            special: false,
+            cloud: false,
+            remote: false,
+            readonly: false,
+            bytes: 0,
+            on_disk: 0,
+            modified: 0,
+            touched: i64::MAX,
+            file: None,
+            names: 0,
+        }
+    }
+}
+
+impl Info {
+    /// A folder whose content is part of this one.
+    fn enters(&self) -> bool {
+        self.folder && !self.link && !self.special
+    }
 }
 
 /// A folder waiting to be read. The root comes open, all others are opened from their parent.
@@ -267,7 +333,7 @@ fn read<S>(
             report(&Entry { lost: false, ..Entry::lost(&dir.path, name, dir.id) });
             return true;
         };
-        let enter = info.folder && !info.link;
+        let enter = info.enters();
         let id = if enter { ids.fetch_add(1, Relaxed) } else { 0 };
         let go = report(&Entry { id, within: dir.id, ..Entry::new(&dir.path, name, info) });
         if enter && !info.remote && matches!(go, Go::Into) {

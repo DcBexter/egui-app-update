@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use crate::pool::{Start, lock, spread, threads};
 use crate::{Entry, Info, open_plain, sys};
@@ -18,22 +18,19 @@ pub struct Place {
 }
 
 impl Place {
-    /// Opens `folder` for removal. A link in the middle of the path is followed once, here: ask `real` where that
-    /// led to. The last part must be a folder itself. Refused are `..`, drives, and the folders of the system and
-    /// the user.
-    pub fn open(folder: &Path) -> io::Result<Place> {
-        Place::open_if(folder, &|real| !is_protected(real))
-    }
-
-    /// As `open`, but the caller decides which folders are protected. `allowed` gets the real place. `..`, links and
-    /// drives are refused all the same.
+    /// Opens `folder` for removal. A link in the middle of the path is followed once, here. `allowed` gets the real
+    /// place, where that led to, and decides whether anything may go there: which folders belong to the system or
+    /// hold what the user made is up to the program, nothing here knows them.
+    ///
+    /// Refused whatever `allowed` says are `..`, a link as the last part, and the root of a drive, also of one that is
+    /// mounted in a folder.
     pub fn open_if(folder: &Path, allowed: &dyn Fn(&Path) -> bool) -> io::Result<Place> {
         if folder.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "parent references are not allowed"));
         }
         let handle = open_plain(folder)?;
         let real = sys::real_path(&handle)?;
-        if real.parent().is_none() || !allowed(&real) {
+        if real.parent().is_none() || sys::is_root(&handle)? || !allowed(&real) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "protected folder"));
         }
         Ok(Place { handle, real, deep: true })
@@ -45,7 +42,7 @@ impl Place {
     }
 
     /// Where the folder really is, as the system names the opened handle: no link anywhere in it, and on Windows
-    /// without the `\\?\` prefix. It differs from the path given to `open` when a link was on the way.
+    /// without the `\\?\` prefix. It differs from the path given to `open_if` when a link was on the way.
     pub fn real(&self) -> &Path {
         &self.real
     }
@@ -54,57 +51,6 @@ impl Place {
     pub fn remove_empty(self) -> io::Result<()> {
         sys::delete_place(self.handle)
     }
-}
-
-/// Folder text for comparisons: without the verbatim prefix and without case on Windows.
-fn comparable(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if !cfg!(windows) {
-        return text.trim_end_matches('/').to_string();
-    }
-    let text = match text.strip_prefix(r"\\?\UNC\") {
-        Some(share) => format!(r"\\{share}"),
-        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
-    };
-    text.replace('/', r"\").trim_end_matches('\\').to_lowercase()
-}
-
-/// The folders `Place::open` refuses, looked up once. Of `exact` only the folder itself is refused: what is in it
-/// (AppData, caches) is the point. Of `whole` everything below is refused too.
-struct Protected {
-    exact: Vec<String>,
-    whole: Vec<String>,
-}
-
-fn protected() -> &'static Protected {
-    static KNOWN: OnceLock<Protected> = OnceLock::new();
-    KNOWN.get_or_init(|| {
-        let text = |path: PathBuf| comparable(&std::fs::canonicalize(&path).unwrap_or(path));
-        let vars = |names: &[&str]| -> Vec<PathBuf> {
-            names.iter().filter_map(std::env::var_os).filter(|v| !v.is_empty()).map(PathBuf::from).collect()
-        };
-        let homes = vars(&["USERPROFILE", "HOME"]);
-        let libraries = ["Documents", "Pictures", "Music", "Videos", "Desktop", "Downloads"];
-        let mut whole = vars(&["WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]);
-        whole.extend(homes.iter().flat_map(|home| libraries.map(|library| home.join(library))));
-        let mut exact = homes;
-        exact.extend(vars(&["ProgramData"]));
-        if cfg!(unix) {
-            let system = ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc", "/dev"];
-            whole.extend(system.map(PathBuf::from));
-        }
-        Protected { exact: exact.into_iter().map(text).collect(), whole: whole.into_iter().map(text).collect() }
-    })
-}
-
-fn is_protected(folder: &Path) -> bool {
-    let here = comparable(folder);
-    let below = |root: &String| here.strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with(['\\', '/']));
-    let known = protected();
-    // Drives, and on Linux everything directly below the root.
-    folder.components().count() <= 2
-        || known.exact.contains(&here)
-        || known.whole.iter().any(|root| *root == here || below(root))
 }
 
 /// How a file leaves the disk.
@@ -118,13 +64,17 @@ pub enum Way {
 /// Why something was left alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
+    /// The drive is protected against writing. A file that only says so of itself goes.
     ReadOnly,
     Locked,
     Denied,
-    /// A link: it is never followed and never removed here.
+    /// Another drive is mounted here, or a link took the place of a folder meanwhile. Other links go when they are
+    /// accepted, and only they, never what they lead to.
     Link,
     /// Kept by a cloud: removing it here would remove it everywhere.
     Cloud,
+    /// See `Entry::special`.
+    Special,
     Failed,
     Stopped,
 }
@@ -140,6 +90,8 @@ pub struct Skip {
 pub struct Gone {
     pub files: u64,
     pub folders: u64,
+    /// Links, whatever they led to.
+    pub links: u64,
     /// Bytes of the files that are gone. A file with several names (hard links) counts once all of them are.
     pub bytes: u64,
     pub skipped: Vec<Skip>,
@@ -162,9 +114,11 @@ impl Gone {
 /// before its content is removed. When it is not accepted it stays, and the files in it are asked about all the same.
 /// The folder `place` itself stays.
 ///
-/// Read-only and locked files, links and cloud files are reported, not forced. Several threads work at once. Each
+/// Files that say they are read-only go, and of an accepted link only the link. Locked files and cloud files are
+/// reported, not forced. Linux locks nothing: there a file goes although a program has it open, so the caller has to
+/// know which programs run. Several threads work at once. Each
 /// folder is held open while it is worked on, and every file is checked once more right before it goes. `Way::Bin` is
-/// for files: folders are empty by then, so they simply go.
+/// for files: folders are empty by then and links hold nothing, so they simply go.
 pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, stop: &AtomicBool) -> Gone {
     let mut total = Gone::default();
     let root = match sys::reopen(&place.handle) {
@@ -196,6 +150,7 @@ pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, 
     for part in spread(vec![Work::Folder(Arc::new(root))], stop, threads(), start, &Gone::default, &work) {
         total.files += part.files;
         total.folders += part.folders;
+        total.links += part.links;
         total.bytes += part.bytes;
         total.skipped.extend(part.skipped);
     }
@@ -278,7 +233,7 @@ impl Job<'_> {
             Some(handle) => sys::list(handle, &sys::Volume::default(), &mut |name, info| {
                 match info {
                     None => gone.skip(&node.path, name, Why::Denied),
-                    Some(info) if info.folder && !info.link => found.extend(self.below(&node, name, info, gone)),
+                    Some(info) if info.enters() => found.extend(self.below(&node, name, info, gone)),
                     Some(info) => {
                         if (self.which)(&Entry::new(&node.path, name, info)) {
                             match keep(info) {
@@ -312,7 +267,7 @@ impl Job<'_> {
         if !self.deep {
             return None;
         }
-        let wanted = (self.which)(&Entry::new(&node.path, name, info));
+        let wanted = (self.which)(&Entry { last: true, ..Entry::new(&node.path, name, info) });
         if wanted && info.cloud {
             gone.skip(&node.path, name, Why::Cloud);
         }
@@ -362,7 +317,7 @@ impl Job<'_> {
                     continue;
                 }
             };
-            if info.folder || !(self.which)(&Entry::new(&node.path, name, &info)) {
+            if info.enters() || !(self.which)(&Entry { last: true, ..Entry::new(&node.path, name, &info) }) {
                 continue;
             }
             if let Some(why) = keep(&info) {
@@ -370,10 +325,11 @@ impl Job<'_> {
                 continue;
             }
             let done = match self.way {
-                Way::ForGood => sys::delete_file(folder, name, file),
-                Way::Bin => recycle(&node.path.join(name), folder, name, file),
+                Way::Bin if !info.link => recycle(&node.path.join(name), folder, name, file),
+                _ => sys::delete_file(folder, name, file),
             };
             match done {
+                Ok(()) if info.link => gone.links += 1,
                 Ok(()) => {
                     gone.files += 1;
                     match info.file.filter(|_| info.names > 1) {
@@ -411,12 +367,12 @@ impl Job<'_> {
 
 /// Why a file stays although the caller wants it gone.
 fn keep(info: &Info) -> Option<Why> {
-    if info.link {
+    if info.mounted {
         Some(Why::Link)
+    } else if info.special {
+        Some(Why::Special)
     } else if info.cloud {
         Some(Why::Cloud)
-    } else if info.readonly {
-        Some(Why::ReadOnly)
     } else {
         None
     }
@@ -447,7 +403,8 @@ fn why_of(e: &io::Error) -> Why {
     }
     match e.kind() {
         io::ErrorKind::ResourceBusy | io::ErrorKind::ExecutableFileBusy => Why::Locked,
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Why::Denied,
+        io::ErrorKind::PermissionDenied => Why::Denied,
+        io::ErrorKind::ReadOnlyFilesystem => Why::ReadOnly,
         _ => Why::Failed,
     }
 }

@@ -31,7 +31,7 @@ fn main() {
         for round in 0..ROUNDS {
             build(&base, folders);
             let started = Instant::now();
-            let place = files::Place::open(&base).unwrap();
+            let place = files::Place::open_if(&base, &|_| true).unwrap();
             let gone = files::remove(&place, &|_| true, files::Way::ForGood, &AtomicBool::new(false));
             place.remove_empty().unwrap();
             ours[round] = started.elapsed();
