@@ -322,7 +322,7 @@ fn set_style(style: &mut egui::Style, pal: &Pal, sizes: &Sizes) {
         (&mut widgets.noninteractive, pal.back, pal.line),
         (&mut widgets.inactive, pal.card, blocks::border(pal)),
         (&mut widgets.hovered, pal.hover, pal.accent),
-        (&mut widgets.active, pal.selected, pal.accent),
+        (&mut widgets.active, pal.selected, pal.text),
         (&mut widgets.open, pal.hover, blocks::border(pal)),
     ] {
         (widget.bg_fill, widget.weak_bg_fill, widget.expansion) = (fill, fill, 0.0);
@@ -427,6 +427,10 @@ mod tests {
                     assert!(contrast >= 3.0, "{theme:?}, {state}: {contrast:.2}");
                 }
             }
+            // in the list of a choice only the border tells what the arrow keys have reached from what is selected
+            let [reached, selected] =
+                [&widgets.active, &widgets.inactive].map(|widget| pal.selected.blend(widget.bg_stroke.color));
+            assert!(contrast(reached, selected) >= 2.5, "{theme:?}: {:.2}", contrast(reached, selected));
         }
     }
 }
