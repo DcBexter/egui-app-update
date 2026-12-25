@@ -40,6 +40,7 @@ settings::write(&file, new_text.as_bytes())?;
 ## Gut zu wissen
 
 - **Fehler beim Speichern zeigen:** Nach `Problem::Unreadable` lehnt `save` das Überschreiben ab. Wer den Fehler verschluckt, verschweigt, dass nichts gespeichert wird.
+- **Speichern, wenn sich etwas ändert, nicht in jedem Bild:** Lässt sich die Datei auf Dauer nicht ersetzen, wartet `save` bis etwa eine Sekunde, bevor es den Fehler meldet.
 - **Immer derselbe Pfad:** Dieser Schutz gilt für den Pfad, mit dem geladen wurde, relativ oder absolut. Über einen Link zur selben Datei greift er nicht.
 - **Zweites Programm:** Wer die Datei eines anderen Programms nur mitliest, nimmt nicht `load`, denn das benennt eine beschädigte Datei um.
 - **Neue Felder:** Mit `#[serde(default)]` an der Struktur lassen sich ältere Dateien weiter laden. Eine ältere Version überliest ein neues Feld und speichert ohne es. Kennt sie dagegen den Wert eines Feldes nicht, etwa eine neue Auswahl, gilt die Datei dort als beschädigt und wird aufgehoben.
