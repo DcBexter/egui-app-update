@@ -2,6 +2,9 @@
 Gilt für Windows und Linux zusammen. Aufruf im Ordner des Programms: python lizenzen.py <Ziel> <Name>"""
 import json, pathlib, subprocess, sys
 
+if len(sys.argv) != 3:
+    sys.exit(__doc__)
+
 crates, seen = {}, set()
 for system in ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"):
     meta = json.loads(subprocess.check_output(
