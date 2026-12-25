@@ -113,9 +113,10 @@ klein)
   else
     test "$(rpm -qf --queryformat '%{NAME}' "/usr/bin/$TERMINAL")" = "$TERMINAL"
   fi
-  own installiert
   # Fenster-Bibliotheken: weder gelinkt noch als Abhängigkeit mitgekommen
   if { ldd "/usr/bin/$TERMINAL"; ldconfig -p; } | grep -E 'libX|libxcb|libxkb|libwayland|libEGL|libGL'; then exit 1; fi
+  # erst danach: pruefen.sh darf selbst etwas installieren
+  own installiert
   $remove "$TERMINAL"
   test -z "$(find /usr -name "$PROGRAMM*")"
   own entfernt
