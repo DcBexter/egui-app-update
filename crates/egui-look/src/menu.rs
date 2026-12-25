@@ -3,8 +3,11 @@
 use crate::{keyboard, pal};
 use egui::containers::menu::{MenuButton, SubMenu, SubMenuButton, is_in_menu};
 use egui::{
-    Button, Frame, Id, InnerResponse, IntoAtoms, PointerButton, Popup, Rect, Response, ScrollArea, Stroke, Ui,
+    Atom, Button, Frame, Id, IdSalt, InnerResponse, IntoAtoms, PointerButton, Popup, Rect, Response, ScrollArea,
+    Stroke, StrokeKind, Ui, Vec2,
+    accesskit::{Role, Toggled},
     style::ScrollStyle,
+    vec2,
 };
 
 /// Instead of `ui.menu_button`, in menus too.
@@ -109,6 +112,56 @@ pub fn menu_rows<R>(ui: &mut Ui, beside: Option<Rect>, content: impl FnOnce(&mut
     rows.inner
 }
 
+/// Instead of `ui.checkbox` in a menu: egui has one colour there for boxes with and without a check mark, and none in
+/// which both the box and the mark stand out. `shortcut` may be empty.
+pub fn menu_check(ui: &mut Ui, on: &mut bool, text: &str, shortcut: &str) -> Response {
+    let mut response = marked(ui, *on, Role::MenuItemCheckBox, text, shortcut);
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response
+}
+
+/// Instead of `ui.radio` in a menu, for one of several. The program takes over the value when it is clicked.
+pub fn menu_radio(ui: &mut Ui, on: bool, text: &str, shortcut: &str) -> Response {
+    marked(ui, on, Role::MenuItemRadio, text, shortcut)
+}
+
+/// An entry with a mark in front: filled when it is on, only a border when not.
+fn marked(ui: &mut Ui, on: bool, role: Role, text: &str, shortcut: &str) -> Response {
+    let (mark, size) = (IdSalt::new("mark"), ui.spacing().icon_width);
+    let entry = Button::new((Atom::custom(mark, Vec2::splat(size)), text)).gap(ui.spacing().icon_spacing);
+    let entry = entry.shortcut_text(shortcut).atom_ui(ui);
+    if let Some(rect) = entry.rect(mark) {
+        let rect = Rect::from_center_size(rect.center(), Vec2::splat(size));
+        let (pal, painter, round) = (pal(ui), ui.painter(), role == Role::MenuItemRadio);
+        let corner = if round { size / 2.0 } else { 4.0 };
+        if on {
+            painter.rect_filled(rect, corner, pal.accent);
+        } else {
+            painter.rect_stroke(rect, corner, Stroke::new(1.5, pal.weak), StrokeKind::Inside);
+        }
+        if on && round {
+            painter.circle_filled(rect.center(), size * 0.2, pal.on_accent);
+        } else if on {
+            let line = [(0.24, 0.52), (0.43, 0.7), (0.77, 0.32)].map(|(x, y)| rect.min + size * vec2(x, y));
+            painter.line(line.to_vec(), Stroke::new(size / 8.0, pal.on_accent));
+        }
+    }
+    let response = entry.response;
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_role(role);
+        // egui would read the shortcut as a part of the name
+        node.set_label(text);
+        if !shortcut.is_empty() {
+            node.set_keyboard_shortcut(shortcut);
+        }
+        node.set_toggled(if on { Toggled::True } else { Toggled::False });
+    });
+    response
+}
+
 /// egui does not scroll to what the arrow keys reach.
 fn show_reached(ui: &Ui) {
     let last = ui.unique_id().with("reached");
@@ -126,8 +179,11 @@ fn show_reached(ui: &Ui) {
 mod tests {
     use super::*;
     use crate::{Density, menu_bar, set_up};
-    use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase, vec2};
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
 
     const HEIGHT: f32 = 300.0;
 
@@ -339,6 +395,49 @@ mod tests {
             drop(rig);
             assert!(seen.iter().all(|contrast| *contrast >= 3.0), "{theme:?}: {seen:?}");
         }
+    }
+
+    #[test]
+    fn marks_say_and_show_what_is_on() {
+        let (mut on, mut choice) = (false, 0);
+        let mut rig = rig(Density::Normal, |ui| {
+            menu_bar(ui, |ui| {
+                menu_button(ui, "View", |ui| {
+                    menu_check(ui, &mut on, "Status bar", "F8");
+                    for (index, name) in ["Light", "Dark"].iter().enumerate() {
+                        if menu_radio(ui, choice == index, name, "").clicked() {
+                            choice = index;
+                        }
+                    }
+                    ui.add_enabled_ui(false, |ui| menu_check(ui, &mut false, "Locked", ""));
+                })
+            });
+        });
+        let states = |rig: &mut Harness| {
+            if rig.query_by_label("Light").is_none() {
+                click(rig, "View");
+            }
+            ["Status bar", "Light", "Dark", "Locked"].map(|name| {
+                let node = rig.get_by_label(name);
+                node.accesskit_node().toggled() == Some(Toggled::True)
+            })
+        };
+        assert_eq!(states(&mut rig), [false, true, false, false]);
+        let accents = |rig: &Harness| {
+            let filled = |shape: &&egui::epaint::ClippedShape| match &shape.shape {
+                egui::Shape::Rect(rect) => [crate::DARK.accent, crate::LIGHT.accent].contains(&rect.fill),
+                _ => false,
+            };
+            rig.output().shapes.iter().filter(filled).count()
+        };
+        assert_eq!(accents(&rig), 1);
+        for name in ["Status bar", "Dark", "Locked"] {
+            states(&mut rig);
+            rig.get_by_label(name).click();
+            rig.run_steps(5);
+        }
+        assert_eq!(states(&mut rig), [true, false, true, false]);
+        assert_eq!(accents(&rig), 2);
     }
 
     #[test]

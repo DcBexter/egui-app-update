@@ -19,7 +19,9 @@ pub struct Program {
     pub version: &'static str,
     pub licence: &'static str,
     // The files of a release; `{version}` in a name stands for the version, also in `in_archive`. Published versions look
-    // for these names, so they must never change.
+    // for these names, so they must never change. From `tar_gz`, `deb` and `rpm` they also derive the files with only the
+    // program for the terminal, with `-cli` before the last `-Linux`, and from `packaged` the name of its package,
+    // `<program>-cli`.
     pub exe: &'static str,
     pub tar_gz: &'static str,
     pub deb: &'static str,

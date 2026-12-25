@@ -18,7 +18,8 @@ $null = $probe.Handle # sonst bleibt ExitCode leer
 if (!$probe.WaitForExit(30000)) { $probe.Kill($true); throw 'Docker antwortet nicht. Docker neu starten hilft meistens.' }
 if ($probe.ExitCode) { throw 'Docker läuft nicht.' }
 # 26.10 ist die letzte Community-Ausgabe, die Rust ohne Zusatzmodul kennt (https://community.sonarsource.com/t/190946). Den Port wählt Docker, so stören sich zwei Prüfungen nicht
-$container = docker run -d --rm -p 127.0.0.1::9000 -e SONAR_TELEMETRY_ENABLE=false sonarqube:26.10.0.133078-community
+# Die Grenze hält Docker am Leben, wenn mehrere Programme zugleich geprüft werden; SonarQube braucht 2 bis 3 GB
+$container = docker run -d --rm --memory 3500m --memory-swap 3500m -p 127.0.0.1::9000 -e SONAR_TELEMETRY_ENABLE=false sonarqube:26.10.0.133078-community
 if ($LASTEXITCODE) { throw 'SonarQube ließ sich nicht starten.' }
 try {
     $url = "http://$(docker port $container 9000)"

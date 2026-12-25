@@ -9,7 +9,7 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy -p rust-bausteine --all-features -- -D warnings
 ```
 
-Wer in `ablauf` etwas ändert, startet dazu `python ablauf/test_version.py`, `python ablauf/test_neuerungen.py` und `pwsh ablauf/test_sonar.ps1`.
+Wer in `ablauf` etwas ändert, startet dazu `python ablauf/test_version.py`, `python ablauf/test_neuerungen.py` und `pwsh ablauf/test_sonar.ps1`. Die Linux-Pakete prüft `sh ablauf/test_linux.sh` (unter Linux, mit Docker und rpm), sonst macht es die CI.
 
 Unter Linux und Windows laufen dieselben Prüfungen bei jedem PR und Push auf `main`, bei reinen Textänderungen nur im PR (`.github/workflows/ci.yml`).
 

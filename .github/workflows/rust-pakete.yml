@@ -5,7 +5,8 @@
 # Darf es geben, für das, was nur ein Programm hat:
 #   packaging/pakete.sh   läuft nach dem Bauen als „pakete.sh Windows“ und „pakete.sh Linux“, legt weitere Dateien für das Release nach dist
 #   packaging/pruefen.ps1 läuft als „pruefen.ps1 installiert <Ordner>“ und „pruefen.ps1 entfernt <Ordner>“
-#   packaging/pruefen.sh  dasselbe unter Linux, als root im Container und ohne Ordner
+#   packaging/pruefen.sh  dasselbe unter Linux, als root im Container und ohne Ordner, mit „terminal“ auch als „pruefen.sh gewechselt“
+#   packaging/entfernen.sh kommt in die Linux-Pakete und läuft dort beim Entfernen, siehe ablauf/README.md
 name: Rust-Pakete
 
 on:
@@ -49,6 +50,14 @@ on:
         description: Weitere Dateien der Linux-Pakete, je Zeile „Quelle Zielordner“
         type: string
         default: ''
+      terminal:
+        description: Programmdatei fürs Terminal aus target/release, immer <programm>-cli. Sie kommt ins Paket und zusätzlich in ein eigenes ohne Fenster-Bibliotheken, für Server. Die Probe ruft sie mit --help auf, das muss sie kennen und dabei mit 0 enden.
+        type: string
+        default: ''
+      terminal-dateien:
+        description: Weitere Dateien des Pakets nur fürs Terminal, wie bei „dateien“
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -66,8 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # das älteste System legt die Mindestversion von glibc fest (2.35: Ubuntu 22.04, Debian 12)
-        os: [windows-2025, ubuntu-22.04]
+        os: [windows-2025, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -93,13 +101,16 @@ jobs:
         run: 'fsutil 8dot3name set C: 1'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # sonst kämen C-Bibliotheken von einem neueren Ubuntu herein, die hier nicht passen
+          # getrennt von dem, was der Runner selbst übersetzt: Dessen C-Bibliotheken verlangen eine neuere glibc
           key: ${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # nach dem Cache, dessen Schlüssel sonst mit jeder Version wechselt
       - name: Version eintragen
         run: python .gemeinsam/ablauf/version.py eintragen "$VERSION"
-      - run: cargo build --workspace --release --locked
+      - if: runner.os == 'Windows'
+        run: cargo build --workspace --release --locked
+      - if: runner.os == 'Linux'
+        run: sh .gemeinsam/ablauf/linux-bauen.sh
       - name: Lizenztexte der Bibliotheken sammeln
         run: python .gemeinsam/ablauf/lizenzen.py target/LIZENZEN.txt "$NAME"
 
@@ -191,6 +202,8 @@ jobs:
           DEB_RECOMMENDS: ${{ inputs.deb-recommends }}
           RPM_RECOMMENDS: ${{ inputs.rpm-recommends }}
           DATEIEN: ${{ inputs.dateien }}
+          TERMINAL: ${{ inputs.terminal }}
+          TERMINAL_DATEIEN: ${{ inputs.terminal-dateien }}
         run: |
           sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends rpm
           sh .gemeinsam/ablauf/linux.sh
@@ -213,7 +226,7 @@ jobs:
           retention-days: 7
           compression-level: 0 # schon gepackt
 
-  # Laufen die Linux-Pakete auf dem System, auf dem sie gebaut sind, auf dem ältesten Debian, auf Fedora und openSUSE?
+  # Laufen die Linux-Pakete auf den ältesten Ubuntu, Debian und RHEL (AlmaLinux), für die sie gedacht sind, und auf den neuesten?
   install:
     name: Installieren und starten (${{ matrix.image }})
     needs: build
@@ -225,6 +238,8 @@ jobs:
           - {image: 'debian:12', name: debian}
           - {image: 'fedora:latest', name: fedora}
           - {image: 'opensuse/tumbleweed', name: opensuse}
+          - {image: 'almalinux:9', name: almalinux9}
+          - {image: 'almalinux:10', name: almalinux10}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -246,10 +261,8 @@ jobs:
         env:
           IMAGE: ${{ matrix.image }}
           ARGUMENTE: ${{ inputs.startargumente }}
-        run: |
-          mkdir start
-          docker run --rm -e PROGRAMM -e ARGUMENTE -v "$PWD/dist:/p:ro" -v "$PWD/packaging:/packaging:ro" \
-            -v "$PWD/.gemeinsam/ablauf:/ablauf:ro" -v "$PWD/start:/start" "$IMAGE" sh /ablauf/linux-probe.sh
+          TERMINAL: ${{ inputs.terminal }}
+        run: sh .gemeinsam/ablauf/linux-probe.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: start-${{ matrix.name }}
