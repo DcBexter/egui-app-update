@@ -38,6 +38,7 @@ Die Dichte ändert Schrift, Höhe und Abstände gemeinsam. Ein Programm wählt e
 | `slider` | statt `ui.add(Slider)`: dessen Schiene ist kaum zu sehen |
 | `card` | was zusammengehört |
 | `dialog`, `buttons` | Frage in der Mitte, darunter die Knopfzeile |
+| `modal_keyboard` | am Anfang jedes eigenen `egui::Modal`: Tasten wirken nicht dahinter, und der Fokus kommt nach dem Schließen zurück; Anfangsfokus und Eingabetaste regelt das Programm |
 
 Jeder Baustein bringt seine Abstände selbst mit, egal was in der Umgebung eingestellt ist.
 
