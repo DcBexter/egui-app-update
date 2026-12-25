@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
-use crate::bin::Bin;
+use crate::bin::{self, Bin};
 use crate::pool::{Start, lock, spread, threads};
 use crate::{Entry, FileId, Info, open_plain, sys};
 
@@ -144,7 +144,11 @@ pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, 
     };
     let job = Job { which, way, stop, deep: place.deep, linked: Mutex::default() };
     // The recycle bin of Windows needs COM on each thread, in a kind the caller's thread may not have.
-    let start = if way == Way::Bin { Start::Elsewhere } else { Start::Here };
+    let (start, threads) = match way {
+        Way::Bin => (Start::Elsewhere, threads().min(bin::THREADS)),
+        Way::ForGood => (Start::Here, threads()),
+    };
+    let _ready = (way == Way::Bin).then(bin::ready);
     let work = |work: Work, gone: &mut Gone, found: &mut Vec<Work>| match work {
         Work::Folder(node) => job.folder(node, gone, found),
         Work::Files(node, names) => {
@@ -152,7 +156,7 @@ pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, 
             job.release(node, gone);
         }
     };
-    for part in spread(vec![Work::Folder(Arc::new(root))], stop, threads(), start, &Gone::default, &work) {
+    for part in spread(vec![Work::Folder(Arc::new(root))], stop, threads, start, &Gone::default, &work) {
         total.files += part.files;
         total.folders += part.folders;
         total.links += part.links;

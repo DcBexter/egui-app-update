@@ -16,6 +16,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sys::{self, File, Handle, ask, child_name, file_id, open_below};
 
+/// Moving within a drive is quick, so as many as `pool` ever starts.
+pub(crate) const THREADS: usize = 64;
+
+/// Nothing has to be prepared.
+pub(crate) struct Ready;
+
+pub(crate) fn ready() -> Ready {
+    Ready
+}
+
 /// The way from one folder into the trash of its drive.
 pub(crate) struct Bin {
     files: Handle,
@@ -45,8 +55,11 @@ impl Bin {
     }
 
     fn of_user(here: &Drive, path: &Path) -> io::Result<Bin> {
-        let own = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|data| data.is_absolute());
-        let data = own.or_else(|| Some(std::env::home_dir()?.join(".local/share"))).ok_or(io::ErrorKind::NotFound)?;
+        let own = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        let home = || Some(std::env::home_dir()?.join(".local/share"));
+        // An empty variable would lead to wherever the program was started.
+        let full = |data: &PathBuf| data.is_absolute();
+        let data = own.filter(full).or_else(|| home().filter(full)).ok_or(io::ErrorKind::NotFound)?;
         fs::create_dir_all(&data)?;
         // Links on the way are the user's own doing. The trash itself must be a folder.
         let data = StdFile::open(data)?.into();

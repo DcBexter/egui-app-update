@@ -8,8 +8,10 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Foundation::ERROR_FILE_EXISTS;
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CO_MTA_USAGE_COOKIE, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoDecrementMTAUsage, CoIncrementMTAUsage,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
     BHID_Transfer, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_E_SHARING_VIOLATION_SRC,
@@ -19,6 +21,27 @@ use windows::Win32::UI::Shell::{
 use windows::core::{Error, HSTRING};
 
 use crate::sys::{self, File, Handle};
+
+/// More threads only wait for each other in the bin: with four of them, 20,000 files of one folder took more than twice
+/// as long.
+pub(crate) const THREADS: usize = 2;
+
+/// Keeps COM loaded while files go into the bin. Otherwise it would be unloaded and loaded again for every folder.
+pub(crate) struct Ready(Option<CO_MTA_USAGE_COOKIE>);
+
+pub(crate) fn ready() -> Ready {
+    // SAFETY: undone when this is dropped
+    Ready(unsafe { CoIncrementMTAUsage() }.ok())
+}
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        if let Some(cookie) = self.0 {
+            // SAFETY: matches the call above. When it fails, COM stays loaded
+            let _ = unsafe { CoDecrementMTAUsage(cookie) };
+        }
+    }
+}
 
 /// The way from one folder into the bin.
 pub(crate) struct Bin {
@@ -73,7 +96,12 @@ impl Bin {
         unsafe {
             let item: IShellItem =
                 SHCreateItemFromRelativeName(&self.folder, &HSTRING::from(name), None).map_err(said)?;
-            self.source.RecycleItem(same(&item, &path)?, &self.bin, TSF_NORMAL.0 as u32).map_err(said)?;
+            let item = same(&item, &path)?;
+            let recycle = || self.source.RecycleItem(item, &self.bin, TSF_NORMAL.0 as u32);
+            recycle()
+                // The bin gives every file a random name. Sometimes there is one like that.
+                .or_else(|e| if e.code() == ERROR_FILE_EXISTS.to_hresult() { recycle() } else { Err(e) })
+                .map_err(said)?;
         }
         // Somebody may have put another file under this name. Then that one is in the bin.
         if sys::real_path(&held).is_ok_and(is_there) { Err(io::Error::other("still there")) } else { Ok(()) }
