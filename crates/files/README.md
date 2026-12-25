@@ -8,4 +8,4 @@ Ordner lesen, messen, durchsuchen und löschen. Verknüpfungen werden nie verfol
 - `remove(&place, &which, Way::Bin | Way::ForGood, &stop)`: entfernt passende Dateien und leer gewordene Ordner, der Ort bleibt. Gesperrte und schreibgeschützte Dateien werden gemeldet.
 - `tree::build(folder, depth, &stop)`: Baum mit Summen.
 
-Erste Version: einfädig, ohne Handle-basiertes Löschen. Ziel ist, den Ablauf unter Linux mit `openat2` und unter Windows mit Handles zu härten.
+`measure` und `walk` lesen mehrere Ordner gleichzeitig, `remove` läuft einfädig in Durchlaufreihenfolge. Noch ohne Handle-basiertes Löschen: Ziel ist, den Ablauf unter Linux mit `openat2` und unter Windows mit Handles zu härten. Ebenfalls offen: Hardlinks unter Windows, die NTFS-Dateitabelle.

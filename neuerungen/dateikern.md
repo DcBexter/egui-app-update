@@ -1,3 +1,3 @@
 ## Für Entwickler
 
-- Neuer Baustein `files` (erste Version, Signaturen wie im Vertrag). Noch ohne Threads, ohne Handle-basiertes Löschen.
+- Neuer Baustein `files` (Signaturen wie im Vertrag). `measure` und `walk` lesen mehrere Ordner gleichzeitig. `remove` meldet gesperrte, schreibgeschützte und verknüpfte Einträge und folgt keinen Verknüpfungen. Offen: Handle-basiertes Löschen, Hardlinks unter Windows, NTFS-Dateitabelle.
