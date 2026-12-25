@@ -44,7 +44,7 @@ Jeder Baustein bringt seine Abstände selbst mit, egal was in der Umgebung einge
 ## Regeln
 
 - **Ein Hauptknopf pro Fenster.** Die Eingabetaste drückt ihn, Esc bricht ab.
-- **Tastatur im Dialog:** `dialog` öffnet mit dem Fokus im ersten `field`, sonst auf dem Hauptknopf, bei `danger_button` auf dem Knopf danach. Die Eingabetaste wirkt auch aus einem Feld heraus, löscht aber nie von selbst. Ein Programm fragt sie im Dialog nicht noch einmal ab.
+- **Tastatur im Dialog:** `dialog` öffnet mit dem Fokus im ersten `field`, sonst auf dem Hauptknopf, bei `danger_button` auf dem Knopf danach. Die Eingabetaste wirkt auch aus einem Feld heraus, löscht aber nie von selbst. Gehalten beantwortet sie nur eine Frage. Ein Programm fragt sie im Dialog nicht noch einmal ab. Wer den Dialog mit der Tastatur geöffnet und geschlossen hat, ist danach wieder beim auslösenden Knopf.
 - **Reihenfolge der Knöpfe:** Hauptknopf, weitere, „Abbrechen“ zuletzt, linksbündig.
 - **Knöpfe sagen, was passiert:** „Löschen“ statt „OK“.
 - **Farben** kommen aus `pal(ui)`. Rot, Gelb und Grün nur für Fehler, Warnung und Erfolg, immer mit Symbol oder Text.
