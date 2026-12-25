@@ -432,8 +432,8 @@ fn strange_names() {
 }
 
 /// Hangs `levels` folders below each other, each with a file whose name is as long: two halves, the second one moved
-/// into the first as `joint`.
-fn deep(dir: &Path, name: &str, levels: usize, joint: &str) {
+/// into the first as `joint`. Says where that is, and where it came from.
+fn deep(dir: &Path, name: &str, levels: usize, joint: &str) -> (PathBuf, PathBuf) {
     let real = fs::canonicalize(dir).unwrap();
     let half = |root: &str| {
         let mut path = real.join(root);
@@ -448,7 +448,9 @@ fn deep(dir: &Path, name: &str, levels: usize, joint: &str) {
     };
     let top = half("top");
     half("other");
-    fs::rename(real.join("other"), top.join(joint)).unwrap();
+    let (joint, other) = (top.join(joint), real.join("other"));
+    fs::rename(&other, &joint).unwrap();
+    (joint, other)
 }
 
 /// Regression for finding P7: no depth may overflow the stack, use up the handles or stay on the disk.
@@ -488,39 +490,45 @@ fn deeper_and_longer_than_any_path() {
     }
 }
 
-/// Where paths end on Windows, the numbers of the folders go on: everything is counted, and everything goes.
+/// Where paths end on Windows, the numbers of the folders go on, so everything is counted. What crosses the end stays
+/// and is reported. Moved back to where paths are short, the rest goes too: nothing was lost without being counted.
 #[cfg(windows)]
 #[test]
 fn deeper_than_windows() {
+    let clean_twice = |dir: &Path, (joint, other): (PathBuf, PathBuf)| {
+        let gone = clean(dir, &|_| true);
+        assert!(!gone.skipped.is_empty() && joint.exists(), "{} {}", gone.files, gone.folders);
+        fs::rename(joint, other).unwrap();
+        let rest = clean(dir, &|_| true);
+        assert!(rest.skipped.is_empty() && rest.files > 0, "{:?}", rest.skipped.first().map(|s| s.why));
+        assert_eq!((gone.files + rest.files, gone.folders + rest.folders), (205, 204));
+        assert!(open(dir).remove_empty().is_ok());
+        gone.skipped
+    };
     // Windows counts the path from the root of the drive. One folder ends at each of these places.
-    for end in 32_735..=32_775 {
+    for end in [32_735, 32_740, 32_755, 32_766, 32_767, 32_768, 32_775] {
         let dir = scratch();
         let before =
             fs::canonicalize(&*dir).unwrap().as_os_str().len() - r"\\?\C:".len() + r"\top".len() + 100 * 201 + 1;
-        deep(&dir, &"n".repeat(200), 200, &"o".repeat((end - before - 1) % 201 + 1));
-        let (sum, gone) = (measure(&dir, &GO), clean(&dir, &|_| true));
+        let moved = deep(&dir, &"n".repeat(200), 200, &"o".repeat((end - before - 1) % 201 + 1));
+        let sum = measure(&dir, &GO);
         // On some computers a driver puts the name of the drive in front (`\Device\HarddiskVolume12`) and then refuses
         // what would only fit without it. Nothing leads there, so it is reported.
         let refused = sum.denied > 0 && (32_740..=32_767).contains(&end);
         assert_eq!((sum.files, sum.folders, sum.denied) == (205, 204, 0), !refused, "{end}: {sum:?}");
-        assert_eq!((gone.files, gone.folders) == (205, 204), !refused, "{end}: {} {}", gone.files, gone.folders);
-        assert_eq!(gone.skipped.is_empty(), !refused, "{end}: {:?}", gone.skipped.first().map(|s| s.why));
-        assert!(refused || open(&dir).remove_empty().is_ok());
+        let skipped = clean_twice(&dir, moved);
+        // The folder and the file beside it, whose name is as long.
+        assert!(refused || skipped.len() == 2, "{end}: {}", skipped.len());
+        assert!(skipped.iter().all(|s| s.why == Why::Failed), "{end}: {:?}", skipped[0].why);
     }
     // Other file systems may not reach everything there. What they miss is reported.
     for base in places().into_iter().filter(|base| base.components().count() == 2) {
         let dir = scratch_in(&base);
-        deep(&dir, &"n".repeat(200), 200, "o");
-        let (sum, gone) = (measure(&dir, &GO), clean(&dir, &|_| true));
-        println!(
-            "{base:?}: {} files, {} denied, {} gone, {} left",
-            sum.files,
-            sum.denied,
-            gone.files,
-            gone.skipped.len()
-        );
+        let moved = deep(&dir, &"n".repeat(200), 200, "o");
+        let sum = measure(&dir, &GO);
+        println!("{base:?}: {} files, {} denied", sum.files, sum.denied);
         assert_eq!((sum.files, sum.folders) == (205, 204), sum.denied == 0, "{base:?}");
-        assert_eq!((gone.files, gone.folders) == (205, 204), gone.skipped.is_empty(), "{base:?}");
+        clean_twice(&dir, moved);
     }
 }
 

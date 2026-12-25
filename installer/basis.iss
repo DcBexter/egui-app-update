@@ -1,4 +1,4 @@
-; Der gemeinsame Teil aller Setups: ein Konto, ohne Administratorrechte. Beim ersten Mal der Ordner, danach nur eine Seite mit „Installieren“.
+﻿; Der gemeinsame Teil aller Setups: ein Konto, ohne Administratorrechte. Beim ersten Mal der Ordner, danach nur eine Seite mit „Installieren“.
 ; Ohne Fragen: /SILENT oder /VERYSILENT, dazu /DIR="…", /LANG=de, /TASKS="desktopicon,…"
 ;
 ; packaging\windows.iss im Programm legt fest und bindet ein:
@@ -14,6 +14,8 @@
 ;   #define Modus32                  für Programme, deren früheres Setup ohne ArchitecturesInstallIn64BitMode war.
 ;                                    Sonst entsteht beim Aktualisieren ein zweites Deinstallationsprogramm.
 ;   #define OhneLizenz               das Repo hat keine Datei LICENSE
+;   #define Pfad "bin"               dieser Ordner im Programmordner kommt in den PATH, abwählbar, und beim Entfernen wieder heraus.
+;                                    Darin liegt das Programm fürs Terminal unter dem Namen der Programmdatei.
 ;   #define Datei "Foto-Pruefer"     Anfang der Setup-Datei, sonst der Name mit Bindestrichen
 ; Eigene Abschnitte stehen im Programm davor oder dahinter, auch ein zweites [Setup] oder [Code]. Pfade gelten ab packaging.
 ; Der eigene Code nimmt die Ereignisse unter ihrem Namen (CurPageChanged, CurStepChanged …), die Basis hängt sich mit
@@ -61,6 +63,9 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+#ifdef Pfad
+ChangesEnvironment=yes
+#endif
 ; die Sprache des Systems, sonst die erste in der Liste
 ShowLanguageDialog=no
 UsePreviousLanguage=no
@@ -71,8 +76,19 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 #endif
 Name: "de"; MessagesFile: "compiler:Languages\German.isl"
 
+#ifdef Pfad
+[CustomMessages]
+#ifndef NurDeutsch
+en.PathTask=Start it in any terminal with “{#Programm}” (adds a folder to your PATH)
+#endif
+de.PathTask=Mit „{#Programm}“ in jedem Terminal starten (ergänzt den PATH)
+#endif
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"
+#ifdef Pfad
+Name: "path"; Description: "{cm:PathTask}"
+#endif
 
 [Files]
 Source: "..\target\release\{#Programm}.exe"; DestDir: "{app}"; DestName: "{#Exe}"; Flags: ignoreversion
@@ -104,3 +120,43 @@ begin
     WizardForm.SelectTasksLabel.Caption := SetupMessage(msgReadyLabel2b);
   end;
 end;
+
+#ifdef Pfad
+// Nimmt einen Ordner in den PATH der Person auf oder wieder heraus.
+procedure ChangePath(Dir: String; Add: Boolean);
+var
+  Path: String;
+  At: Integer;
+begin
+  // was sich nicht lesen lässt, darf auch nicht überschrieben werden
+  if RegValueExists(HKCU, 'Environment', 'Path') and not RegQueryStringValue(HKCU, 'Environment', 'Path', Path) then
+    exit;
+  At := Pos(';' + Lowercase(Dir) + ';', ';' + Lowercase(Path) + ';');
+  if Add = (At > 0) then
+    exit;
+  if not Add then begin
+    // mit dem Semikolon dahinter, oder mit dem davor, wenn er am Ende steht
+    if (At > 1) and (At + Length(Dir) > Length(Path)) then
+      At := At - 1;
+    Delete(Path, At, Length(Dir) + 1);
+  end else if (Path = '') or (Path[Length(Path)] = ';') then
+    Path := Path + Dir
+  else
+    Path := Path + ';' + Dir;
+  RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Path);
+end;
+
+<event('CurStepChanged')>
+procedure BasisStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    ChangePath(ExpandConstant('{app}\{#Pfad}'), WizardIsTaskSelected('path'));
+end;
+
+<event('CurUninstallStepChanged')>
+procedure BasisUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    ChangePath(ExpandConstant('{app}\{#Pfad}'), False);
+end;
+#endif

@@ -2,7 +2,7 @@
 //! folder and file is opened relative to the handle of its parent, itself and never what it may point to, so a link
 //! swapped in on the way cannot lead a call somewhere else. Paths may have the full 32,767 characters of Windows.
 //! What lies deeper, after a long folder was moved into another, has no path any more and is reached by its number
-//! (`open_by_number`, `nearby`).
+//! (`open_by_number`).
 //! Listing takes one call per 64 KiB of entries, which bring size, time, attributes and the kind of link along.
 
 use std::cell::RefCell;
@@ -170,7 +170,7 @@ fn open_child(parent: &Handle, name: &OsStr, access: u32, options: u32) -> io::R
 }
 
 /// Opens a child whose whole path is longer than Windows allows. Opened by its number it has none, and what lies in it
-/// opens as usual. Only the child itself can neither be moved nor removed like that: see `nearby`.
+/// opens as usual. Only the child itself cannot be removed like that, so it stays and is reported.
 ///
 /// A number alone would also lead somewhere else. So the folder is asked once more afterwards whether the child was
 /// still in it.
@@ -617,49 +617,19 @@ pub(crate) fn hold(file: File) -> io::Result<Handle> {
     open_wide(&file, &[], FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0)
 }
 
-/// Fails with `InvalidFilename` when that only works `nearby`.
-pub(crate) fn delete_file(parent: &Handle, name: &OsStr, file: &File) -> io::Result<()> {
+pub(crate) fn delete_file(_: &Handle, _: &OsStr, file: &File) -> io::Result<()> {
     delete(file).map_err(|e| match e.raw_os_error() {
         // The right to remove it was checked when it was opened. What is left is a program that runs from it.
         Some(code) if code as u32 == ERROR_ACCESS_DENIED => {
             io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32)
         }
-        _ => or_beyond_paths(e, parent, name),
+        _ => e,
     })
 }
 
-/// Removes a folder that is empty. Fails with `InvalidFilename` when that only works `nearby`.
-pub(crate) fn delete_folder(parent: &Handle, name: &OsStr, folder: Handle) -> io::Result<()> {
-    delete_place(folder).map_err(|e| or_beyond_paths(e, parent, name))
-}
-
-/// Windows refuses to remove what was opened by its number as "invalid". Says when that was the reason.
-fn or_beyond_paths(e: io::Error, parent: &Handle, name: &OsStr) -> io::Error {
-    if e.kind() != io::ErrorKind::InvalidInput {
-        return e;
-    }
-    let text: Vec<u16> = name.encode_wide().collect();
-    match open_wide(parent, &text, SYNCHRONIZE, 0) {
-        Err(long) if long.kind() == io::ErrorKind::InvalidFilename => long,
-        _ => e,
-    }
-}
-
-/// Where paths end, Windows opens and removes only what has a path. So for as long as `work` takes, the folder `name`
-/// moves from `parent` into `top`, where the paths in it are short. Nothing in it may be open.
-pub(crate) fn nearby(top: &Handle, parent: &Handle, name: &OsStr, work: &mut dyn FnMut(&Handle)) -> io::Result<()> {
-    let folder = open_child(parent, name, DELETE | SYNCHRONIZE, FILE_DIRECTORY_FILE)?;
-    let mut tries = 0;
-    let short = loop {
-        let short = OsString::from(format!("~{tries}"));
-        match rename(&folder, top, &short) {
-            Ok(()) => break short,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
-            Err(e) => return Err(e),
-        }
-    };
-    let done = open_folder(top, &short).map(|folder| work(&folder));
-    rename(&folder, parent, name).and(done)
+/// Removes a folder that is empty.
+pub(crate) fn delete_folder(_: &Handle, _: &OsStr, folder: Handle) -> io::Result<()> {
+    delete_place(folder)
 }
 
 /// Moves what is open for removal into another folder of its drive, under a name nobody has.

@@ -34,6 +34,9 @@ Die Dichte ändert Schrift, Höhe und Abstände gemeinsam. Ein Programm wählt e
 | `menu_bar` | statt `egui::MenuBar`: dort bleiben neben dem Text nur 2 Pixel |
 | `menu_button`, `context_menu` | statt `ui.menu_button` und `response.context_menu`: dort verdeckt ein hohes Menü in einem kleinen Fenster die Menüleiste, und das Ende ist nicht zu erreichen |
 | `menu_rows` | dasselbe für den Inhalt eines eigenen `egui::Popup::menu` |
+| `menu_check`, `menu_radio` | statt `ui.checkbox` und `ui.radio` in Menüs: dort hat ein Kästchen mit und ohne Haken dieselbe Farbe |
+| `BandButton` | Menüband: großes Symbol mit Text darunter, für das, was man ständig braucht. In einem Menü wird daraus ein Eintrag |
+| `band_group` | Knöpfe im Menüband, die zusammengehören, mit Titel. In einer `menu_bar` wird daraus ein Menü, etwa für kleine Fenster |
 | `field`, `row` | Beschriftung links, Feld oder Auswahl rechts |
 | `slider` | statt `ui.add(Slider)`: dessen Schiene ist kaum zu sehen |
 | `card` | was zusammengehört |
@@ -48,6 +51,7 @@ Jeder Baustein bringt seine Abstände selbst mit, egal was in der Umgebung einge
 - **Tastatur im Dialog:** `dialog` öffnet mit dem Fokus im ersten `field`, sonst auf dem Hauptknopf, bei `danger_button` auf dem Knopf danach. Die Eingabetaste wirkt auch aus einem Feld heraus, löscht aber nie von selbst. Gehalten beantwortet sie nur eine Frage. Ein Programm fragt sie im Dialog nicht noch einmal ab. Wer den Dialog mit der Tastatur geöffnet und geschlossen hat, ist danach wieder beim auslösenden Knopf.
 - **Reihenfolge der Knöpfe:** Hauptknopf, weitere, „Abbrechen“ zuletzt, linksbündig.
 - **Knöpfe sagen, was passiert:** „Löschen“ statt „OK“.
-- **Farben** kommen aus `pal(ui)`. Rot, Gelb und Grün nur für Fehler, Warnung und Erfolg, immer mit Symbol oder Text.
+- **Farben** kommen aus `pal(ui)`. Rot, Gelb und Grün nur für Fehler, Warnung und Erfolg, Rot auch für endgültiges Löschen, immer mit Symbol oder Text.
+- **Menüband oder Werkzeugleiste:** `BandButton` nimmt, wer wenige Handlungen mit Text zeigt, `icon_button`, wer viele bekannte hat. Zwischen Gruppen steht `ui.separator()`. Symbole haben die Akzentfarbe, nur was endgültig verloren geht, ist rot.
 - **Fett** nur für Überschriften und für das Stichwort am Anfang eines Punkts: `ui.heading` oder `bold`.
 - **Ausnahmen** sind Bildinhalte, Diagrammfarben und Raster wie Miniaturen. Sie bekommen `// look: Grund`.
