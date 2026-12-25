@@ -217,11 +217,6 @@ pub(crate) fn delete_folder(parent: &Handle, name: &OsStr, _: Handle) -> io::Res
     unlink(parent, name, libc::AT_REMOVEDIR)
 }
 
-/// Only Windows needs this: `unlinkat` never says that a name of a listing is too long.
-pub(crate) fn nearby(_: &Handle, _: &Handle, _: &OsStr, _: &mut dyn FnMut(&Handle)) -> io::Result<()> {
-    Err(io::ErrorKind::InvalidFilename.into())
-}
-
 pub(crate) fn unlink(parent: &Handle, name: &OsStr, flags: i32) -> io::Result<()> {
     let name = child_name(name)?;
     // SAFETY: `name` ends with NUL and lives through the call, the folder is open

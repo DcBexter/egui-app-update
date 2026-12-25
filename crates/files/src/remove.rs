@@ -120,8 +120,9 @@ impl Gone {
 /// The folder `place` itself stays.
 ///
 /// Files that say they are read-only go, and of an accepted link only the link. Locked files and cloud files are
-/// reported, not forced. Many programs open files in a way that lets others remove them, and Linux locks nothing: then
-/// a file goes although a program has it open. So the caller has to know which programs run.
+/// reported, not forced, and so is what crosses the 32,767 characters a path may have on Windows. Many programs open
+/// files in a way that lets others remove them, and Linux locks nothing: then a file goes although a program has it
+/// open. So the caller has to know which programs run.
 ///
 /// Several threads work at once. Each folder is held open while it is worked on, and every file is checked once more
 /// right before it goes. `Way::Bin` is for files: folders are empty by then and links hold nothing, so they simply go.
@@ -142,7 +143,6 @@ pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, 
         parent: None,
         wanted: false,
         todo: AtomicUsize::new(1),
-        late: Mutex::default(),
     };
     let job = Job { which, way, stop, deep: place.deep, linked: Mutex::default() };
     // The recycle bin of Windows needs COM on each thread, in a kind the caller's thread may not have.
@@ -188,18 +188,6 @@ struct Node {
     wanted: bool,
     /// One for the listing of this folder, one for each part of its files and for each subfolder.
     todo: AtomicUsize,
-    /// What lies in here, or one folder deeper, and can only be removed once nothing else in here is open.
-    late: Mutex<Vec<Late>>,
-}
-
-/// Accepted and looked at, but `sys` can only remove it `nearby`.
-struct Late {
-    /// The folder it is in, when that is not the node itself.
-    under: Option<OsString>,
-    name: OsString,
-    info: Info,
-    file: Option<FileId>,
-    linked: Option<FileId>,
 }
 
 impl Node {
@@ -312,7 +300,6 @@ impl Job<'_> {
             parent: Some(node.clone()),
             wanted: wanted && !info.cloud,
             todo: AtomicUsize::new(1),
-            late: Mutex::default(),
         })))
     }
 
@@ -365,17 +352,7 @@ impl Job<'_> {
                         continue;
                     }
                 },
-                _ => match sys::delete_file(folder, name, &file) {
-                    Err(e) if e.kind() == io::ErrorKind::InvalidFilename => {
-                        let (under, name, file) = (Some(node.name.clone()), name.clone(), sys::id(&file));
-                        match &node.parent {
-                            Some(above) => lock(&above.late).push(Late { under, name, info, file, linked }),
-                            None => gone.failed(&node.path, &name, &e),
-                        }
-                        continue;
-                    }
-                    done => done,
-                },
+                _ => sys::delete_file(folder, name, &file),
             };
             self.count(done, &node.path, name, &info, linked, gone);
         }
@@ -405,40 +382,6 @@ impl Job<'_> {
         }
     }
 
-    /// Removes what was left for later in a folder of which nothing is open any more. Not even the folder that holds it
-    /// could be moved back to where paths end, so it is always the one above that moves.
-    fn late(&self, node: &Node, gone: &mut Gone) {
-        let late = std::mem::take(&mut *lock(&node.late));
-        if late.is_empty() || self.stopped() {
-            return;
-        }
-        let mut top = node;
-        while let Some(parent) = &top.parent {
-            top = parent;
-        }
-        let mut left = &*late;
-        let mut work = |folder: &sys::Handle| {
-            left = &[];
-            for Late { under, name, info, file, linked } in &late {
-                let path = under.as_ref().map_or(node.path.clone(), |under| node.path.join(under));
-                let done = match under {
-                    Some(under) => sys::open_folder(folder, under).and_then(|folder| delete_same(&folder, name, *file)),
-                    None => delete_same(folder, name, *file),
-                };
-                self.count(done, &path, name, info, *linked, gone);
-            }
-        };
-        let done = match (&*top.open(), node.parent.as_ref().map(|parent| parent.open()).as_deref()) {
-            (Some(top), Some(Some(parent))) => sys::nearby(top, parent, &node.name, &mut work),
-            _ => Err(io::ErrorKind::InvalidFilename.into()),
-        };
-        if let Err(e) = done {
-            let not_back = left.is_empty().then(|| node.path.clone());
-            let paths = left.iter().map(|one| node.path.join(one.under.as_deref().unwrap_or_default()).join(&one.name));
-            gone.skipped.extend(not_back.into_iter().chain(paths).map(|path| Skip { path, why: why_of(&e) }));
-        }
-    }
-
     /// Remembers a file with several names, and finds it again when a name of it is all that is left.
     fn linked(&self, file: &sys::File, info: &mut Info) -> Option<FileId> {
         let mut linked = lock(&self.linked);
@@ -462,48 +405,15 @@ impl Job<'_> {
         while node.todo.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Closed here, not when the last thread lets go of the node: an open folder keeps its parent from going.
             let handle = node.handle.write().unwrap_or_else(PoisonError::into_inner).take();
-            self.late(&node, gone);
             let Some(parent) = node.parent.clone() else { return };
             if let (Some(handle), Some(from), true) = (handle, &*parent.open(), node.wanted && !self.stopped()) {
                 match sys::delete_folder(from, &node.name, handle) {
                     Ok(()) => gone.folders += 1,
-                    Err(e) => {
-                        // It waits, or what is still in it does.
-                        let above = match e.kind() {
-                            io::ErrorKind::InvalidFilename => {
-                                parent.parent.as_ref().map(|above| (above, Some(&parent.name)))
-                            }
-                            io::ErrorKind::DirectoryNotEmpty => {
-                                let inside =
-                                    lock(&parent.late).iter().any(|one| one.under.as_ref() == Some(&node.name));
-                                inside.then_some((&parent, None))
-                            }
-                            _ => None,
-                        };
-                        match above.map(|above| (above, sys::look(from, &node.name))) {
-                            Some(((above, under), Ok((folder, info)))) => {
-                                let file = sys::id(&folder);
-                                let (under, name) = (under.cloned(), node.name.clone());
-                                lock(&above.late).push(Late { under, name, info, file, linked: None });
-                            }
-                            _ => gone.failed(&parent.path, &node.name, &e),
-                        }
-                    }
+                    Err(e) => gone.failed(&parent.path, &node.name, &e),
                 }
             }
             node = parent;
         }
-    }
-}
-
-/// Removes `name` only if it is still the file or folder that was looked at.
-fn delete_same(folder: &sys::Handle, name: &OsStr, before: Option<FileId>) -> io::Result<()> {
-    let (file, _) = sys::look(folder, name)?;
-    // Only the number: the size and time of a folder change when something in it goes.
-    if sys::id(&file).map(|id| id.1) == before.map(|id| id.1) {
-        sys::delete_file(folder, name, &file)
-    } else {
-        Err(io::Error::other("exchanged meanwhile"))
     }
 }
 
