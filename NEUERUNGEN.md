@@ -1,3 +1,21 @@
+## Neu in 0.4.12
+
+- **Fenster „Über“:** In kleinen Programmfenstern stehen die Knöpfe zum Schließen und zum Suchen nach Updates immer unten im Blick. Nur der Text darüber wird gescrollt.
+- **Menüs:** Häkchen und Punkte sind deutlich zu erkennen. Was eingeschaltet ist, ist farbig gefüllt.
+
+## New in 0.4.12
+
+- **The window "About":** In small program windows the buttons to close it and to look for updates always stay in sight at the bottom. Only the text above them scrolls.
+- **Menus:** Check marks and dots are easy to see. What is on is filled with colour.
+
+## Für Entwickler
+
+- `rust-aufraeumen.yml` mergt den PR mit den gesammelten Neuerungen auf geschütztem `main` wieder selbst, wenn das Programm ihm das Secret `app-key` der GitHub-App „Rusty-Release-Ablauf“ gibt. Ohne das Secret bleibt es beim Freigeben von Hand.
+- `rust-release.yml` weist mit einem signierten Nachweis die Herkunft jeder Datei eines Release nach. Dafür bekommt der Job `release` im Programm `id-token: write` und `attestations: write`. Ohne sie läuft das Release wie bisher.
+- `ablauf/sonar.ps1` begrenzt SonarQube auf 3,5 GB Speicher, damit mehrere Prüfungen zugleich Docker nicht lahmlegen.
+- `look::menu_check` und `look::menu_radio` ersetzen `ui.checkbox` und `ui.radio` in Menüs.
+- `look::BandButton` und `look::band_group` sind ein Menüband mit Symbolen und Text. In einer `menu_bar` werden daraus Menüs mit denselben Einträgen.
+
 ## Neu in 0.4.11
 
 - **Dialoge mit der Tastatur:** Ein Dialog öffnet im ersten Eingabefeld oder auf seinem Hauptknopf, und die Eingabetaste drückt ihn. Fragt er, ob etwas endgültig gelöscht werden soll, liegt sie auf „Abbrechen“. Danach ist man wieder bei dem Knopf, von dem man kam.
