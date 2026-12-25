@@ -9,8 +9,8 @@
 - **Update bei mehreren Fenstern:** Lässt es sich nicht einspielen, weil noch ein anderes Fenster des Programms offen ist, steht das jetzt da, mit dem nächsten Schritt. Installieren zwei Fenster gleichzeitig, kommen sie sich nicht mehr in die Quere.
 - **Update und Virenscanner:** Hält ein Virenscanner die neue Version kurz fest, wartet das Update, statt abzubrechen. Klappt es am Ende nicht, kommt die bisherige Version zurück, und wenn selbst das nicht geht, sagt das Fenster, dass man das Programm neu herunterladen muss.
 - **„Über“ und „Was ist neu?“:** Sie bleiben offen, wenn man sie mit gehaltener Eingabetaste aus dem Menü öffnet. Schließt man sie mit der Tastatur, geht es dort weiter, wo man vorher war.
-- **Update-Fenster mit der Tastatur:** Wer „Was ist neu?“ mit der Eingabetaste schließt und sie noch einmal drückt, installiert nicht mehr versehentlich die neue Version, deren Fenster gerade erschienen ist.
-- **Tastatur besser zu sehen:** Was man mit Tab oder den Pfeiltasten erreicht hat, hat jetzt überall einen deutlichen Rand, auch in aufgeklappten Auswahllisten neben dem ausgewählten Eintrag.
+- **Update-Fenster mit der Tastatur:** Wer „Was ist neu?“ mit der Eingabetaste schließt und sie noch einmal drückt, installiert nicht mehr versehentlich die neue Version, deren Fenster gerade erschienen ist. Geht dieses Fenster nach dem Start auf, während man noch tippt, löst das ebenfalls nichts mehr aus: Außer Esc wirkt darin erst dann eine Taste, wenn man eine Sekunde lang nichts gedrückt hat.
+- **Tastatur besser zu sehen:** Knöpfe und Kästchen, die man mit Tab oder den Pfeiltasten erreicht hat, haben jetzt einen deutlichen Rand, ebenso Einträge in aufgeklappten Auswahllisten und „Lizenztext anzeigen“ im Fenster „Über“. Links werden wie bisher unterstrichen.
 
 ## New
 
@@ -23,15 +23,15 @@
 - **Updating with several windows:** If an update cannot be installed because another window of the program is still open, the message now says so and names the next step. Two windows installing at the same time no longer get in each other's way.
 - **Updates and virus scanners:** If a virus scanner holds the new version for a moment, the update waits instead of giving up. If it does not work out in the end, the version before comes back, and if even that fails, the window says that the program has to be downloaded again.
 - **"About" and "What is new?":** They stay open when opened from the menu with Enter held down. Closed with the keyboard, they take you back to where you were.
-- **Update windows with the keyboard:** Closing "What is new?" with Enter and pressing it once more no longer installs by accident the new version whose window has just appeared.
-- **Keyboard easier to follow:** What you reach with Tab or the arrow keys now has a clear border everywhere, also in open choice lists next to the selected entry.
+- **Update windows with the keyboard:** Closing "What is new?" with Enter and pressing it once more no longer installs by accident the new version whose window has just appeared. If that window comes up after the start while you are still typing, this no longer sets anything off either: apart from Esc, no key works in it until you have pressed nothing for a second.
+- **Keyboard easier to follow:** Buttons and checkboxes you reach with Tab or the arrow keys now have a clear border, and so do entries in open choice lists and "Show the licence text" in the window "About". Links are underlined as before.
 
 ## Für Entwickler
 
 - `look::dialog` setzt den Anfangsfokus selbst und wertet die Eingabetaste aus, auch aus einem Feld heraus. Eigener Code dafür kann weg. Wer Enter im Dialog weiter selbst abfragt, achtet darauf, dass nicht beides etwas auslöst.
 - `look::modal_keyboard` ist neu, für eigene `egui::Modal`: Am Anfang des Inhalts aufgerufen, gibt es den Fokus nach dem Schließen zurück, schließt offene Menüs und lässt gehaltenes Enter nur einmal zählen.
 - Öffnen Knöpfe in Listenzeilen einen Dialog, gehört jede Zeile in `push_id`. Sonst landet der Fokus nach dem Löschen einer Zeile auf dem Nachbarknopf.
-- `look`: Knöpfe und Kästchen mit Fokus oder beim Drücken haben jetzt den Rand in der Textfarbe statt in der Akzentfarbe, wie in den Menüs.
+- `look`: Knöpfe und Kästchen mit Fokus oder beim Drücken haben jetzt den Rand in der Textfarbe statt in der Akzentfarbe, wie in den Menüs. Ein `egui::CollapsingHeader` zeigt den Fokus nur mit `.show_background(true)`.
 - `settings`: Der Schutz unlesbarer Dateien vor dem Überschreiben gilt jetzt für relative und absolute Pfade zu derselben Datei und endet nach gelungenem Speichern. Über Links greift er nicht.
 - `settings`: Muss die Datei direkt beschrieben werden, weil im Ordner keine neue entstehen darf, wird sie vorher nicht mehr geleert. Ein Stromausfall in diesem Moment hinterlässt keine leere Datei.
 - `update`: Eine schon vorhandene `….neu` neben dem Programm wird entfernt und neu angelegt, statt in sie oder durch einen Link in eine fremde Datei zu schreiben. `TEXTS` hat zwei neue Einträge („Another window of the program is in the way. …“ und „The work broke off unexpectedly. …“). Programme mit eigenen Übersetzungen ergänzen sie, sonst steht dort Englisch.
