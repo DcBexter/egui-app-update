@@ -127,7 +127,7 @@ function Test-Updates($mode, $root, $dir, $pathKey) {
   $null = $setup.Handle
   Assert (!$setup.WaitForExit(8000)) 'neue Option: das Setup wartet'
   Save-Screen "neu$($mode.Trim('/'))"
-  $window = [W.U]::FindWindowW('TWizardForm', $null)
+  $window = [W.U]::FindWindowW('TWizardForm', [NullString]::Value)
   $button = [W.U]::FindWindowExW($window, 0, 'TNewButton', '&Install')
   Assert ($button -ne 0) 'mit dem Knopf „Installieren“'
   $null = [W.U]::SendMessageW($button, 0xF5, 0, 0) # BM_CLICK
