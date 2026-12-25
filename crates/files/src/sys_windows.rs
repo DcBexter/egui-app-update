@@ -615,6 +615,11 @@ pub(crate) fn look(parent: &Handle, name: &OsStr) -> io::Result<(File, Info)> {
     Ok((file, info))
 }
 
+/// An open folder as something in the one it is in.
+pub(crate) fn itself(folder: &Handle) -> io::Result<File> {
+    open_wide(folder, &[], FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_DIRECTORY_FILE)
+}
+
 /// The same file, open in a way that lets others move or remove it. As long as it is open, Windows moves none of the
 /// folders it lies in, so its path leads there and nowhere else.
 pub(crate) fn hold(file: File) -> io::Result<Handle> {

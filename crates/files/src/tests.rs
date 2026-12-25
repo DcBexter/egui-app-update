@@ -252,8 +252,35 @@ fn drives_are_never_a_place() {
     for base in places().iter().skip(1) {
         assert!(Place::open_if(base, &|_| true).is_err(), "{base:?} is mounted in a folder");
     }
+    // For the files directly in it, it is one, when the caller says so.
+    let flat = Place::open_flat_if(&root, &|real| real.parent().is_none()).unwrap();
+    let gone = remove(&flat, &|e| !e.is_folder && e.name == "files-test-nothing", Way::ForGood, &GO);
+    assert_eq!((gone.files, gone.skipped.len()), (0, 0));
+    assert!(flat.into_bin(&|_| false, &GO).is_err());
+    for base in places().iter().skip(1) {
+        let file = base.join(format!("files-test-{}-top.log", std::process::id()));
+        for way in [Way::ForGood, Way::Bin] {
+            fs::write(&file, b"12").unwrap();
+            let gone = remove(
+                &Place::open_flat_if(base, &|_| true).unwrap(),
+                &|e| *e.name == *file.file_name().unwrap(),
+                way,
+                &GO,
+            );
+            let stays = u64::from(file.exists());
+            assert_eq!((gone.files, gone.skipped.len() as u64), (1 - stays, stays), "{base:?} {way:?}");
+            assert!(stays == 0 || way == Way::Bin && base.to_string_lossy().starts_with(r"\\"), "{base:?} {way:?}");
+        }
+        let _ = fs::remove_file(&file);
+        let place = Place::open_flat_if(base, &|_| true).unwrap();
+        for (note, entry) in in_bin(&place.real().join(file.file_name().unwrap())) {
+            fs::remove_file(note).unwrap();
+            fs::remove_file(entry).unwrap();
+        }
+    }
     let dir = scratch();
     assert!(Place::open_if(&dir, &|_| false).is_err());
+    assert!(Place::open_flat_if(&dir, &|_| false).is_err());
     assert!(Place::open_if(&dir.join("a.log"), &|_| true).is_err(), "a file is no place");
 }
 
@@ -876,6 +903,37 @@ fn walks_within_walks() {
     assert_eq!(files.into_inner(), 2);
 }
 
+/// However often something is called, the threads stay the same: each new one would have a number of its own.
+#[test]
+fn no_new_threads_for_each_call() {
+    let dir = scratch();
+    for i in 0..300 {
+        fs::create_dir_all(dir.join(format!("d{i}/e"))).unwrap();
+    }
+    let seen = Mutex::new(HashSet::new());
+    let note = || _ = lock(&seen).insert(std::thread::current().id());
+    for round in 0..100 {
+        walk(&dir, &|_| {
+            note();
+            Go::Into
+        });
+        map(&[0; 40], &|_| note());
+        let remove = |way| {
+            let which = |_: &Entry| {
+                note();
+                false
+            };
+            remove(&open(&dir), &which, way, &GO)
+        };
+        remove(Way::ForGood);
+        if round < 5 {
+            remove(Way::Bin);
+        }
+    }
+    let (seen, most) = (lock(&seen).len(), 1 + pool::POOL.most + if cfg!(windows) { 2 } else { 0 });
+    assert!((2..=most).contains(&seen), "{seen} threads, there may be {most}");
+}
+
 #[test]
 fn the_drive_of_the_temp_folder_is_listed() {
     let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
@@ -918,16 +976,32 @@ fn files_go_into_the_recycle_bin() {
     }
 }
 
-/// Removes everything from the bins that came from the scratch folder, and says how many files that were.
+/// Removes everything from the bins that came from the scratch folder, and says how many entries that were.
 fn empty_from_bin(from: &Place) -> u64 {
-    let folder = from.real().file_name().unwrap().to_str().unwrap();
+    let entries = in_bin(from.real());
+    for (note, entry) in &entries {
+        fs::remove_file(note).unwrap();
+        if entry.is_dir() {
+            fs::remove_dir_all(entry).unwrap();
+        } else {
+            #[cfg(windows)]
+            read_only(entry, false);
+            fs::remove_file(entry).unwrap();
+        }
+    }
+    entries.len() as u64
+}
+
+/// The entries of the bins that came from the scratch folder, each with its note.
+fn in_bin(from: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let folder = from.file_name().unwrap().to_str().unwrap();
     let mark = if cfg!(windows) { folder.encode_utf16().flat_map(u16::to_le_bytes).collect() } else { folder.into() };
     let mark: Vec<u8> = mark;
     let mut notes = Vec::new();
     #[cfg(windows)]
     {
         // One folder per user, on FAT one for all.
-        let bin = from.real().ancestors().last().unwrap().join("$Recycle.Bin");
+        let bin = from.ancestors().last().unwrap().join("$Recycle.Bin");
         let users = fs::read_dir(&bin).into_iter().flatten().map(|user| user.unwrap().path());
         for folder in users.chain([bin]) {
             notes.extend(fs::read_dir(folder).into_iter().flatten().map(|note| note.unwrap().path()));
@@ -935,7 +1009,7 @@ fn empty_from_bin(from: &Place) -> u64 {
         notes.retain(|note| note.file_name().unwrap().to_str().unwrap().starts_with("$I"));
     }
     #[cfg(unix)]
-    for trash in from.real().ancestors().map(|top| {
+    for trash in from.ancestors().map(|top| {
         // SAFETY: only returns a number
         top.join(format!(".Trash-{}", unsafe { libc::geteuid() }))
     }) {
@@ -948,18 +1022,187 @@ fn empty_from_bin(from: &Place) -> u64 {
     notes.sort();
     notes.dedup();
     notes.retain(|note| fs::read(note).is_ok_and(|text| text.windows(mark.len()).any(|part| part == mark)));
-    for note in &notes {
+    let entry = |note: &PathBuf| {
         let name = note.file_name().unwrap().to_str().unwrap();
-        let file = match name.strip_prefix("$I") {
+        match name.strip_prefix("$I") {
             Some(rest) => note.with_file_name(format!("$R{rest}")),
             None => note.ancestors().nth(2).unwrap().join("files").join(name.strip_suffix(".trashinfo").unwrap()),
+        }
+    };
+    notes.into_iter().map(|note| (note.clone(), entry(&note))).collect()
+}
+
+/// Everything below a folder: names, what they are, and what is in the files. Of links only that they are some.
+fn content(folder: &Path) -> Vec<(PathBuf, String)> {
+    let found = Mutex::new(Vec::new());
+    walk(folder, &|e| {
+        let path = e.folder.join(e.name);
+        let what = match () {
+            () if e.is_link => "link".into(),
+            () if e.is_folder => "folder".into(),
+            () => fs::read_to_string(&path).unwrap(),
         };
-        fs::remove_file(note).unwrap();
-        #[cfg(windows)]
-        read_only(&file, false);
-        fs::remove_file(file).unwrap();
+        lock(&found).push((path.strip_prefix(folder).unwrap().to_path_buf(), what));
+        Go::Into
+    });
+    let mut found = found.into_inner().unwrap();
+    found.sort();
+    found
+}
+
+/// Into the real bin as well: a folder with files, a link and an empty folder is one entry there, and looks as before.
+/// On a drive without a bin it stays as it was.
+#[test]
+fn folders_go_into_the_recycle_bin_as_a_whole() {
+    if !system_tests() {
+        return;
     }
-    notes.len() as u64
+    for base in places() {
+        let (dir, outside) = (scratch_in(&base), scratch());
+        // FAT knows no links.
+        let links = u64::from(point_at(&dir.join("sub/link"), &outside));
+        read_only(&dir.join("sub/keep.txt"), true);
+        let before = content(&dir);
+        let place = open(&dir);
+        let real = place.real().to_path_buf();
+        let sum = measure(&dir, &GO);
+        let done = place.into_bin(&|_| true, &GO);
+        let entries = in_bin(&real);
+        if base.to_string_lossy().starts_with(r"\\") {
+            let stays = done.err().unwrap();
+            assert_eq!((stays.place.real(), stays.why.unwrap().path), (&*real, real.clone()));
+            assert_eq!((entries.len(), content(&dir)), (0, before), "a share has no bin");
+        } else {
+            let gone = done.unwrap_or_else(|stays| panic!("{base:?}: {:?}", stays.why));
+            assert_eq!((gone.files, gone.folders, gone.links), (3, 3, links), "{base:?}");
+            assert_eq!((gone.bytes, gone.on_disk, gone.skipped.len()), (sum.bytes, sum.on_disk, 0), "{base:?}");
+            assert!(!dir.exists() && entries.len() == 1, "{base:?}: {entries:?}");
+            assert_eq!(content(&entries[0].1), before, "{base:?}");
+            fs::create_dir(&*dir).unwrap();
+            assert_eq!(empty_from_bin(&open(&dir)), 1);
+        }
+        assert_eq!(measure(&outside, &GO).files, 3);
+        #[cfg(windows)]
+        let _ = fs::exists(dir.join("sub/keep.txt")).unwrap().then(|| read_only(&dir.join("sub/keep.txt"), false));
+    }
+}
+
+/// Whatever keeps a folder from going as a whole, it is said, and nothing is touched.
+#[test]
+fn folders_that_cannot_go_as_a_whole_stay() {
+    let dir = scratch();
+    let before = content(&dir);
+    let stays = |which: &(dyn Fn(&Entry) -> bool + Sync), stop: &AtomicBool| {
+        let stays = open(&dir).into_bin(which, stop).err().unwrap();
+        assert_eq!(content(&dir), before);
+        stays.why.map(|skip| (skip.path, skip.why))
+    };
+    assert_eq!(stays(&|e| e.is_folder || is_log(e), &GO), None);
+    assert_eq!(stays(&|e| e.name != "empty", &GO), None);
+    let real = open(&dir).real().to_path_buf();
+    assert_eq!(stays(&|_| true, &AtomicBool::new(true)), Some((real.clone(), Why::Stopped)));
+    let flat = open(&dir).flat().into_bin(&|_| true, &GO).err().unwrap();
+    assert!(flat.why.is_none() && before == content(&dir), "it holds folders, which `flat` does not take");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("sub/b.log")).unwrap();
+        assert_eq!(stays(&|_| true, &GO), Some((real.join("sub").join("b.log"), Why::Locked)));
+        drop(held);
+    }
+    #[cfg(unix)]
+    {
+        let socket = std::os::unix::net::UnixListener::bind(dir.join("socket")).unwrap();
+        let stays = open(&dir).into_bin(&|_| true, &GO).err().unwrap();
+        assert_eq!(stays.why, Some(Skip { path: real.join("socket"), why: Why::Special }));
+        drop(socket);
+    }
+}
+
+/// While its content is looked at, a link takes the place of the folder. The link stays, and so does what it leads to.
+#[test]
+fn a_folder_swapped_for_a_link_stays() {
+    let (dir, outside) = (scratch(), scratch());
+    let (sub, aside) = (dir.join("sub"), dir.join("aside"));
+    let swap = |e: &Entry| {
+        if e.name == "empty" {
+            fs::rename(&sub, &aside).unwrap();
+            assert!(point_at(&sub, &outside));
+        }
+        true
+    };
+    let place = open(&sub);
+    let real = place.real().to_path_buf();
+    let stays = place.into_bin(&swap, &GO).err().unwrap();
+    assert_eq!(stays.why.unwrap().path, real);
+    assert!(sub.join("a.log").exists() && aside.join("empty").exists());
+    assert_eq!((measure(&outside, &GO).files, measure(&aside, &GO).files), (3, 2));
+    unlink(&sub);
+}
+
+/// The same at any moment, also right before the move, and with a folder inside: only with the real bin.
+#[test]
+fn swapped_links_on_the_way_into_the_bin() {
+    if !system_tests() {
+        return;
+    }
+    let (dir, outside) = (scratch(), scratch());
+    let (sub, aside, inner) = (dir.join("sub"), dir.join("aside"), dir.join("sub/inner"));
+    let done = AtomicBool::new(false);
+    let mut went = 0;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Relaxed) {
+                if fs::rename(&sub, &aside).is_ok() {
+                    point_at(&sub, &outside);
+                    std::thread::yield_now();
+                    unlink(&sub);
+                    let _ = fs::rename(&aside, &sub);
+                }
+                point_at(&inner, &outside);
+                unlink(&inner);
+            }
+        });
+        for _ in 0..60 {
+            let _ = fs::create_dir_all(dir.join("sub"));
+            let _ = fs::write(dir.join("sub/new.log"), b"1");
+            if let Ok(place) = Place::open_if(&sub, &|_| true) {
+                went += u32::from(place.into_bin(&|_| true, &GO).is_ok());
+            }
+        }
+        done.store(true, Relaxed);
+    });
+    println!("{went} of 60 went into the bin");
+    for (_, entry) in in_bin(open(&dir).real()) {
+        assert!(!fs::symlink_metadata(&entry).unwrap().is_symlink(), "never the link in place of the folder");
+    }
+    assert_eq!(measure(&outside, &GO).files, 3);
+    empty_from_bin(&open(&dir));
+    unlink(&inner);
+}
+
+/// More than the bin of a small drive takes: it stays or it is in the bin, but it is never gone. The CI has such drives.
+#[test]
+fn folders_too_large_for_the_bin_are_not_lost() {
+    if !system_tests() {
+        return;
+    }
+    for base in places().iter().skip(1) {
+        let dir = scratch_in(base);
+        for name in ["large", "sub/large"] {
+            let written = fs::write(dir.join(name), vec![1; 30 << 20]);
+            written.unwrap_or_else(|e| panic!("{base:?}: {e}"));
+        }
+        let before = measure(&dir, &GO);
+        let place = open(&dir);
+        let real = place.real().to_path_buf();
+        let done = place.into_bin(&|_| true, &GO);
+        println!("{base:?}: {:?}", done.as_ref().map_err(|stays| &stays.why));
+        let there = if done.is_ok() { in_bin(&real)[0].1.clone() } else { dir.to_path_buf() };
+        assert_eq!(measure(&there, &GO).bytes, before.bytes, "{base:?}");
+        let _ = fs::create_dir(&*dir);
+        empty_from_bin(&open(&dir));
+    }
 }
 
 /// Files of a cloud folder are counted with what they take up here, never fetched and never removed.

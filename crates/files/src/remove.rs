@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use crate::bin::{self, Bin};
-use crate::pool::{Start, lock, spread, threads};
-use crate::{Entry, FileId, Info, open_plain, sys};
+use crate::pool::{POOL, Pool, lock, spread, threads};
+use crate::{Dir, Entry, FileId, From, Info, open_plain, sys};
 
 /// Where removal may happen. The folder stays open as long as the place lives, and removal works from that handle.
 pub struct Place {
@@ -26,15 +26,25 @@ impl Place {
     /// Refused whatever `allowed` says are `..`, a link as the last part, and the root of a drive, also of one that is
     /// mounted in a folder.
     pub fn open_if(folder: &Path, allowed: &dyn Fn(&Path) -> bool) -> io::Result<Place> {
+        Place::open(folder, allowed, true)
+    }
+
+    /// The same for what lies directly in the folder, as after `flat`. So it may also be the root of a drive, and
+    /// whoever does not want that has to say so in `allowed`.
+    pub fn open_flat_if(folder: &Path, allowed: &dyn Fn(&Path) -> bool) -> io::Result<Place> {
+        Place::open(folder, allowed, false)
+    }
+
+    fn open(folder: &Path, allowed: &dyn Fn(&Path) -> bool, deep: bool) -> io::Result<Place> {
         if folder.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "parent references are not allowed"));
         }
         let handle = open_plain(folder)?;
         let real = sys::real_path(&handle)?;
-        if real.parent().is_none() || sys::is_root(&handle)? || !allowed(&real) {
+        if deep && (real.parent().is_none() || sys::is_root(&handle)?) || !allowed(&real) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "protected folder"));
         }
-        Ok(Place { handle, real, deep: true })
+        Ok(Place { handle, real, deep })
     }
 
     /// Only what lies directly in the folder: `remove` does not look into its subfolders.
@@ -52,6 +62,72 @@ impl Place {
     pub fn remove_empty(self) -> io::Result<()> {
         sys::delete_place(self.handle)
     }
+
+    /// Puts the folder itself into the recycle bin, in one move and as one entry, with everything in it: also its empty
+    /// folders, and links as what they are, never what they lead to.
+    ///
+    /// Only when `which` accepts every single entry in it, and `remove` would leave none of them alone. Otherwise, and
+    /// when the bin does not take the folder (too large, none on this drive, a file in it is open), nothing has changed
+    /// and `Stays` gives the place back, for example for `remove`. Nothing is ever removed for good instead.
+    ///
+    /// `which` is asked about each entry once, and `Entry::last` is not set. What a program puts into the folder after
+    /// that goes into the bin as well.
+    pub fn into_bin(self, which: &(dyn Fn(&Entry) -> bool + Sync), stop: &AtomicBool) -> Result<Gone, Stays> {
+        let stays = |e: io::Error| Some(Skip { path: self.real.clone(), why: why_of(&e) });
+        let gone = self.accepted(which, stop).and_then(|gone| self.recycle().map(|()| gone).map_err(stays));
+        gone.map_err(|why| Stays { place: self, why })
+    }
+
+    /// Looks at everything in the folder and says what will be gone with it. The error is that of `Stays`.
+    fn accepted(&self, which: &(dyn Fn(&Entry) -> bool + Sync), stop: &AtomicBool) -> Result<Gone, Option<Skip>> {
+        let itself = |why| Some(Skip { path: self.real.clone(), why });
+        let failed = |e: io::Error| itself(why_of(&e));
+        if let Some(why) = keep(&sys::info(&self.handle).map_err(failed)?) {
+            return Err(itself(why));
+        }
+        let from = From::Open(sys::reopen(&self.handle).map_err(failed)?);
+        let root = Dir { path: self.real.clone(), name: OsString::new(), from, id: 0 };
+        let _many = sys::many_handles();
+        let job = Job { which, way: Way::Bin, stop, deep: self.deep, linked: Mutex::default() };
+        let (halt, first) = (AtomicBool::new(false), Mutex::new(None));
+        let work = |dir: Dir, gone: &mut Gone, found: &mut Vec<Dir>| {
+            if let Err(why) = job.accepts(dir, gone, found) {
+                lock(&first).get_or_insert(why);
+                halt.store(true, Ordering::Relaxed);
+            }
+        };
+        let parts = spread(&POOL, vec![root], &halt, threads(), &Gone::default, &work);
+        match first.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            _ if job.stopped() => Err(itself(Why::Stopped)),
+            Some(why) => Err(why),
+            None => {
+                let mut gone = job.total(parts);
+                gone.folders += 1;
+                Ok(gone)
+            }
+        }
+    }
+
+    /// Moves the folder into the bin, by way of the one it is in.
+    fn recycle(&self) -> io::Result<()> {
+        let (Some(parent), Some(name), false) =
+            (self.real.parent(), self.real.file_name(), sys::is_root(&self.handle)?)
+        else {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        };
+        let folder = sys::open_path(parent)?;
+        let take = || Bin::open(&folder, parent)?.take(&folder, name, sys::itself(&self.handle)?);
+        let done = Mutex::new(Ok(()));
+        bin::run(&|_| *lock(&done) = take());
+        done.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The folder is where it was, see `Place::into_bin`.
+pub struct Stays {
+    pub place: Place,
+    /// What stood in the way. `None` when `which` did not accept something.
+    pub why: Option<Skip>,
 }
 
 /// How a file leaves the disk.
@@ -127,30 +203,23 @@ impl Gone {
 /// Several threads work at once. Each folder is held open while it is worked on, and every file is checked once more
 /// right before it goes. `Way::Bin` is for files: folders are empty by then and links hold nothing, so they simply go.
 pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, stop: &AtomicBool) -> Gone {
-    let mut total = Gone::default();
     let root = match sys::reopen(&place.handle) {
         Ok(root) => root,
         Err(e) => {
-            total.skipped.push(Skip { path: place.real.clone(), why: why_of(&e) });
-            return total;
+            let skipped = vec![Skip { path: place.real.clone(), why: why_of(&e) }];
+            return Gone { skipped, ..Gone::default() };
         }
     };
     let _many = sys::many_handles();
-    let root = Node {
+    let root = Arc::new(Node {
         handle: RwLock::new(Some(root)),
         path: place.real.clone(),
         name: OsString::new(),
         parent: None,
         wanted: false,
         todo: AtomicUsize::new(1),
-    };
+    });
     let job = Job { which, way, stop, deep: place.deep, linked: Mutex::default() };
-    // The recycle bin of Windows needs COM on each thread, in a kind the caller's thread may not have.
-    let (start, threads) = match way {
-        Way::Bin => (Start::Elsewhere, threads().min(bin::THREADS)),
-        Way::ForGood => (Start::Here, threads()),
-    };
-    let _ready = (way == Way::Bin).then(bin::ready);
     let work = |work: Work, gone: &mut Gone, found: &mut Vec<Work>| match work {
         Work::Folder(node) => job.folder(node, gone, found),
         Work::Files(node, names) => {
@@ -158,19 +227,16 @@ pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, 
             job.release(node, gone);
         }
     };
-    for part in spread(vec![Work::Folder(Arc::new(root))], stop, threads, start, &Gone::default, &work) {
-        total.files += part.files;
-        total.folders += part.folders;
-        total.links += part.links;
-        total.bytes += part.bytes;
-        total.on_disk += part.on_disk;
-        total.skipped.extend(part.skipped);
+    let parts = Mutex::new(Vec::new());
+    let run = |pool: &'static Pool| {
+        let root = vec![Work::Folder(root.clone())];
+        *lock(&parts) = spread(pool, root, stop, threads(), &Gone::default, &work);
+    };
+    match way {
+        Way::Bin => bin::run(&run),
+        Way::ForGood => run(&POOL),
     }
-    let linked = job.linked.into_inner().unwrap_or_else(PoisonError::into_inner);
-    for file in linked.values().filter(|file| file.gone >= file.names) {
-        total.bytes += file.bytes;
-        total.on_disk += file.on_disk;
-    }
+    let mut total = job.total(parts.into_inner().unwrap_or_else(PoisonError::into_inner));
     if stop.load(Ordering::Relaxed) {
         total.skipped.push(Skip { path: place.real.clone(), why: Why::Stopped });
     }
@@ -236,6 +302,71 @@ struct Job<'a> {
 impl Job<'_> {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// What all threads did together.
+    fn total(&self, parts: Vec<Gone>) -> Gone {
+        let mut total = Gone::default();
+        for part in parts {
+            total.files += part.files;
+            total.folders += part.folders;
+            total.links += part.links;
+            total.bytes += part.bytes;
+            total.on_disk += part.on_disk;
+            total.skipped.extend(part.skipped);
+        }
+        for file in lock(&self.linked).values().filter(|file| file.gone >= file.names) {
+            total.bytes += file.bytes;
+            total.on_disk += file.on_disk;
+        }
+        total
+    }
+
+    /// Asks about everything directly in a folder that is to go as a whole, and counts it as gone. The error is that of
+    /// `Stays`, for the first that has to stay.
+    fn accepts(&self, dir: Dir, gone: &mut Gone, found: &mut Vec<Dir>) -> Result<(), Option<Skip>> {
+        let stays = |name: &OsStr, why| Some(Skip { path: dir.path.join(name), why });
+        let failed = |name: &OsStr, e: io::Error| stays(name, why_of(&e));
+        let opened = match dir.from {
+            From::Open(handle) => Ok(handle),
+            From::Parent(parent) => sys::open_folder(&parent, &dir.name),
+        };
+        let look = opened.and_then(|handle| Ok((sys::info(&handle)?, Arc::new(handle))));
+        let (info, handle) = look.map_err(|e| Some(Skip { path: dir.path.clone(), why: why_of(&e) }))?;
+        if info.link {
+            return Err(Some(Skip { path: dir.path.clone(), why: Why::Link }));
+        }
+        let mut entry = |name: &OsStr, info: Option<&Info>| {
+            if self.stopped() {
+                return Err(None);
+            }
+            let mut info = *info.ok_or_else(|| stays(name, Why::Denied))?;
+            let mut linked = None;
+            if !info.enters() {
+                // The listing of Windows may be old, and does not know everything.
+                let (file, now) = sys::look(&handle, name).map_err(|e| failed(name, e))?;
+                info = now;
+                linked = self.linked(&file, &mut info);
+            }
+            if !(self.which)(&Entry::new(&dir.path, name, &info)) || info.enters() && !self.deep {
+                return Err(None);
+            }
+            if let Some(why) = keep(&info) {
+                return Err(stays(name, why));
+            }
+            if info.enters() {
+                let (path, from) = (dir.path.join(name), From::Parent(handle.clone()));
+                found.push(Dir { path, name: name.to_os_string(), from, id: 0 });
+            }
+            self.count(Ok(()), &dir.path, name, &info, linked, gone);
+            Ok(())
+        };
+        let mut all = Ok(());
+        let listed = sys::list(&handle, &sys::Volume::default(), &mut |name, info| {
+            all = entry(name, info);
+            all.is_ok()
+        });
+        all.and(listed.map_err(|e| Some(Skip { path: dir.path.clone(), why: why_of(&e) })))
     }
 
     /// Opens a folder and lists it. Its files go, its subfolders are left for later in `found`.

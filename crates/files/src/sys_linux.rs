@@ -209,6 +209,11 @@ pub(crate) fn look(parent: &Handle, name: &OsStr) -> io::Result<(File, Info)> {
     ask(parent.as_raw_fd(), &child_name(name)?).map(|found| (file_id(&found), child_of(&found)))
 }
 
+/// An open folder as something in the one it is in.
+pub(crate) fn itself(folder: &Handle) -> io::Result<File> {
+    ask(folder.as_raw_fd(), c"").map(|found| file_id(&found))
+}
+
 /// Tells a file apart from all others. The names it has share this.
 pub(crate) fn id(file: &File) -> Option<FileId> {
     Some(*file)

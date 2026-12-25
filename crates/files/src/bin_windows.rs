@@ -21,19 +21,23 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{Error, HSTRING};
 
+use crate::pool::Pool;
 use crate::sys::{self, File, Handle};
 
-/// More threads only wait for each other in the bin: with four of them, 20,000 files of one folder took more than twice
-/// as long.
-pub(crate) const THREADS: usize = 2;
+/// The shell needs COM, in a kind that the caller's thread may not have, nor one of `POOL` after the program worked with
+/// COM on it. So the bin has its own. More than two only wait for each other: with four of them, 20,000 files of one
+/// folder took more than twice as long.
+static THREADS: Pool = Pool::new(2);
+
+/// Runs what puts files into the bin, on a thread that can.
+pub(crate) fn run(work: &(dyn Fn(&'static Pool) + Sync)) {
+    // SAFETY: undone when this is dropped
+    let _ready = Ready(unsafe { CoIncrementMTAUsage() }.ok());
+    THREADS.elsewhere(&|| work(&THREADS));
+}
 
 /// Keeps COM loaded while files go into the bin. Otherwise it would be unloaded and loaded again for every folder.
-pub(crate) struct Ready(Option<CO_MTA_USAGE_COOKIE>);
-
-pub(crate) fn ready() -> Ready {
-    // SAFETY: undone when this is dropped
-    Ready(unsafe { CoIncrementMTAUsage() }.ok())
-}
+struct Ready(Option<CO_MTA_USAGE_COOKIE>);
 
 impl Drop for Ready {
     fn drop(&mut self) {
@@ -85,7 +89,7 @@ impl Bin {
         }
     }
 
-    /// Moves a file of the folder into the bin. `file` is the one that was checked.
+    /// Moves a file of the folder into the bin, or a folder in it with all that is in there. `file` is the one that was checked.
     pub(crate) fn take(&self, folder: &Handle, name: &OsStr, file: File) -> io::Result<()> {
         let held = sys::hold(file)?;
         if sys::real_path(&held)?.as_os_str() != self.path.join(name).as_os_str() {
