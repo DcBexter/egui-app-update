@@ -3,7 +3,7 @@
 #   TEIL=gross (Standard): das große Paket installieren, starten, entfernen, danach dasselbe Programm aus dem Archiv,
 #                          dessen Bibliotheken noch vom Paket da sind.
 #   TEIL=klein:            das Paket fürs Terminal (TERMINAL) in einem Container ohne das große Paket installieren,
-#                          prüfen, dass es keine Fenster-Bibliothek verlangt, mit --version starten und entfernen.
+#                          prüfen, dass es keine Fenster-Bibliothek verlangt, mit --help starten und entfernen.
 # Ohne GUI=ja (RHEL 10 hat kein Xvfb) startet das Programm nur im Terminal.
 set -eux
 if command -v apt-get; then
