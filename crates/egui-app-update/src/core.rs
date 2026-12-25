@@ -397,7 +397,13 @@ fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
 fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
     let (new, old) = (with_ending(exe, ".neu"), with_ending(exe, ".alt"));
     let write = || {
-        let mut file = std::fs::File::create(&new)?;
+        // one left there may belong to someone else or be a link to another file: writing would go there
+        if let Err(error) = std::fs::remove_file(&new)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        let mut file = std::fs::File::create_new(&new)?;
         file.write_all(data)?;
         // without it a power cut can leave an empty file under the right name
         file.sync_all()
@@ -616,6 +622,17 @@ mod tests {
             assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         }
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_link_left_in_the_way_is_not_written_to() {
+        let folder = tempfile::tempdir().unwrap();
+        let (exe, other) = (folder.path().join("my-tool"), folder.path().join("other"));
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::write(&other, "keep").unwrap();
+        std::fs::hard_link(&other, with_ending(&exe, ".neu")).unwrap();
+        replace(&exe, NEW).unwrap();
+        assert_eq!((std::fs::read(&other).unwrap(), std::fs::read(&exe).unwrap()), (b"keep".to_vec(), NEW.to_vec()));
     }
 
     #[test]
