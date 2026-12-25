@@ -197,8 +197,9 @@ impl egui::Plugin for Keyboard {
         let ctx = ui.ctx();
         let (viewport, pass) = (ctx.viewport_id(), ctx.cumulative_pass_nr());
         let closed = |dialog: &mut Dialog| dialog.viewport == viewport && dialog.last_pass != pass;
-        let closed: Vec<Dialog> = self.dialogs.extract_if(.., closed).collect();
-        for dialog in closed.iter().filter(|dialog| dialog.opener.is_some()) {
+        // of several at once the first one: what has opened the others is gone with it
+        let first = self.dialogs.extract_if(.., closed).min_by_key(|dialog| dialog.first_pass);
+        if let Some(dialog) = first.filter(|dialog| dialog.opener.is_some()) {
             let next = |next: &&mut Dialog| next.viewport == viewport && next.first_pass == pass;
             if let Some(next) = self.dialogs.iter_mut().find(next) {
                 next.opener = dialog.opener;
@@ -483,6 +484,23 @@ mod tests {
         }
         assert!(rig.state().pressed.is_empty() && rig.get_by_label("Remove").is_focused());
         press(&mut rig, Key::Escape);
+        assert!(!rig.state().open && rig.get_by_label("Open").is_focused());
+    }
+
+    #[test]
+    fn two_dialogs_closed_at_once_give_the_focus_back_to_the_program() {
+        let mut rig = rig(|ui, state| {
+            state.open |= ui.button("Open").clicked();
+            if state.open {
+                dialog(ui.ctx(), "Name", 400.0, |ui| state.step += button(ui, "Cancel").clicked() as usize);
+            }
+            if state.step == 1 && dialog(ui.ctx(), "Discard?", 400.0, |ui| main_button(ui, "Yes").clicked()).inner {
+                (state.open, state.step) = (false, 0);
+            }
+        });
+        [Key::Tab, Key::Enter, Key::Tab, Key::Enter].iter().for_each(|key| press(&mut rig, *key));
+        assert!(rig.get_by_label("Yes").is_focused());
+        press(&mut rig, Key::Enter);
         assert!(!rig.state().open && rig.get_by_label("Open").is_focused());
     }
 
