@@ -130,6 +130,10 @@ pub const TEXTS: &[(&str, &str)] = &[
         "Das Programm lädt die neue Version und startet dann von selbst neu. Alle Einstellungen bleiben erhalten.",
     ),
     ("The version before stays.", "Die bisherige Version bleibt installiert."),
+    (
+        "The work broke off unexpectedly. Please try again.",
+        "Die Arbeit ist unerwartet abgebrochen. Bitte noch einmal versuchen.",
+    ),
     ("Unexpected answer from GitHub:", "Unerwartete Antwort von GitHub:"),
     ("Up to date", "Alles aktuell"),
     ("Version {}", "Version {}"),

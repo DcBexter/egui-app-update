@@ -189,7 +189,10 @@ impl Updater {
         let answer = match self.job.as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => return event,
             Some(Ok(answer)) => answer,
-            Some(Err(TryRecvError::Disconnected)) => Answer::Installed(Err("panic".into())),
+            // the work panicked, whichever it was
+            Some(Err(TryRecvError::Disconnected)) => {
+                Answer::Installed(Err(self.program.text("The work broke off unexpectedly. Please try again.", &[])))
+            }
         };
         self.job = None;
         match answer {
@@ -233,12 +236,16 @@ impl Updater {
             let space = ctx.content_rect().size() - vec2(80.0, 80.0);
             // room for the same text where the program writes larger than egui does by itself
             let larger = (egui::TextStyle::Body.resolve(ui.style()).size / 13.0).max(1.0);
-            let width = if matches!(window, Window::News(_)) { 760.0 } else { 460.0 };
+            let width = if matches!(window, Window::News(_)) { 760.0 } else { 480.0 };
             ui.set_width(space.x.min(width * larger));
             // in a small window everything can still be reached; by itself egui takes 400 at most
             let height = space.y.max(100.0);
             ui.set_max_height(height);
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            // a floating bar is only there while the mouse moves, and then nobody knows that there is more
+            let handle = &mut ui.spacing_mut().scroll.dormant_handle_opacity;
+            *handle = handle.max(0.6);
+            // sideways only for what cannot wrap, such as a long link; it would push the window over its edges
+            egui::ScrollArea::both().max_height(height).show(ui, |ui| {
                 match &window {
                     Window::About => stay = self.about(ui, logo, settings, &mut event),
                     Window::Newer => stay = self.newer_window(ui, settings, &mut event),
@@ -443,7 +450,9 @@ fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut 
             .text("If a new version causes trouble, an earlier one can be installed here. All settings are kept.", &[]),
     );
     ui.add_space(step::S);
-    egui::ScrollArea::vertical().id_salt("versions").max_height(320.0).show(ui, |ui| {
+    // as wide as the window, or the bar lies on the buttons
+    let area = egui::ScrollArea::vertical().id_salt("versions").max_height(320.0).auto_shrink([false, true]);
+    area.show(ui, |ui| {
         egui::Grid::new("versions").num_columns(3).striped(true).spacing([step::XL, step::S]).show(ui, |ui| {
             for release in versions {
                 ui.strong(&release.version);
@@ -685,7 +694,22 @@ mod tests {
                     let place = rig.get_by_label(label).rect().x_range();
                     assert!(place.min >= 0.0 && place.max <= size[0], "{density:?}, {label}: {place:?}");
                 }
+                // the 40 of `space` stay: a long link does not push the window over the edges
+                let left = rig.get_by_label(labels[0]).rect().left();
+                assert!(left > 39.0, "{density:?}, {}: {left}", labels[0]);
             }
+        }
+    }
+
+    #[test]
+    fn the_buttons_about_the_program_are_in_one_row() {
+        for density in [Density::Compact, Density::Normal] {
+            let mut rig = rig(Updater::open_about, Settings::default());
+            egui_look::set_up(&rig.ctx, density);
+            rig.set_size([900.0, 900.0].into());
+            rig.run_steps(3);
+            let [first, last] = ["Schließen", "Was ist neu?"].map(|label| rig.get_by_label(label).rect().top());
+            assert_eq!(first, last, "{density:?}");
         }
     }
 
@@ -748,6 +772,18 @@ mod tests {
         let failed = answer(Answer::Installed(Err("kaputt".into())));
         failed.get_by_label("kaputt");
         assert!(failed.state().events.is_empty());
+    }
+
+    #[test]
+    fn work_that_panics_says_so_in_the_language_of_the_person() {
+        let open = |updater: &mut Updater| {
+            updater.window = Some(Window::Busy("…".into()));
+            updater.job = Some(channel().1);
+        };
+        let mut rig = rig(open, Settings::default());
+        rig.get_by_label("Die Arbeit ist unerwartet abgebrochen. Bitte noch einmal versuchen.");
+        click(&mut rig, "OK");
+        assert!(!is_open(&rig));
     }
 
     #[test]
