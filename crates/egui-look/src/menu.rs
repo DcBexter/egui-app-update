@@ -52,12 +52,13 @@ pub fn menu_button<'a, R>(
 }
 
 /// Whether a menu that was opened with the keyboard has just been closed with it. egui forgets the focus then, and Tab
-/// would start again at the top of the window. After the mouse nothing may have the focus, or the keys of the program
-/// stay without effect.
+/// would start again at the top of the window. Only a button that had the focus gets it back: after the mouse or a click
+/// of a screen reader nothing may have it, or the keys of the program stay without effect.
 fn closed_by_keyboard(ui: &Ui, button: &Response) -> bool {
     let key = button.id.with("opened with the keyboard");
     let before = ui.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or_default();
-    let by_keyboard = if button.clicked() { !button.clicked_by(PointerButton::Primary) } else { before };
+    let by_keyboard =
+        if button.clicked() { button.has_focus() && !button.clicked_by(PointerButton::Primary) } else { before };
     let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(button));
     if open {
         ui.data_mut(|data| data.insert_temp(key, by_keyboard));
@@ -299,6 +300,11 @@ mod tests {
         assert_eq!((is_open(&rig), focus(&rig)), (false, None));
         click(&mut rig, "File");
         keys(&mut rig, &[ArrowDown, Enter]);
+        assert_eq!((is_open(&rig), focus(&rig)), (false, None));
+        rig.get_by_label("File").click_accesskit();
+        rig.run_steps(5);
+        assert!(is_open(&rig));
+        keys(&mut rig, &[Escape]);
         assert_eq!((is_open(&rig), focus(&rig)), (false, None));
         keys(&mut rig, &[Tab, Enter]);
         click(&mut rig, "Row 1");
