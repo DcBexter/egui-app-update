@@ -17,7 +17,7 @@ Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. 
 
 ## Linux
 
-**Übersetzt** wird in AlmaLinux 9 ([`bauen/Dockerfile`](bauen/Dockerfile)). Dessen glibc 2.34 ist die Mindestversion, die Pakete laufen also ab RHEL 9, Debian 12 und Ubuntu 22.04. Braucht ein Programm beim Bauen mehr als C, C++, CMake, Make, Git und Perl, kommt es in dieses Abbild.
+**Übersetzt** wird in AlmaLinux 9 ([`bauen/Dockerfile`](bauen/Dockerfile)). Dessen glibc 2.34 ist die Mindestversion, die Pakete laufen also ab RHEL 9, Debian 12 und Ubuntu 22.04. Braucht ein Programm beim Bauen mehr als C, C++, CMake und Make, kommt es in dieses Abbild.
 
 **Probiert** werden die Pakete auf Ubuntu 22.04, Debian 12, AlmaLinux 9 und 10 und den neuesten Fedora und openSUSE, überall mit Fenster.
 
