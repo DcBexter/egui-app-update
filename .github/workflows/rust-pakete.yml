@@ -50,7 +50,7 @@ on:
         type: string
         default: ''
       terminal:
-        description: Name des Terminalprogramms aus target/release, etwa platzwart-cli. Bekommt zusätzlich ein Paket <programm>-cli ohne Fenster-Bibliotheken, für Server.
+        description: Programmdatei fürs Terminal aus target/release, immer <programm>-cli. Sie kommt ins Paket und zusätzlich in ein eigenes ohne Fenster-Bibliotheken, für Server.
         type: string
         default: ''
 
@@ -96,27 +96,16 @@ jobs:
         run: 'fsutil 8dot3name set C: 1'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # sonst kämen C-Bibliotheken von einem neueren Ubuntu herein, die hier nicht passen
+          # getrennt von dem, was der Runner selbst übersetzt: Dessen C-Bibliotheken verlangen eine neuere glibc
           key: ${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # nach dem Cache, dessen Schlüssel sonst mit jeder Version wechselt
       - name: Version eintragen
         run: python .gemeinsam/ablauf/version.py eintragen "$VERSION"
-      # Linux baut im AlmaLinux 9: Dessen glibc 2.34 ist die älteste, die RHEL 9 und 10 und alle neueren Systeme haben
-      - name: Abbild zum Bauen (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          docker build -q -t bauen-almalinux9 .gemeinsam/ablauf/bauen
-      - name: Bauen
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            # rustup und cargo des Runners, nur der Rest läuft im Abbild; die Mindestversion folgt aus dem Abbild
-            docker run --rm -u "$(id -u):$(id -g)" -v "$HOME:$HOME" -w "$PWD" -e HOME \
-              -e PATH="$HOME/.cargo/bin:/usr/bin:/bin" -e RUSTUP_HOME -e CARGO_HOME \
-              bauen-almalinux9 cargo build --workspace --release --locked
-          else
-            cargo build --workspace --release --locked
-          fi
+      - if: runner.os == 'Windows'
+        run: cargo build --workspace --release --locked
+      - if: runner.os == 'Linux'
+        run: sh .gemeinsam/ablauf/linux-bauen.sh
       - name: Lizenztexte der Bibliotheken sammeln
         run: python .gemeinsam/ablauf/lizenzen.py target/LIZENZEN.txt "$NAME"
 
@@ -231,7 +220,7 @@ jobs:
           retention-days: 7
           compression-level: 0 # schon gepackt
 
-  # Laufen die Linux-Pakete auf den Systemen, für die sie gedacht sind: Ubuntu, Debian, Fedora, openSUSE, AlmaLinux 9 und 10?
+  # Laufen die Linux-Pakete auf den ältesten Ubuntu, Debian und RHEL (AlmaLinux), für die sie gedacht sind, und auf den neuesten?
   install:
     name: Installieren und starten (${{ matrix.image }})
     needs: build
@@ -239,13 +228,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {image: 'ubuntu:22.04', name: ubuntu, gui: ja}
-          - {image: 'debian:12', name: debian, gui: ja}
-          - {image: 'fedora:latest', name: fedora, gui: ja}
-          - {image: 'opensuse/tumbleweed', name: opensuse, gui: ja}
-          - {image: 'almalinux:9', name: almalinux9, gui: ja}
-          # RHEL 10 hat kein Xvfb: dort startet nur das Programm fürs Terminal
-          - {image: 'almalinux:10', name: almalinux10, gui: nein}
+          - {image: 'ubuntu:22.04', name: ubuntu}
+          - {image: 'debian:12', name: debian}
+          - {image: 'fedora:latest', name: fedora}
+          - {image: 'opensuse/tumbleweed', name: opensuse}
+          - {image: 'almalinux:9', name: almalinux9}
+          - {image: 'almalinux:10', name: almalinux10}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -266,19 +254,9 @@ jobs:
       - name: Installieren, starten, entfernen
         env:
           IMAGE: ${{ matrix.image }}
-          GUI: ${{ matrix.gui }}
           ARGUMENTE: ${{ inputs.startargumente }}
           TERMINAL: ${{ inputs.terminal }}
-        run: |
-          mkdir start
-          # Jeder Teil in einem eigenen Container: das kleine Paket läuft ohne Reste vom großen
-          lauf() {
-            docker run --rm -e PROGRAMM -e ARGUMENTE -e TERMINAL -e GUI -e TEIL="$1" -v "$PWD/dist:/p:ro" \
-              -v "$PWD/packaging:/packaging:ro" -v "$PWD/.gemeinsam/ablauf:/ablauf:ro" -v "$PWD/start:/start" \
-              "$IMAGE" sh /ablauf/linux-probe.sh
-          }
-          lauf gross
-          if [ -n "$TERMINAL" ]; then lauf klein; lauf wechsel; fi
+        run: sh .gemeinsam/ablauf/linux-probe.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: start-${{ matrix.name }}

@@ -15,11 +15,22 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 
 Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. Programme nennen den vollen Commit und dahinter die Version: `uses: DcBexter/rust-bausteine/ablauf/pruefen@<Commit> # v0.2.0`. So findet Renovate die nächste.
 
-## Terminal-Paket
+## Linux
 
-Gibt ein Programm `terminal: platzwart-cli` an, entstehen zusätzlich Pakete `platzwart-cli`: `.deb`, `.rpm` und `.tar.gz` mit `-cli-` im Namen. Sie enthalten nur das Terminalprogramm, den kurzen Befehl als Link und die Lizenzen, ohne Fenster-Bibliotheken. Das große Paket enthält das Terminalprogramm auch. Beide schließen einander aus: Das große ersetzt das kleine. Die Probe installiert das kleine in einem eigenen, frischen Container (nicht nach dem großen Paket), prüft mit `ldd` auf Fenster-Bibliotheken, startet es mit `--version` und entfernt es. Der Updater lädt das kleine, wenn das laufende Programm dazu gehört.
+**Übersetzt** wird in AlmaLinux 9 ([`bauen/Dockerfile`](bauen/Dockerfile)). Dessen glibc 2.34 ist die Mindestversion, die Pakete laufen also ab RHEL 9, Debian 12 und Ubuntu 22.04. Braucht ein Programm beim Bauen mehr als C, C++, CMake, Make, Git und Perl, kommt es in dieses Abbild.
 
-Linux-Pakete werden in einem AlmaLinux-9-Abbild gebaut (glibc 2.34), so laufen sie ab RHEL 9. Probiert werden Ubuntu, Debian, Fedora, openSUSE, AlmaLinux 9 und 10. Das Abbild ist auf einen Digest gepinnt (`ablauf/bauen/Dockerfile`), Renovate hebt ihn an. AlmaLinux 10 hat kein Xvfb. Dort installiert und entfernt die Probe das große Paket nur, ein Programm startet nur mit `terminal`, und dann nur im Terminal, ohne Fenster. Ohne `terminal` startet auf AlmaLinux 10 also nichts.
+**Probiert** werden die Pakete auf Ubuntu 22.04, Debian 12, AlmaLinux 9 und 10 und den neuesten Fedora und openSUSE, überall mit Fenster.
+
+**Eigenes Paket fürs Terminal:** Mit `terminal: platzwart-cli` entstehen die drei Linux-Dateien ein zweites Mal, mit `-cli-` im Namen. Darin sind nur das Programm fürs Terminal, der kurze Befehl `platzwart` als Link darauf und die Lizenzen. Fenster-Bibliotheken braucht dieses Paket nicht, es passt also auf Server. Der Name ist immer `<programm>-cli`, daran erkennt die Update-Funktion, welches der beiden Pakete sie laden muss.
+
+Das große Paket enthält das Programm fürs Terminal auch, deshalb geht nur eines von beiden:
+
+| Installiert ist | Dazu kommt | Was geschieht |
+| --- | --- | --- |
+| das kleine | das große | Es tritt an die Stelle des kleinen. Nur `rpm -i` lehnt ab, dort hilft `rpm -U`. |
+| das große | das kleine | `apt` fragt und entfernt dann das große. `dpkg`, `rpm`, `dnf` und `zypper` lehnen ab, bis das große weg ist. |
+
+Beide Richtungen spielt die Probe durch. Die CI von hier baut dafür bei jeder Änderung ein kleines Programm ([`test_linux.sh`](test_linux.sh)), so prüft sie auch neue Fassungen des Abbilds, die Renovate bringt.
 
 ## Nummer und Neuerungen
 

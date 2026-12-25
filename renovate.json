@@ -1,4 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>DcBexter/rust-bausteine:rust"]
+  "extends": ["github>DcBexter/rust-bausteine:rust"],
+  "packageRules": [
+    {
+      "description": "Das Abbild zum Bauen bleibt bei AlmaLinux 9, dessen glibc bestimmt, wo die Programme laufen. Neue Fassungen davon prüft die CI (Linux-Pakete)",
+      "matchFileNames": ["ablauf/bauen/Dockerfile"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    }
+  ]
 }

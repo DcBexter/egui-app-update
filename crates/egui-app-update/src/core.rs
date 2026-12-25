@@ -46,7 +46,7 @@ impl Progress {
 enum Kind {
     /// a file of the person, which the program replaces itself
     Own,
-    /// `small` is the package for the terminal, `<programm>-cli`, which has no windows libraries
+    /// a package of the system; `small` is the one for the terminal, `<program>-cli`, which needs no window libraries
     Deb {
         small: bool,
     },
@@ -55,50 +55,36 @@ enum Kind {
     },
 }
 
-/// `<programm>-cli`: the package for the terminal. The short command links to it.
-fn small_name(program: &Program) -> String {
-    let name = Path::new(program.packaged).file_name().unwrap_or_default();
-    format!("{}-cli", name.to_string_lossy())
+/// The package for the terminal is called like the program in it. A program for the terminal has that name in `packaged`,
+/// one with windows has the name without the ending.
+fn small_package(program: &Program) -> String {
+    let name = program.packaged.rsplit('/').next().unwrap_or_default();
+    format!("{}-cli", name.strip_suffix("-cli").unwrap_or(name))
 }
 
-/// `My-Tool-Linux-amd64.deb` becomes `My-Tool-cli-Linux-amd64.deb`. The last `-Linux` is the platform
-/// part, the program name may contain it too (as linux.sh names it).
+/// `My-Tool-Linux-amd64.deb` becomes `My-Tool-cli-Linux-amd64.deb`, as `ablauf/linux.sh` names it.
 fn small_file(name: &str) -> String {
-    match name.rfind("-Linux") {
-        Some(at) => format!("{}-cli{}", &name[..at], &name[at..]),
-        None => name.to_string(),
-    }
+    name.rsplit_once("-Linux").map_or_else(|| name.into(), |(start, end)| format!("{start}-cli-Linux{end}"))
 }
 
-/// `rpm -qf --queryformat %{NAME}` prints only the package name.
-fn rpm_owner_is_small(stdout: &[u8], small: &str) -> bool {
-    String::from_utf8_lossy(stdout).trim() == small
-}
-
-/// `dpkg-query -S` prints "package[:architecture]: path" per match. The package is the part before the first colon.
-fn dpkg_owner_is_small(stdout: &[u8], small: &str) -> bool {
-    String::from_utf8_lossy(stdout).split(':').next() == Some(small)
+/// `dpkg-query -S` answers "package: path", with ":amd64" behind the package where several architectures are possible.
+fn dpkg_names(answer: &[u8], package: &str) -> bool {
+    answer.strip_prefix(package.as_bytes()).is_some_and(|rest| rest.starts_with(b":"))
 }
 
 impl Kind {
     fn of(program: &Program, exe: &Path) -> Kind {
+        let small = small_package(program);
         let packaged = Path::new(program.packaged);
-        let small = small_name(program);
-        // the short name links to the terminal program, and Linux runs the file behind the link
-        let beside = packaged.with_file_name(&small);
-        if cfg!(windows) || (exe != packaged && exe != beside) {
+        if cfg!(windows) || exe != packaged && exe != packaged.with_file_name(&small) {
             return Kind::Own;
         }
         // Debian can have `rpm` too, but there it knows of no package
         match Command::new("rpm").args(["-qf", "--queryformat", "%{NAME}"]).arg(exe).output() {
-            Ok(output) if output.status.success() => Kind::Rpm { small: rpm_owner_is_small(&output.stdout, &small) },
+            Ok(output) if output.status.success() => Kind::Rpm { small: output.stdout == small.as_bytes() },
             _ => {
-                let owned = Command::new("dpkg-query")
-                    .arg("-S")
-                    .arg(exe)
-                    .output()
-                    .is_ok_and(|output| dpkg_owner_is_small(&output.stdout, &small));
-                Kind::Deb { small: owned }
+                let owner = Command::new("dpkg-query").arg("-S").arg(exe).output();
+                Kind::Deb { small: owner.is_ok_and(|output| dpkg_names(&output.stdout, &small)) }
             }
         }
     }
@@ -357,13 +343,19 @@ fn new_files(
     Ok(files)
 }
 
-/// The other programs that lie beside this one: path, file of the release, place in the archive.
+/// The other programs that lie beside this one: path, file of the release, place in the archive. A link is none: in the
+/// archive for the terminal the short command links to this program, and the one with windows must not take its place.
 fn companions_beside(program: &Program, exe: &Path) -> Vec<(PathBuf, &'static str, &'static str)> {
     let place = |&(name, in_archive): &(&'static str, &'static str)| {
         let here = if cfg!(windows) { name } else { in_archive.rsplit('/').next().unwrap_or(in_archive) };
         (exe.with_file_name(here), name, in_archive)
     };
-    program.companions.iter().map(place).filter(|companion| companion.0.is_file()).collect()
+    program
+        .companions
+        .iter()
+        .map(place)
+        .filter(|companion| companion.0.is_file() && !companion.0.is_symlink())
+        .collect()
 }
 
 /// A package belongs to the system: its package manager installs it once the person gave the password.
@@ -587,19 +579,29 @@ mod tests {
         assert_eq!(Kind::Deb { small: false }.file_name(&PROGRAM), "My-Tool-Linux-amd64.deb");
         assert_eq!(Kind::Deb { small: true }.file_name(&PROGRAM), "My-Tool-cli-Linux-amd64.deb");
         assert_eq!(Kind::Rpm { small: true }.file_name(&PROGRAM), "My-Tool-cli-Linux-x86_64.rpm");
-        // a name with "-Linux" inside keeps it; only the suffix before the architecture moves
-        assert_eq!(small_file("Foo-Linux-Bar-Linux-amd64.deb"), "Foo-Linux-Bar-cli-Linux-amd64.deb");
-        assert_eq!(small_name(&PROGRAM), "my-tool-cli");
+        // only the last "-Linux" is the system
+        assert_eq!(small_file("Linux-Linux-Tool-Linux-amd64.deb"), "Linux-Linux-Tool-cli-Linux-amd64.deb");
+        // the same package, whichever of the two programs asks
+        assert_eq!(small_package(&PROGRAM), "my-tool-cli");
+        assert_eq!(small_package(&Program { packaged: "/usr/bin/my-tool-cli", ..PROGRAM }), "my-tool-cli");
     }
 
-    // The owner parsers run on every system, so the Linux branches of Kind::of are checked on Windows too.
     #[test]
-    fn who_owns_the_file_is_read_from_the_tool_output() {
-        assert!(rpm_owner_is_small(b"my-tool-cli\n", "my-tool-cli"));
-        assert!(!rpm_owner_is_small(b"my-tool\n", "my-tool-cli"));
-        assert!(dpkg_owner_is_small(b"my-tool-cli:amd64: /usr/bin/my-tool-cli\n", "my-tool-cli"));
-        assert!(!dpkg_owner_is_small(b"my-tool:amd64: /usr/bin/my-tool\n", "my-tool-cli"));
-        assert!(!dpkg_owner_is_small(b"", "my-tool-cli"));
+    fn dpkg_names_the_package_first() {
+        assert!(dpkg_names(b"my-tool-cli: /usr/bin/my-tool-cli\n", "my-tool-cli"));
+        assert!(dpkg_names(b"my-tool-cli:amd64: /usr/bin/my-tool-cli\n", "my-tool-cli"));
+        assert!(!dpkg_names(b"my-tool: /usr/bin/my-tool-cli\n", "my-tool-cli"));
+        assert!(!dpkg_names(b"", "my-tool-cli"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_short_command_is_no_program_of_its_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "cli").unwrap();
+        std::os::unix::fs::symlink("my-tool", folder.path().join("my-tool-cli")).unwrap();
+        assert!(companions_beside(&PROGRAM, &exe).is_empty());
     }
 
     #[test]

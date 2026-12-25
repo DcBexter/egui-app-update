@@ -1,13 +1,12 @@
 ## Neu
 
-- Linux-Pakete laufen ab glibc 2.34, also auch auf RHEL 9 und 10 und neueren Systemen.
-- Für Server und Terminal gibt es ein kleines Paket `<programm>-cli` ohne Fenster-Bibliotheken.
+- **Linux:** Das Programm läuft jetzt auch auf Red Hat Enterprise Linux, AlmaLinux und Rocky Linux ab Version 9.
 
 ## New
 
-- Linux packages run on glibc 2.34 and newer, so also on RHEL 9 and 10 and newer systems.
-- For servers and the terminal there is a small `<programm>-cli` package without window libraries.
+- **Linux:** The program now also runs on Red Hat Enterprise Linux, AlmaLinux and Rocky Linux from version 9 on.
 
 ## Für Entwickler
 
-- Linux-Pakete ab glibc 2.34 mit eigenem Paket fürs Terminal `<programm>-cli`, siehe ablauf/README.md.
+- Die Linux-Pakete entstehen in AlmaLinux 9 und brauchen nur noch glibc 2.34. Probiert werden sie zusätzlich auf AlmaLinux 9 und 10.
+- Neue Eingabe `terminal` in `rust-pakete.yml`: Mit `terminal: <programm>-cli` entsteht ein eigenes Paket ohne Fenster-Bibliotheken, etwa für Server. Die Update-Funktion lädt dafür die passende Datei.
