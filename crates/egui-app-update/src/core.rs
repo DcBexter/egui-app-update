@@ -275,6 +275,7 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     if kind == Kind::Own {
         // held until the new version runs or the one before is back
         _alone = Some(alone(&exe).map_err(|error| not_replaced(program, &exe, &error))?);
+        bring_companions_back(program, &exe)?;
         let files = new_files(program, &exe, version, &release, &data, progress)?;
         replace_all(&files).map_err(|error| not_replaced(program, &exe, &error))?;
         swapped.extend(files.into_iter().map(|file| file.0));
@@ -289,6 +290,9 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
 }
 
 fn not_replaced(program: &Program, exe: &Path, error: &io::Error) -> String {
+    // the file that is missing now, this program first
+    let lost = if exe.exists() { lost_companions(program, exe).next() } else { None };
+    let exe = lost.as_deref().unwrap_or(exe);
     let why = match error.kind() {
         // Linux names a program that another window has replaced "… (deleted)"; the new one can be started
         IN_THE_WAY if cfg!(unix) || exe.exists() => program.text(
@@ -333,11 +337,29 @@ fn new_files(
 
 /// The other programs that lie beside this one: path, file of the release, place in the archive.
 fn companions_beside(program: &Program, exe: &Path) -> Vec<(PathBuf, &'static str, &'static str)> {
-    let place = |&(name, in_archive): &(&'static str, &'static str)| {
+    companions(program, exe).filter(|companion| companion.0.is_file()).collect()
+}
+
+fn companions(program: &Program, exe: &Path) -> impl Iterator<Item = (PathBuf, &'static str, &'static str)> {
+    program.companions.iter().map(|&(name, in_archive)| {
         let here = if cfg!(windows) { name } else { in_archive.rsplit('/').next().unwrap_or(in_archive) };
         (exe.with_file_name(here), name, in_archive)
-    };
-    program.companions.iter().map(place).filter(|companion| companion.0.is_file()).collect()
+    })
+}
+
+/// Those of which only the file before is left: a swap has failed and could not bring them back.
+fn lost_companions(program: &Program, exe: &Path) -> impl Iterator<Item = PathBuf> {
+    let is_lost = |path: &PathBuf| !path.exists() && with_ending(path, ".alt").exists();
+    companions(program, exe).map(|companion| companion.0).filter(is_lost)
+}
+
+/// Before the next swap, which would pass them over and still tell of success. One the person has deleted in the seconds
+/// after an update comes back too: better one too many than one missing.
+fn bring_companions_back(program: &Program, exe: &Path) -> Result<(), String> {
+    for path in lost_companions(program, exe) {
+        again(|| rename(&with_ending(&path, ".alt"), &path)).map_err(|error| not_replaced(program, exe, &error))?;
+    }
+    Ok(())
 }
 
 /// A package belongs to the system: its package manager installs it once the person gave the password.
@@ -592,7 +614,11 @@ fn clean_up_beside(program: &Program, exe: &Path) {
     if old.is_empty() {
         return;
     }
-    let remove = move || old.iter().filter(|file| std::fs::remove_file(file).is_err() && file.exists()).count() == 0;
+    let remove = move || {
+        // a swap that has failed since then may have left nothing else of the program
+        let not_needed = old.iter().filter(|file| file.with_extension("").exists());
+        not_needed.filter(|file| std::fs::remove_file(file).is_err() && file.exists()).count() == 0
+    };
     if program.terminal {
         // Windows keeps the one that is running until the next start
         remove();
@@ -878,8 +904,40 @@ mod tests {
             assert!(text.contains("Bitte das Programm neu herunterladen.") && !text.contains("schließen"), "{text}");
         }
         scanner::let_go();
+        clean_up_beside(&Program { terminal: true, ..PROGRAM }, &exe);
         replace(&exe, NEW).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lost_companion_is_named_and_comes_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let (exe, other) = (folder.path().join("my-tool.exe"), folder.path().join("my-tool-cli.exe"));
+        for path in [&exe, &other] {
+            std::fs::write(path, "old").unwrap();
+        }
+        let files = || {
+            let beside = companions_beside(&PROGRAM, &exe).into_iter().map(|companion| companion.0);
+            beside.chain([exe.clone()]).map(|path| (path, NEW.to_vec())).collect::<Vec<_>>()
+        };
+        scanner::SWAP.set(Some([20, u32::MAX]));
+        let error = replace_all(&files()).unwrap_err();
+        assert!(exe.exists() && !other.exists());
+        for text in [not_replaced(&PROGRAM, &exe, &error), bring_companions_back(&PROGRAM, &exe).unwrap_err()] {
+            assert!(text.contains("Bitte das Programm neu herunterladen."), "{text}");
+            assert!(text.ends_with(&other.display().to_string()), "{text}");
+        }
+        scanner::let_go();
+        let clean_up = || clean_up_beside(&Program { terminal: true, ..PROGRAM }, &exe);
+        clean_up();
+        // also when the version chosen has no such file
+        bring_companions_back(&PROGRAM, &exe).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"old");
+        replace_all(&files()).unwrap();
+        assert_eq!([&exe, &other].map(|path| std::fs::read(path).unwrap()), [NEW, NEW]);
+        clean_up();
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
     }
 
     #[cfg(windows)]
