@@ -42,6 +42,8 @@ pub struct Updater {
     job: Option<Receiver<Answer>>,
     progress: Arc<Progress>,
     replaced: bool,
+    /// a window was there in the last frame
+    shown: bool,
     /// what the keyboard reached last, see [`Updater::scroll_to_reached`]
     reached: Option<egui::Id>,
 }
@@ -65,6 +67,7 @@ impl Updater {
             job: None,
             progress: Arc::default(),
             replaced: false,
+            shown: false,
             reached: None,
         }
     }
@@ -229,7 +232,14 @@ impl Updater {
         if self.job.is_some() && self.progress.is_loaded() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        let Some(window) = self.window.take() else { return event };
+        let Some(window) = self.window.take() else {
+            self.shown = false;
+            return event;
+        };
+        if !std::mem::replace(&mut self.shown, true) {
+            // a menu opened with the keyboard stays open after Enter, over this window
+            egui::Popup::close_all(ctx);
+        }
         let (program, mut stay) = (self.program, true);
         let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(egui_look::dialog_frame(ctx));
         let response = modal.show(ctx, |ui| {
@@ -520,9 +530,12 @@ fn heading_font(ui: &egui::Ui, size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::TextStyle::Heading.resolve(ui.style()).family)
 }
 
-/// Enter, unless it presses the button that has the focus.
+/// Enter, unless it presses the button that has the focus or is still held down from opening the window.
 fn enter(ui: &egui::Ui) -> bool {
-    ui.input(|input| input.key_pressed(egui::Key::Enter)) && ui.memory(|memory| memory.focused().is_none())
+    let pressed = |event: &egui::Event| {
+        matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. })
+    };
+    ui.input(|input| input.events.iter().any(pressed)) && ui.memory(|memory| memory.focused().is_none())
 }
 
 fn main_button(ui: &mut egui::Ui, text: &str) -> bool {
@@ -713,6 +726,46 @@ mod tests {
             rig.run_steps(3);
             let [first, last] = ["Schließen", "Was ist neu?"].map(|label| rig.get_by_label(label).rect().top());
             assert_eq!(first, last, "{density:?}");
+        }
+    }
+
+    #[test]
+    fn the_enter_that_opens_a_window_in_the_menu_does_not_close_it() {
+        for window in [|| Window::About, || Window::News(Ok("- x".into()))] {
+            let draw = move |ui: &mut egui::Ui, state: &mut State| {
+                let updater = state.updater.as_mut().unwrap();
+                egui_look::menu_bar(ui, |ui| {
+                    egui_look::menu_button(ui, "Hilfe", |ui| {
+                        if ui.button("Öffnen").clicked() {
+                            updater.open(window());
+                        }
+                    })
+                });
+                updater.show(ui.ctx(), Default::default(), &mut state.settings);
+            };
+            let state = State { updater: Some(Updater::new(PROGRAM)), ..Default::default() };
+            let mut rig = Harness::builder().with_size([700.0, 600.0]).build_ui_state(draw, state);
+            for key in [egui::Key::Tab, egui::Key::Enter, egui::Key::ArrowDown] {
+                rig.key_press(key);
+                rig.run_steps(5);
+            }
+            // down and never up again: egui takes all but the first for what the system repeats
+            let enter = |pressed| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for _ in 0..12 {
+                rig.event(enter(true));
+                rig.run_steps(1);
+            }
+            assert!(is_open(&rig) && rig.query_by_label("Öffnen").is_none());
+            rig.event(enter(false));
+            rig.key_press(egui::Key::Enter);
+            rig.run_steps(2);
+            assert!(!is_open(&rig));
         }
     }
 
