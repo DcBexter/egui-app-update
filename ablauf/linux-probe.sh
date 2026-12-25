@@ -13,7 +13,7 @@ if command -v apt-get; then
   ext=deb
 elif command -v dnf; then
   install='dnf install -qy'
-  remove='dnf remove -qy --no-autoremove'
+  remove='dnf remove -qy'
   gui='xorg-x11-server-Xvfb'
   ext=rpm
 else
