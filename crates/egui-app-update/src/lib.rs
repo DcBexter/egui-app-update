@@ -188,7 +188,17 @@ mod tests {
     #[test]
     fn every_text_is_listed() {
         let source = [include_str!("core.rs"), include_str!("window.rs")];
-        let code: String = source.iter().map(|file| file.split("#[cfg(test)]").next().unwrap()).collect();
+        let code: String = source
+            .iter()
+            .map(|file| {
+                file.split(
+                    "#[cfg(test)]
+mod tests",
+                )
+                .next()
+                .unwrap()
+            })
+            .collect();
         let after = |start: &str| code.split(start).skip(1).map(str::trim_start).map(String::from).collect::<Vec<_>>();
         let used: Vec<String> = after(".text(")
             .iter()

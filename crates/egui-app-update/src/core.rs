@@ -424,6 +424,23 @@ fn alone(exe: &Path) -> io::Result<std::fs::File> {
     }
 }
 
+/// Virus scanners hold a fresh file for some seconds, and Windows does not rename it then.
+fn again(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 1..20 {
+        match rename() {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => pause(),
+            done => return done,
+        }
+    }
+    rename()
+}
+
+fn pause() {
+    std::thread::sleep(if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(500) });
+    #[cfg(test)]
+    tests::HELD.take();
+}
+
 /// Either all files are new afterwards or none is.
 fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
     for (index, (path, data)) in files.iter().enumerate() {
@@ -456,8 +473,11 @@ fn replace(exe: &Path, data: &[u8]) -> io::Result<()> {
         std::fs::set_permissions(&new, std::fs::metadata(exe)?.permissions())?;
         // Windows lets a running file be renamed, but not overwritten
         let _ = std::fs::remove_file(&old);
-        std::fs::rename(exe, &old)?;
-        std::fs::rename(&new, exe).inspect_err(|_| _ = std::fs::rename(&old, exe))
+        again(|| {
+            std::fs::rename(exe, &old)?;
+            // back at once and not after the pauses: meanwhile there would be no program
+            std::fs::rename(&new, exe).inspect_err(|_| _ = std::fs::rename(&old, exe))
+        })
     });
     done.inspect_err(|_| _ = std::fs::remove_file(&new))
 }
@@ -469,8 +489,10 @@ fn restore(exe: &Path) -> io::Result<()> {
     std::fs::metadata(&old)?;
     // moved away and not deleted: if the one before cannot come back, there is still a program
     let bad = with_ending(exe, ".neu");
-    let _ = std::fs::rename(exe, &bad);
-    std::fs::rename(old, exe).inspect_err(|_| _ = std::fs::rename(&bad, exe))?;
+    again(|| {
+        let _ = std::fs::rename(exe, &bad);
+        std::fs::rename(&old, exe).inspect_err(|_| _ = std::fs::rename(&bad, exe))
+    })?;
     let _ = std::fs::remove_file(bad);
     Ok(())
 }
@@ -559,6 +581,11 @@ mod tests {
     use super::*;
     use crate::tests::PROGRAM;
     use serde_json::json;
+
+    thread_local! {
+        /// Held by a virus scanner until the first pause.
+        pub static HELD: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
+    }
 
     const NEW: &[u8] = if cfg!(windows) { b"MZ new" } else { b"\x7fELF new" };
 
@@ -699,6 +726,25 @@ mod tests {
         drop(first);
         drop(alone(&exe).unwrap());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_swap_waits_for_the_virus_scanner() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool.exe");
+        std::fs::write(&exe, "old").unwrap();
+        let read_only = 1;
+        let hold = || HELD.set(Some(std::fs::OpenOptions::new().read(true).share_mode(read_only).open(&exe).unwrap()));
+        hold();
+        replace(&exe, NEW).unwrap();
+        assert!(HELD.with_borrow(Option::is_none));
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+        hold();
+        restore(&exe).unwrap();
+        assert!(HELD.with_borrow(Option::is_none));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
     }
 
     #[test]
