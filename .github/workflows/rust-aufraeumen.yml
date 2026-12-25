@@ -108,14 +108,15 @@ jobs:
             gh pr create --base "$MAIN" --head "$branch" --title "$titel" --body "$text"
           fi
           if [ "$MIT_APP" = true ]; then
-            for _ in $(seq 24); do # bis die Pflichtprüfungen am PR stehen; verlangt main keine, geht es danach weiter
-              sleep 5
-              pflicht=$(gh pr checks "$branch" --required || true)
-              if [ -n "$pflicht" ]; then break; fi
+            # Ob alles da ist, weiß nur GitHub: Eine Pflichtprüfung, die auf andere wartet, fehlt bis dahin in jeder Liste.
+            # Bis dahin lehnt es ab, die Regeln von main gelten auch für die App
+            for _ in $(seq 120); do
+              sleep 20
+              if meldung=$(gh pr merge "$branch" --squash --delete-branch --match-head-commit "$(git rev-parse HEAD)" --subject "$titel" --body '' 2>&1); then exit; fi
+              rot=$(gh pr checks "$branch" --required --json name,bucket --jq '.[] | select(.bucket == "fail" or .bucket == "cancel") | .name' || true)
+              if [ -n "$rot" ]; then echo "::error::Nicht bestanden: $rot"; exit 1; fi
             done
-            if [ -n "$pflicht" ]; then gh pr checks "$branch" --required --watch --fail-fast --interval 20; fi
-            # die Regeln von main gelten auch für die App: Fehlt eine Prüfung, lehnt GitHub hier ab
-            gh pr merge "$branch" --squash --delete-branch --match-head-commit "$(git rev-parse HEAD)" --subject "$titel" --body ''
-            exit
+            echo "::error::Nicht gemergt: $meldung"
+            exit 1
           fi
           echo "::notice::Das Release ist fertig. Von Hand bleibt: $(gh pr view "$branch" --json url --jq .url) öffnen, 'Approve workflows to run' anklicken und mergen, sobald die Prüfungen grün sind."
