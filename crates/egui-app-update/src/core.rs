@@ -242,6 +242,15 @@ fn notes(body: &str, version: &str, heading: &str) -> String {
     found.join("\n").trim().to_string()
 }
 
+/// The archive for Linux. Where only the program for the terminal is swapped, the small one is enough, if the release has
+/// it. In that one lies what `ablauf/linux.sh` puts there: `bin/<program>-cli` and a link.
+fn archive<'a>(program: &Program, exe: &Path, release: &'a Value) -> Option<&'a Value> {
+    let alone =
+        program.in_archive == format!("bin/{}", small_package(program)) && companions_beside(program, exe).is_empty();
+    let small = if alone { asset(release, &small_file(program.tar_gz)) } else { None };
+    small.or_else(|| asset(release, program.tar_gz))
+}
+
 /// The version a release stands for; None when it has no file `name`.
 fn parse_release(release: &Value, name: &str) -> Option<Release> {
     asset(release, name)?;
@@ -287,10 +296,13 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let kind = Kind::of(program, &exe);
     let special = (program.special)();
-    let name = special.as_ref().map_or_else(|| kind.file_name(program), |special| special.file.to_string());
     let release = github_api(program, &format!("releases/tags/v{version}"))?;
-    let main =
-        asset(&release, &name).ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
+    let main = match &special {
+        Some(special) => asset(&release, special.file),
+        None if kind == Kind::Own && !cfg!(windows) => archive(program, &exe, &release),
+        None => asset(&release, &kind.file_name(program)),
+    };
+    let main = main.ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
     let data = load(program, main, progress)?;
     if let Some(Special { install, .. }) = special {
         return install(data);
@@ -584,6 +596,38 @@ mod tests {
         // the same package, whichever of the two programs asks
         assert_eq!(small_package(&PROGRAM), "my-tool-cli");
         assert_eq!(small_package(&Program { packaged: "/usr/bin/my-tool-cli", ..PROGRAM }), "my-tool-cli");
+    }
+
+    #[test]
+    fn the_terminal_program_alone_gets_the_small_archive() {
+        const TERMINAL: Program =
+            Program { in_archive: "bin/my-tool-cli", companions: &[("my-tool.exe", "bin/my-tool")], ..PROGRAM };
+        const BIG: &str = "My-Tool-Linux-x86_64.tar.gz";
+        const SMALL: &str = "My-Tool-cli-Linux-x86_64.tar.gz";
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool-cli");
+        let both = json!({ "assets": [{ "name": BIG }, { "name": SMALL }] });
+        let before = json!({ "assets": [{ "name": BIG }] });
+        let name = |program: &Program, exe: &Path, release: &Value| {
+            archive(program, exe, release).map(|asset| text_of(asset, "name").to_string()).unwrap_or_default()
+        };
+        assert_eq!(name(&TERMINAL, &exe, &both), SMALL);
+        // a release without the small one
+        assert_eq!(name(&TERMINAL, &exe, &before), BIG);
+        // the program with windows is never in the small one, also when nothing lies beside it
+        assert_eq!(name(&PROGRAM, &folder.path().join("my-tool"), &both), BIG);
+        let other = folder.path().join(if cfg!(windows) { "my-tool.exe" } else { "my-tool" });
+        // the short command of the small archive
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("my-tool-cli", &other).unwrap();
+            std::fs::write(&exe, "cli").unwrap();
+            assert_eq!(name(&TERMINAL, &exe, &both), SMALL);
+            std::fs::remove_file(&other).unwrap();
+        }
+        // the one with windows lies beside it and is swapped too
+        std::fs::write(&other, "window").unwrap();
+        assert_eq!(name(&TERMINAL, &exe, &both), BIG);
     }
 
     #[test]

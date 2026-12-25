@@ -97,6 +97,7 @@ if [ -n "${TERMINAL:-}" ]; then
   deb="$deb
 Conflicts: $TERMINAL
 Replaces: $TERMINAL"
+  # Obsoletes ohne Version, obwohl rpmbuild davor warnt: Das große löst jedes kleine ab, auch ein gleich altes oder neueres.
   rpm="$rpm
 Obsoletes: $TERMINAL"
 fi

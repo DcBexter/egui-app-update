@@ -9,4 +9,4 @@
 ## Für Entwickler
 
 - Die Linux-Pakete entstehen in AlmaLinux 9 und brauchen nur noch glibc 2.34. Probiert werden sie zusätzlich auf AlmaLinux 9 und 10.
-- Neue Eingabe `terminal` in `rust-pakete.yml`: Mit `terminal: <programm>-cli` entsteht ein eigenes Paket ohne Fenster-Bibliotheken, etwa für Server. Die Update-Funktion lädt dafür die passende Datei.
+- Neue Eingabe `terminal` in `rust-pakete.yml`: Mit `terminal: <programm>-cli` entsteht ein eigenes Paket ohne Fenster-Bibliotheken, etwa für Server. Das Programm muss `--help` kennen und dabei mit 0 enden. Die Update-Funktion lädt die passende Datei, auch wenn jemand nur das Archiv fürs Terminal benutzt.

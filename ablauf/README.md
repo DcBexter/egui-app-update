@@ -21,7 +21,7 @@ Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. 
 
 **Probiert** werden die Pakete auf Ubuntu 22.04, Debian 12, AlmaLinux 9 und 10 und den neuesten Fedora und openSUSE, überall mit Fenster.
 
-**Eigenes Paket fürs Terminal:** Mit `terminal: platzwart-cli` entstehen die drei Linux-Dateien ein zweites Mal, mit `-cli-` im Namen. Darin sind nur das Programm fürs Terminal, der kurze Befehl `platzwart` als Link darauf und die Lizenzen. Fenster-Bibliotheken braucht dieses Paket nicht, es passt also auf Server. Der Name ist immer `<programm>-cli`, daran erkennt die Update-Funktion, welches der beiden Pakete sie laden muss.
+**Eigenes Paket fürs Terminal:** Mit `terminal: platzwart-cli` entstehen die drei Linux-Dateien ein zweites Mal, mit `-cli-` im Namen. Darin sind nur das Programm fürs Terminal, der kurze Befehl `platzwart` als Link darauf und die Lizenzen. Fenster-Bibliotheken braucht dieses Paket nicht, es passt also auf Server. Der Name ist immer `<programm>-cli`, daran erkennt die Update-Funktion, welches der beiden Pakete sie laden muss. Das Programm muss `--help` kennen und dabei mit 0 enden, denn so prüft die Probe, ob es startet.
 
 Das große Paket enthält das Programm fürs Terminal auch, deshalb geht nur eines von beiden:
 

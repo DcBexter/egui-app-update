@@ -60,6 +60,8 @@ for terminal in '' kleiner-test-cli; do
   ls dist
   # ohne eigenes Paket fürs Terminal entstehen nur die drei Dateien, die es immer gab
   test "$(find dist -type f | wc -l)" = "$([ -z "$terminal" ] && echo 3 || echo 6)"
+  # dort sucht die Update-Funktion das Programm, wenn sie das kleine Archiv lädt
+  if [ -n "$terminal" ]; then tar -tzf dist/Kleiner-Test-cli-Linux-x86_64.tar.gz | grep -x "bin/$terminal"; fi
   for image in debian:12 almalinux:9; do
     IMAGE=$image TERMINAL=$terminal sh "$ablauf/linux-probe.sh"
   done

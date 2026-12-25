@@ -50,7 +50,7 @@ on:
         type: string
         default: ''
       terminal:
-        description: Programmdatei fürs Terminal aus target/release, immer <programm>-cli. Sie kommt ins Paket und zusätzlich in ein eigenes ohne Fenster-Bibliotheken, für Server.
+        description: Programmdatei fürs Terminal aus target/release, immer <programm>-cli. Sie kommt ins Paket und zusätzlich in ein eigenes ohne Fenster-Bibliotheken, für Server. Die Probe ruft sie mit --help auf, das muss sie kennen und dabei mit 0 enden.
         type: string
         default: ''
 
