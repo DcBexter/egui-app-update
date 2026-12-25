@@ -28,7 +28,7 @@
 - `look::modal_keyboard` ist neu, für eigene `egui::Modal`: Am Anfang des Inhalts aufgerufen, gibt es den Fokus nach dem Schließen zurück, schließt offene Menüs und lässt gehaltenes Enter nur einmal zählen.
 - `settings`: Der Schutz unlesbarer Dateien vor dem Überschreiben gilt jetzt für relative und absolute Pfade zu derselben Datei und endet nach gelungenem Speichern. Über Links greift er nicht.
 - `settings`: Muss die Datei direkt beschrieben werden, weil im Ordner keine neue entstehen darf, wird sie vorher nicht mehr geleert. Ein Stromausfall in diesem Moment hinterlässt keine leere Datei.
-- `update`: Eine schon vorhandene `….neu` neben dem Programm wird entfernt und neu angelegt, statt in sie oder durch einen Link in eine fremde Datei zu schreiben. `TEXTS` hat einen neuen Eintrag („Another window of the program is in the way. …“).
+- `update`: Eine schon vorhandene `….neu` neben dem Programm wird entfernt und neu angelegt, statt in sie oder durch einen Link in eine fremde Datei zu schreiben. `TEXTS` hat zwei neue Einträge („Another window of the program is in the way. …“ und „The work broke off unexpectedly. …“). Programme mit eigenen Übersetzungen ergänzen sie, sonst steht dort Englisch.
 - `ablauf/sonar.ps1` liest alle Befunde statt der ersten 500, bricht nach 30 Sekunden ab, wenn Docker nicht antwortet, und schreibt auch Fehler des Scanners nach `target/sonar.log`.
 - `ablauf/sonar.ps1` prüft jede Sprache mit dem vollen Profil von SonarQube, bisher nur Rust. In Programmen mit Python, JavaScript oder HTML können dadurch neue Befunde erscheinen.
 - `rust-aufraeumen.yml` gibt das Token nur noch dem Schritt, der pusht. Für die Programme ändert sich nichts.
