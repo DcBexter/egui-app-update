@@ -248,7 +248,10 @@ impl Updater {
             *handle = handle.max(0.6);
             // sideways only for what cannot wrap, such as a long link; it would push the window over its edges
             egui::ScrollArea::both().max_height(height).show(ui, |ui| {
-                match &window {
+                // with ids of its own, or a button gets the focus of the one that was in its place in the window before,
+                // and the next Enter installs a version
+                let own = egui::IdSalt::new((std::mem::discriminant(&window), &settings.found));
+                ui.push_id(own, |ui| match &window {
                     Window::About => stay = self.about(ui, logo, settings, &mut event),
                     Window::Newer => stay = self.newer_window(ui, settings, &mut event),
                     // the heading, the row with the button and the distances need the rest
@@ -267,7 +270,7 @@ impl Updater {
                         });
                         downloading(&program, ui, &self.progress);
                     }
-                }
+                });
                 self.scroll_to_reached(ui);
             });
         });
@@ -864,6 +867,70 @@ mod tests {
             rig.run_steps(5);
             assert!(!is_open(&rig) && rig.state().events.is_empty());
             assert_eq!(rig.ctx.memory(|memory| memory.focused()), name.filter(|_| !by_mouse));
+        }
+    }
+
+    /// Otherwise Enter in "Close" and once more would install a version that has just come into its place.
+    #[test]
+    fn no_window_inherits_the_focus_from_the_one_before() {
+        use egui::Key;
+        let release = |version: &str| Release { version: version.into(), date: "02.01.2027".into() };
+        let windows: [&dyn Fn() -> Window; 7] = [
+            &|| Window::About,
+            &|| Window::Newer,
+            &|| Window::Versions(vec![release("1.1.0"), release("1.0.0"), release("0.9.0")]),
+            &|| Window::News(Ok("- x".into())),
+            &|| Window::News(Err("x".into())),
+            &|| Window::Message("x".into(), "x".into()),
+            &|| Window::Busy("x".into()),
+        ];
+        let focus = |rig: &Harness<State>| rig.ctx.memory(|memory| memory.focused());
+        let press = |rig: &mut Harness<State>, key: Key| {
+            rig.key_press(key);
+            rig.run_steps(3);
+        };
+        for (from, to) in (0..windows.len()).flat_map(|from| (0..windows.len()).map(move |to| (from, to))) {
+            // the only one that may follow itself, with a version that is newer still
+            if from == to && !matches!(windows[to](), Window::Newer) {
+                continue;
+            }
+            let mut text = String::new();
+            let draw = |ui: &mut egui::Ui, state: &mut State| {
+                egui_look::field(ui, "Name", &mut text);
+                let State { updater, settings, events } = state;
+                events.extend(updater.as_mut().unwrap().show(ui.ctx(), Default::default(), settings));
+            };
+            let settings = Settings { found: "1.2.0".into(), ..Default::default() };
+            let state = State { updater: Some(Updater::new(PROGRAM)), settings, events: Vec::new() };
+            let mut rig = Harness::builder().with_size([900.0, 900.0]).build_ui_state(draw, state);
+            press(&mut rig, Key::Tab);
+            let name = focus(&rig);
+            for tabs in 1..=4 {
+                let updater = rig.state_mut().updater.as_mut().unwrap();
+                updater.progress.size.store(9 << 20, Relaxed);
+                updater.window = Some(windows[from]());
+                rig.run_steps(3);
+                (0..tabs).for_each(|_| press(&mut rig, Key::Tab));
+                let state = rig.state_mut();
+                state.updater.as_mut().unwrap().window = Some(windows[to]());
+                if matches!(windows[to](), Window::Newer) {
+                    state.settings.found = "1.3.0".into();
+                }
+                rig.run_steps(3);
+                assert_eq!(focus(&rig), None, "{from} -> {to}, {tabs} times Tab");
+                press(&mut rig, Key::Enter);
+                assert_eq!(rig.state().events, [], "{from} -> {to}, {tabs} times Tab");
+                // back to where the person was before all of them
+                rig.state_mut().settings.found = "1.2.0".into();
+                if matches!(windows[to](), Window::Busy(_)) {
+                    rig.state_mut().updater.as_mut().unwrap().window = None;
+                } else if is_open(&rig) {
+                    rig.key_press(Key::Escape);
+                }
+                rig.run_steps(5);
+                assert!(!is_open(&rig) && name.is_some());
+                assert_eq!(focus(&rig), name, "{from} -> {to}, {tabs} times Tab");
+            }
         }
     }
 
