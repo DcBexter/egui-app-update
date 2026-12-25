@@ -127,7 +127,7 @@ pub(crate) fn block(ui: &mut Ui, kind: Kind, draw: impl FnOnce(&mut Ui) -> Respo
     let Some(mut dialog) = known else { return draw(ui) };
     let free = || ctx.memory(|memory| memory.focused().is_none()) && !Popup::is_any_open(&ctx);
 
-    let by_enter = kind == Kind::Main && ctx.input(enter) && free();
+    let by_enter = kind == Kind::Main && ctx.input(enter) && !dialog.enter_is_used && free();
     // egui lets Enter press what has the focus, unless it is locked or behind another dialog
     let button = ui.next_auto_id();
     if by_enter {
@@ -136,6 +136,7 @@ pub(crate) fn block(ui: &mut Ui, kind: Kind, draw: impl FnOnce(&mut Ui) -> Respo
     let response = draw(ui);
     if by_enter {
         ctx.memory_mut(|memory| memory.surrender_focus(button));
+        dialog.enter_is_used = response.clicked();
     }
 
     if kind == Kind::Danger {
@@ -525,6 +526,13 @@ mod tests {
         press(&mut rig, Key::Enter);
         assert!(!rig.state().open && rig.state().pressed.is_empty());
         assert_eq!((focus(&rig), field.is_some()), (field, true));
+    }
+
+    #[test]
+    fn enter_presses_one_button() {
+        let mut rig = questions("fmm", "");
+        press(&mut rig, Key::Enter);
+        assert_eq!(rig.state().pressed, ["Go on"]);
     }
 
     /// While something has the focus, the keys of a program without modifiers do nothing.
