@@ -62,8 +62,6 @@ jobs:
           sudo mount -t tmpfs -o "uid=$(id -u)" tmpfs /mnt/tmpfs
           echo "FILES_TEST_PLACES=/mnt/fat32:/mnt/tmpfs" >> "$GITHUB_ENV"
       - uses: ./ablauf/pruefen
-      - run: cargo run -q -p files --release --example remove_bench && cargo test -p files -- --nocapture 2>&1 | grep -a ZEIGE
-        shell: bash
       # ohne Features bindet das Crate nichts ein
       - run: cargo clippy --locked -p rust-bausteine --all-features -- -D warnings
 
