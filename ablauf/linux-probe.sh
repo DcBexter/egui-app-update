@@ -60,7 +60,7 @@ fi
 if [ "${TEIL:-gross}" = wechsel ]; then
   # Wer das große Programm hat und das Paket fürs Terminal nimmt, darf danach nicht mit kaputtem System dastehen:
   # entweder ist das große Programm weg und das Terminal-Programm läuft, oder das große bleibt und das kleine fehlt.
-  test -n "$big" && test -n "$small" || { echo 'Pakete fehlen in /p' >&2; exit 1; }
+  if [ -z "$big" ] || [ -z "$small" ]; then echo 'Pakete fehlen in /p' >&2; exit 1; fi
   installiert() { # $1 Paketname, Rückgabe 0 wenn installiert
     if command -v dpkg >/dev/null 2>&1; then
       dpkg -s "$1" 2>/dev/null | grep -q '^Status: install ok installed'
