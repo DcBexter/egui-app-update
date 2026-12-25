@@ -249,6 +249,12 @@ impl Info {
     }
 }
 
+/// The latest of these times, in seconds since 1970. File systems give zero for a time they do not know. When they know
+/// none, that is not "long ago" but as new as can be.
+fn latest(times: impl IntoIterator<Item = i64>) -> i64 {
+    times.into_iter().filter(|&time| time > 0).max().unwrap_or(i64::MAX)
+}
+
 /// A folder waiting to be read. The root comes open, all others are opened from their parent.
 struct Dir {
     path: PathBuf,

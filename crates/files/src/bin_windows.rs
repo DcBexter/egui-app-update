@@ -1,5 +1,6 @@
 //! The recycle bin of Windows, through the shell, which takes nothing but a path. The file is held open meanwhile, so
-//! Windows moves no folder on the way to it: the path that was checked is the one the shell uses.
+//! Windows moves no folder on the way to it: the path that was checked is the one the shell uses. Only the file itself
+//! can still be exchanged. Afterwards the held one shows whether it is in the bin. If not, what went there goes back.
 //!
 //! Not `IFileOperation`: what it cannot recycle it deletes for good, on a share without a word. `RecycleItem` leaves
 //! the file and says why.
@@ -85,40 +86,61 @@ impl Bin {
     }
 
     /// Moves a file of the folder into the bin. `file` is the one that was checked.
-    pub(crate) fn take(&self, _: &Handle, name: &OsStr, file: File) -> io::Result<()> {
-        let path = self.path.join(name);
+    pub(crate) fn take(&self, folder: &Handle, name: &OsStr, file: File) -> io::Result<()> {
         let held = sys::hold(file)?;
-        let is_there = |now: PathBuf| now.as_os_str() == path.as_os_str();
-        if !is_there(sys::real_path(&held)?) {
+        if sys::real_path(&held)?.as_os_str() != self.path.join(name).as_os_str() {
             return Err(io::Error::other("moved meanwhile"));
         }
+        self.recycle(folder, name, &held)
+    }
+
+    /// Lets the shell move what has this name, and says whether that was the held file.
+    fn recycle(&self, folder: &Handle, name: &OsStr, held: &Handle) -> io::Result<()> {
         // SAFETY: COM is started, and all arguments live through the calls
-        unsafe {
+        let recycled = unsafe {
             let item: IShellItem =
                 SHCreateItemFromRelativeName(&self.folder, &HSTRING::from(name), None).map_err(said)?;
-            let item = same(&item, &path)?;
+            let item = same(&item, &self.path.join(name))?;
             let recycle = || self.source.RecycleItem(item, &self.bin, TSF_NORMAL.0 as u32);
             recycle()
                 // The bin gives every file a random name. Sometimes there is one like that.
                 .or_else(|e| if e.code() == ERROR_FILE_EXISTS.to_hresult() { recycle() } else { Err(e) })
-                .map_err(said)?;
+                .map_err(said)?
+        };
+        if sys::in_bin(held)? {
+            return Ok(());
         }
-        // Somebody may have put another file under this name. Then that one is in the bin.
-        if sys::real_path(&held).is_ok_and(is_there) { Err(io::Error::other("still there")) } else { Ok(()) }
+        // Somebody put another file under this name at the last moment. If its name is taken by now, it stays in the
+        // bin, where the user finds it.
+        let other = path_of(&recycled)?;
+        sys::out_of_bin(&other, folder, name)?;
+        // The bin keeps a note next to each file, which says where it was: `$I…` for `$R…`.
+        if let Some(rest) = other.file_name().and_then(OsStr::to_str).and_then(|name| name.strip_prefix("$R")) {
+            let _ = std::fs::remove_file(other.with_file_name(format!("$I{rest}")));
+        }
+        Err(io::Error::other("exchanged meanwhile"))
     }
 }
 
 /// Refuses what the shell takes for something else: it drops a dot or a blank at the end of a name, for example, and
 /// so finds the file next to it.
 fn same<'a>(item: &'a IShellItem, path: &Path) -> io::Result<&'a IShellItem> {
+    if path_of(item)?.as_os_str() == path.as_os_str() {
+        Ok(item)
+    } else {
+        Err(io::Error::other("the shell knows no such name"))
+    }
+}
+
+/// Where the shell sees it. Long paths come with the `\\?\` prefix, which is left out as everywhere here.
+fn path_of(item: &IShellItem) -> io::Result<PathBuf> {
     // SAFETY: the text ends with NUL, is copied before it is freed, and belongs to nobody else
-    let found = unsafe {
+    unsafe {
         let text = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(said)?;
-        let found = HSTRING::from_wide(text.as_wide());
+        let path = sys::plain(text.as_wide());
         CoTaskMemFree(Some(text.as_ptr().cast()));
-        found
-    };
-    if found == path.as_os_str() { Ok(item) } else { Err(io::Error::other("the shell knows no such name")) }
+        Ok(path.into())
+    }
 }
 
 /// The answers of the shell as those of the system. Never "not found": the file was just there.
@@ -156,6 +178,54 @@ mod tests {
             assert!(bin.take(&folder, OsStr::new(name), file).is_err(), "{name:?}");
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The shell finds files whose path is longer than most programs take. Nothing goes into the bin here.
+    #[test]
+    fn the_shell_finds_long_paths() {
+        let dir = std::env::temp_dir().join(format!("files-test-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut path = std::fs::canonicalize(&dir).unwrap();
+        for _ in 0..12 {
+            path.push("n".repeat(50));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("f"), b"1").unwrap();
+            let folder = sys::reopen(&sys::open_path(&path).unwrap()).unwrap();
+            let bin = Bin::open(&folder, &sys::real_path(&folder).unwrap()).unwrap();
+            // SAFETY: COM is started, and all arguments live through the call
+            let item: IShellItem =
+                unsafe { SHCreateItemFromRelativeName(&bin.folder, &HSTRING::from("f"), None) }.unwrap();
+            assert!(same(&item, &bin.path.join("f")).is_ok(), "{}", bin.path.as_os_str().len());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another file took the name after the last check: it goes back, and the bin forgets it. Uses the real bin, so
+    /// only with `FILES_SYSTEM_TESTS=1`.
+    #[test]
+    fn exchanged_files_stay() {
+        if std::env::var_os("FILES_SYSTEM_TESTS").is_none_or(|v| v != "1") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("files-test-exchanged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = sys::reopen(&sys::open_path(&dir).unwrap()).unwrap();
+        let bin = Bin::open(&folder, &sys::real_path(&folder).unwrap()).unwrap();
+        let name = OsStr::new("f");
+        std::fs::write(dir.join("f"), b"checked").unwrap();
+        let held = sys::hold(sys::look(&folder, name).unwrap().0).unwrap();
+        std::fs::rename(dir.join("f"), dir.join("g")).unwrap();
+        std::fs::write(dir.join("f"), b"another").unwrap();
+        let said = bin.recycle(&folder, name, &held).unwrap_err();
+        assert_eq!(said.to_string(), "exchanged meanwhile");
+        assert_eq!(std::fs::read(dir.join("f")).unwrap(), b"another");
+        assert_eq!(std::fs::read(dir.join("g")).unwrap(), b"checked");
+        drop(held);
+        // The same file goes, now that it is the one that was checked.
+        let (file, _) = sys::look(&folder, name).unwrap();
+        bin.take(&folder, name, file).unwrap();
+        assert!(!dir.join("f").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
