@@ -61,9 +61,13 @@ fn small_name(program: &Program) -> String {
     format!("{}-cli", name.to_string_lossy())
 }
 
-/// `My-Tool-Linux-amd64.deb` becomes `My-Tool-cli-Linux-amd64.deb`.
+/// `My-Tool-Linux-amd64.deb` becomes `My-Tool-cli-Linux-amd64.deb`. The last `-Linux` is the platform
+/// part, the program name may contain it too (as linux.sh names it).
 fn small_file(name: &str) -> String {
-    name.replacen("-Linux", "-cli-Linux", 1)
+    match name.rfind("-Linux") {
+        Some(at) => format!("{}-cli{}", &name[..at], &name[at..]),
+        None => name.to_string(),
+    }
 }
 
 impl Kind {
@@ -576,6 +580,8 @@ mod tests {
         assert_eq!(Kind::Deb { small: false }.file_name(&PROGRAM), "My-Tool-Linux-amd64.deb");
         assert_eq!(Kind::Deb { small: true }.file_name(&PROGRAM), "My-Tool-cli-Linux-amd64.deb");
         assert_eq!(Kind::Rpm { small: true }.file_name(&PROGRAM), "My-Tool-cli-Linux-x86_64.rpm");
+        // a name with "-Linux" inside keeps it; only the suffix before the architecture moves
+        assert_eq!(small_file("Foo-Linux-Bar-Linux-amd64.deb"), "Foo-Linux-Bar-cli-Linux-amd64.deb");
         assert_eq!(small_name(&PROGRAM), "my-tool-cli");
         // the name a package has in dpkg-query is the part before the colon
         assert_eq!("my-tool-cli:amd64: /usr/bin/my-tool-cli".split(':').next(), Some(small_name(&PROGRAM).as_str()));
