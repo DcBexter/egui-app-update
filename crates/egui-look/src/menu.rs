@@ -1,9 +1,9 @@
 //! Menus that stay beside their button, whatever the height of the window. In egui a menu that is too high covers the
 //! menu bar, and its last entries are below the window where nothing reaches them. These scroll instead.
-use crate::keyboard;
+use crate::{keyboard, pal};
 use egui::containers::menu::{MenuButton, SubMenu, SubMenuButton, is_in_menu};
 use egui::{
-    Button, Frame, Id, InnerResponse, IntoAtoms, PointerButton, Popup, Rect, Response, ScrollArea, Ui,
+    Button, Frame, Id, InnerResponse, IntoAtoms, PointerButton, Popup, Rect, Response, ScrollArea, Stroke, Ui,
     style::ScrollStyle,
 };
 
@@ -72,6 +72,11 @@ pub fn context_menu<R>(response: &Response, content: impl FnOnce(&mut Ui) -> R) 
 
 /// What is in a menu, for a [`Popup`] of the program's own. `beside` is the button it opens at, which it leaves free.
 pub fn menu_rows<R>(ui: &mut Ui, beside: Option<Rect>, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let pal = pal(ui);
+    // Menus of egui have no borders, and `selected` alone hardly stands out from the menu.
+    let visuals = ui.visuals_mut();
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, pal.text);
+    (visuals.selection.bg_fill, visuals.selection.stroke.color) = (pal.accent, pal.on_accent);
     let window = ui.ctx().content_rect();
     // a submenu starts at the upper or lower edge of its button, every other menu at the opposite one
     let room =
@@ -298,6 +303,34 @@ mod tests {
         assert_eq!((is_open(&rig), focus(&rig)), (false, None));
         drop(rig);
         assert_eq!(pressed, "Row 1");
+    }
+
+    /// WCAG 1.4.11, as for the controls elsewhere.
+    #[test]
+    fn what_is_selected_or_reached_in_a_menu_can_be_seen() {
+        use crate::{pal, tests::contrast};
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let mut seen = [0.0; 3];
+            let mut rig = rig(Density::Normal, |ui| {
+                ui.ctx().set_theme(theme);
+                menu_bar(ui, |ui| {
+                    let in_bar = ui.visuals().widgets.active.bg_stroke.color;
+                    menu_button(ui, "File", |ui| {
+                        let (visuals, pal) = (ui.visuals(), pal(ui));
+                        let reached = visuals.widgets.active.bg_stroke.color;
+                        seen = [
+                            contrast(in_bar, pal.back),
+                            contrast(reached, pal.card),
+                            contrast(visuals.selection.bg_fill, pal.card),
+                        ];
+                        _ = ui.selectable_label(true, "Row");
+                    })
+                });
+            });
+            click(&mut rig, "File");
+            drop(rig);
+            assert!(seen.iter().all(|contrast| *contrast >= 3.0), "{theme:?}: {seen:?}");
+        }
     }
 
     #[test]

@@ -106,6 +106,7 @@ pub fn menu_bar<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     let bar = move |style: &mut Style| {
         menu(style);
         style.spacing.item_spacing.x = 0.0;
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, pal.text);
     };
     let config = egui::containers::menu::MenuConfig::new().style(menu);
     egui::MenuBar::new().style(bar).config(config).ui(ui, content).inner

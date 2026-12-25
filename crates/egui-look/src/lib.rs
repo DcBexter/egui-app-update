@@ -365,7 +365,7 @@ mod tests {
     }
 
     /// Of WCAG: 1 for the same colour, 21 for black on white.
-    fn contrast(a: Color32, b: Color32) -> f32 {
+    pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
         let light = |color: Color32| {
             let [r, g, b, _] = egui::Rgba::from(color).to_array();
             0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
