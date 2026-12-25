@@ -52,7 +52,6 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      actions: write
     uses: ./.github/workflows/rust-aufraeumen.yml
     with:
       tag: ${{ needs.version.outputs.tag }}
