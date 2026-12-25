@@ -8,9 +8,9 @@
 set -eu
 if [ -n "${IMAGE:-}" ]; then
   mkdir -p start
-  for teil in gross ${TERMINAL:+klein wechsel}; do
-    echo "::group::$IMAGE: $teil"
-    docker run --rm -e TEIL="$teil" -e PROGRAMM -e ARGUMENTE -e TERMINAL -v "$PWD/dist:/p:ro" \
+  for TEIL in gross ${TERMINAL:+klein wechsel}; do
+    echo "::group::$IMAGE: $TEIL"
+    docker run --rm -e TEIL="$TEIL" -e PROGRAMM -e ARGUMENTE -e TERMINAL -v "$PWD/dist:/p:ro" \
       -v "$PWD/packaging:/packaging:ro" -v "$PWD/start:/start" -v "$(realpath "$0"):/probe.sh:ro" "$IMAGE" sh /probe.sh
     echo '::endgroup::'
   done
