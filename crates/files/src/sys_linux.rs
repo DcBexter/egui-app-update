@@ -11,15 +11,17 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::Mutex;
 
-use crate::Info;
+use crate::pool::lock;
+use crate::{FileId, Info};
 
 /// An open folder.
 pub(crate) type Handle = OwnedFd;
 
-/// Linux removes a file by its name in the open folder. There is no removing by handle.
-pub(crate) type File = ();
+/// Linux removes a file by its name in the open folder. There is no removing by handle, so this only says which file
+/// it was.
+pub(crate) type File = FileId;
 
 /// Files are told apart by what `statx` says, so nothing has to be known about the drive.
 #[derive(Default)]
@@ -48,7 +50,7 @@ pub(crate) fn open_folder(parent: &Handle, name: &OsStr) -> io::Result<Handle> {
 }
 
 /// Opens `path` relative to `dir`. It stays in `dir`, follows no link and crosses no mount point.
-fn open_below(dir: &Handle, path: &CStr, flags: i32) -> io::Result<Handle> {
+pub(crate) fn open_below(dir: &Handle, path: &CStr, flags: i32) -> io::Result<Handle> {
     // SAFETY: a plain C struct of numbers, for which zero is valid. It has no public constructor
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
@@ -66,7 +68,7 @@ fn open_below(dir: &Handle, path: &CStr, flags: i32) -> io::Result<Handle> {
 }
 
 /// The name of one child as a C string. Names that are not one plain component are refused.
-fn child_name(name: &OsStr) -> io::Result<CString> {
+pub(crate) fn child_name(name: &OsStr) -> io::Result<CString> {
     let bytes = name.as_bytes();
     if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&b'/') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain name"));
@@ -76,20 +78,21 @@ fn child_name(name: &OsStr) -> io::Result<CString> {
 
 /// What the kernel says about `name` in `dir`, or about `dir` itself when the name is empty. Links are not followed,
 /// and nothing is mounted by asking.
-fn ask(dir: RawFd, name: &CStr) -> io::Result<libc::statx> {
+pub(crate) fn ask(dir: RawFd, name: &CStr) -> io::Result<libc::statx> {
     let flags = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT | libc::AT_EMPTY_PATH;
     let mut found = MaybeUninit::<libc::statx>::uninit();
     // SAFETY: `name` ends with NUL, and statx writes the whole struct when it succeeds
     unsafe {
-        if libc::statx(dir, name.as_ptr(), flags, libc::STATX_BASIC_STATS, found.as_mut_ptr()) != 0 {
+        if libc::statx(dir, name.as_ptr(), flags, libc::STATX_BASIC_STATS | libc::STATX_MNT_ID, found.as_mut_ptr()) != 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(found.assume_init())
     }
 }
 
-fn file_id(found: &libc::statx) -> (u64, u64) {
-    (u64::from(found.stx_dev_major) << 32 | u64::from(found.stx_dev_minor), found.stx_ino)
+pub(crate) fn file_id(found: &libc::statx) -> FileId {
+    (u64::from(found.stx_dev_major) << 32 | u64::from(found.stx_dev_minor), found.stx_ino.into())
 }
 
 fn info_of(found: &libc::statx) -> Info {
@@ -114,13 +117,16 @@ fn info_of(found: &libc::statx) -> Info {
 
 /// The same for a child. Another drive mounted there stands for another place, as a link does.
 fn child_info(dir: RawFd, name: &CStr) -> io::Result<Info> {
-    let found = ask(dir, name)?;
-    let mounted = is_mount(&found);
-    let info = info_of(&found);
-    Ok(Info { link: info.link || mounted, mounted, ..info })
+    ask(dir, name).map(|found| child_of(&found))
 }
 
-fn is_mount(found: &libc::statx) -> bool {
+fn child_of(found: &libc::statx) -> Info {
+    let mounted = is_mount(found);
+    let info = info_of(found);
+    Info { link: info.link || mounted, mounted, ..info }
+}
+
+pub(crate) fn is_mount(found: &libc::statx) -> bool {
     found.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0
 }
 
@@ -194,12 +200,12 @@ pub(crate) fn list(dir: &Handle, _: &Volume, each: &mut dyn FnMut(&OsStr, Option
 
 /// A file as it is now, right before it is removed.
 pub(crate) fn look(parent: &Handle, name: &OsStr) -> io::Result<(File, Info)> {
-    child_info(parent.as_raw_fd(), &child_name(name)?).map(|info| ((), info))
+    ask(parent.as_raw_fd(), &child_name(name)?).map(|found| (file_id(&found), child_of(&found)))
 }
 
-/// Where the file is now, by its handle.
-pub(crate) fn path_of(parent: &Handle, name: &OsStr, _: File) -> io::Result<PathBuf> {
-    real_path(&open_below(parent, &child_name(name)?, libc::O_PATH)?)
+/// Tells a file apart from all others. The names it has share this.
+pub(crate) fn id(file: &File) -> Option<FileId> {
+    Some(*file)
 }
 
 pub(crate) fn delete_file(parent: &Handle, name: &OsStr, _: File) -> io::Result<()> {
@@ -211,7 +217,7 @@ pub(crate) fn delete_folder(parent: &Handle, name: &OsStr, _: Handle) -> io::Res
     unlink(parent, name, libc::AT_REMOVEDIR)
 }
 
-fn unlink(parent: &Handle, name: &OsStr, flags: i32) -> io::Result<()> {
+pub(crate) fn unlink(parent: &Handle, name: &OsStr, flags: i32) -> io::Result<()> {
     let name = child_name(name)?;
     // SAFETY: `name` ends with NUL and lives through the call, the folder is open
     if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } == 0 {
@@ -234,18 +240,44 @@ pub(crate) fn delete_place(place: Handle) -> io::Result<()> {
     delete_folder(&parent, name, place)
 }
 
-/// Removal holds a folder open for every level. Many systems allow a program 1024 handles and more on request, so
-/// that old programs keep working. Asked for once, as the runtime of Go does.
-pub(crate) fn allow_many_handles() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // SAFETY: both calls get a valid struct. When they fail, the limit stays as it is
-        unsafe {
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
-                limit.rlim_cur = limit.rlim_max;
-                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
-            }
+/// How many of these there are, and the limit from before the first one.
+static MANY: Mutex<(usize, libc::rlim_t)> = Mutex::new((0, 0));
+
+/// As long as one of these lives, the program may open as many handles as it is allowed at all.
+pub(crate) struct ManyHandles(());
+
+/// Going through a tree holds folders open on every level. Many systems allow a program 1024 handles and more on
+/// request, so that old programs keep working. The limit is put back afterwards: programs started later inherit it,
+/// and old ones become slow or fail with a high one.
+pub(crate) fn many_handles() -> ManyHandles {
+    let mut many = lock(&MANY);
+    many.0 += 1;
+    if many.0 == 1 {
+        limit(|now| {
+            many.1 = now.rlim_cur;
+            now.rlim_cur = now.rlim_max;
+        });
+    }
+    ManyHandles(())
+}
+
+impl Drop for ManyHandles {
+    fn drop(&mut self) {
+        let mut many = lock(&MANY);
+        many.0 -= 1;
+        if many.0 == 0 {
+            limit(|now| now.rlim_cur = many.1.min(now.rlim_max));
         }
-    });
+    }
+}
+
+fn limit(change: impl FnOnce(&mut libc::rlimit)) {
+    let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls get a valid struct. When they fail, the limit stays as it is
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut now) == 0 {
+            change(&mut now);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &now);
+        }
+    }
 }

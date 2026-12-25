@@ -411,7 +411,8 @@ fn deeper_and_longer_than_any_path() {
     }
 }
 
-/// Where Windows itself ends, the rest is reported and nothing hangs.
+/// Where paths end on Windows, the numbers of the files go on: everything is counted, and all files go. Of the folders
+/// Windows refuses the one that crosses the line. That is reported, and it stays with those above it.
 #[cfg(windows)]
 #[test]
 fn deeper_than_windows() {
@@ -419,10 +420,38 @@ fn deeper_than_windows() {
     let [there, back] = deep(&dir, &"n".repeat(200), 200);
     let (sum, gone) = (measure(&dir, &GO), clean(&dir, &|_| true));
     fs::rename(there, back).unwrap();
-    assert_eq!((sum.files, sum.denied), (4, 1));
-    assert_eq!((gone.files, gone.skipped.len(), gone.skipped[0].why), (4, 1, Why::Failed));
+    assert_eq!((sum.files, sum.folders, sum.denied), (5, 204, 0));
+    assert_eq!((gone.files, gone.skipped.len(), gone.skipped[0].why), (5, 1, Why::Failed));
     let gone = clean(&dir, &|_| true);
-    assert_eq!((gone.files, gone.skipped.len()), (1, 0));
+    assert_eq!((gone.files, gone.skipped.len(), measure(&dir, &GO).folders), (0, 0, 0));
+}
+
+/// A deep tree with something left to do on every level keeps many folders open, more than a program gets at first.
+/// Afterwards the limit is what it was.
+#[cfg(unix)]
+#[test]
+fn more_open_folders_than_usual() {
+    let dir = scratch();
+    let mut path = dir.to_path_buf();
+    for _ in 0..1500 {
+        path.push("d");
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(path.with_file_name("e")).unwrap();
+    }
+    let limit = || {
+        let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: the struct is valid
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut now) }, 0);
+        now.rlim_cur
+    };
+    assert_eq!((measure(&dir, &GO).folders, measure(&dir, &GO).denied), (3002, 0));
+    let gone = clean(&dir, &|_| true);
+    assert_eq!((gone.folders, gone.skipped.len()), (3002, 0));
+    // Other tests raise it at the same time.
+    assert!((0..600).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        limit() < 10_000
+    }));
 }
 
 /// Links are never counted and never followed: the target outside the place survives.
@@ -516,18 +545,72 @@ fn swapped_links_during_removal_leave_outside_alone() {
     assert_eq!(measure(&outside, &GO).files, 3);
 }
 
-/// A file with two names takes up its bytes once, and frees them only when both are gone.
+/// A file with two names takes up its bytes once, and frees them only when both are gone. On every drive that has such
+/// files: not on FAT.
 #[test]
 fn hard_links_count_once() {
-    let (dir, outside) = (scratch(), scratch());
-    fs::hard_link(dir.join("a.log"), dir.join("sub/twin.log")).unwrap();
-    fs::hard_link(dir.join("sub/b.log"), outside.join("other.txt")).unwrap();
+    for base in places() {
+        let (dir, outside) = (scratch_in(&base), scratch_in(&base));
+        if fs::hard_link(dir.join("a.log"), dir.join("sub").join("twin.log")).is_err() {
+            continue;
+        }
+        fs::hard_link(dir.join("sub").join("b.log"), outside.join("other.txt")).unwrap();
+        let sum = measure(&dir, &GO);
+        assert_eq!((sum.files, sum.bytes), (4, 9), "{base:?}");
+        assert_eq!(tree::build(&dir, 1, &GO).sum, sum);
+        let gone = clean(&dir, &is_log);
+        assert_eq!((gone.files, gone.bytes), (3, 5), "b.log still has a name outside, {base:?}");
+        assert_eq!(fs::read(outside.join("other.txt")).unwrap(), b"123");
+    }
+}
+
+/// When one name of a file goes, the system notes a change. The other name is not new because of that.
+#[test]
+fn hard_links_do_not_get_younger() {
+    let dir = scratch();
+    for n in 0..20 {
+        fs::hard_link(dir.join("a.log"), dir.join(format!("{n}.log"))).unwrap();
+    }
+    let touched = Mutex::new(0);
+    walk(&dir, &|e| {
+        let mut touched = touched.lock().unwrap();
+        *touched = e.touched().max(*touched);
+        Go::Into
+    });
+    let touched = touched.into_inner().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let gone = clean(&dir, &|e| !e.is_folder && e.touched() <= touched);
+    assert_eq!((gone.files, gone.bytes, gone.skipped.len()), (23, 9, 0));
+}
+
+/// What a file is long and what it takes up are two things.
+#[cfg(windows)]
+#[test]
+fn sparse_files_free_little() {
+    use std::os::windows::io::AsRawHandle;
+    let dir = scratch();
+    let file = fs::File::create(dir.join("sparse.log")).unwrap();
+    let mut len = 0;
+    // SAFETY: the file is open, nothing goes in or out
+    let ok = unsafe {
+        windows_sys::Win32::System::IO::DeviceIoControl(
+            file.as_raw_handle(),
+            windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0);
+    file.set_len(1 << 30).unwrap();
+    drop(file);
     let sum = measure(&dir, &GO);
-    assert_eq!((sum.files, sum.bytes), (4, 9));
-    assert_eq!(tree::build(&dir, 1, &GO).sum, sum);
-    let gone = clean(&dir, &is_log);
-    assert_eq!((gone.files, gone.bytes), (3, 5), "b.log still has a name outside");
-    assert_eq!(fs::read(outside.join("other.txt")).unwrap(), b"123");
+    let gone = clean(&dir, &|_| true);
+    assert_eq!((gone.bytes, gone.on_disk), (sum.bytes, sum.on_disk));
+    assert!(gone.bytes > 1 << 30 && gone.on_disk < 1 << 20);
 }
 
 /// Several threads must count exactly what one thread counts, and the tree must agree.
@@ -606,24 +689,68 @@ fn the_drive_of_the_temp_folder_is_listed() {
     assert!(drives.iter().any(|d| temp.starts_with(&d.root)), "{temp:?} {drives:?}");
 }
 
-/// Into the real recycle bin, and back out of it: only with `FILES_SYSTEM_TESTS=1`.
+/// Into the real recycle bin, and out of it again: only with `FILES_SYSTEM_TESTS=1`. On every kind of drive a file is in
+/// the bin afterwards, or it is still there and reported.
 #[test]
 fn files_go_into_the_recycle_bin() {
     if !system_tests() {
         return;
     }
-    let dir = scratch();
-    for i in 0..200 {
-        fs::write(dir.join("sub").join(format!("many{i}.log")), b"12").unwrap();
+    for base in places() {
+        let dir = scratch_in(&base);
+        for i in 0..200 {
+            fs::write(dir.join("sub").join(format!("many{i}.log")), b"12").unwrap();
+        }
+        read_only(&dir.join("a.log"), true);
+        let started = std::time::Instant::now();
+        let gone = remove(&open(&dir), &|e| e.is_folder || is_log(e), Way::Bin, &GO);
+        println!("{base:?}: {} files into the bin in {:?}", gone.files, started.elapsed());
+        assert!(dir.join("sub").join("keep.txt").exists());
+        let left = measure(&dir, &GO).files - 1;
+        assert_eq!((gone.files + left, gone.skipped.len() as u64), (202, left), "{base:?}: {:?}", gone.skipped.first());
+        assert_eq!(empty_from_bin(&open(&dir)), gone.files, "{base:?}");
+        // A share is the only place here without a bin.
+        assert_eq!(left, if base.to_string_lossy().starts_with(r"\\") { 202 } else { 0 }, "{:?}", gone.skipped.first());
     }
-    let gone = remove(&open(&dir), &|e| e.is_folder || is_log(e), Way::Bin, &GO);
-    assert_eq!((gone.files, gone.folders, gone.bytes), (202, 1, 408), "{:?}", gone.skipped);
-    assert!(dir.join("sub/keep.txt").exists());
-    let real = open(&dir).real().to_path_buf();
-    let mine: Vec<_> =
-        trash::os_limited::list().unwrap().into_iter().filter(|i| i.original_parent.starts_with(&real)).collect();
-    assert_eq!(mine.len(), 202);
-    trash::os_limited::purge_all(mine).unwrap();
+}
+
+/// Removes everything from the bins that came from the scratch folder, and says how many files that were.
+fn empty_from_bin(from: &Place) -> u64 {
+    let folder = from.real().file_name().unwrap().to_str().unwrap();
+    let mark = if cfg!(windows) { folder.encode_utf16().flat_map(u16::to_le_bytes).collect() } else { folder.into() };
+    let mark: Vec<u8> = mark;
+    let mut notes = Vec::new();
+    #[cfg(windows)]
+    for user in fs::read_dir(from.real().ancestors().last().unwrap().join("$Recycle.Bin")).into_iter().flatten() {
+        notes.extend(fs::read_dir(user.unwrap().path()).into_iter().flatten().map(|note| note.unwrap().path()));
+        notes.retain(|note| note.file_name().unwrap().to_str().unwrap().starts_with("$I"));
+    }
+    #[cfg(unix)]
+    for trash in from.real().ancestors().map(|top| {
+        // SAFETY: only returns a number
+        top.join(format!(".Trash-{}", unsafe { libc::geteuid() }))
+    }) {
+        let home = std::env::home_dir().unwrap().join(".local/share/Trash");
+        for trash in [trash, home] {
+            let found = fs::read_dir(trash.join("info")).into_iter().flatten();
+            notes.extend(found.map(|note| note.unwrap().path()));
+        }
+    }
+    notes.sort();
+    notes.dedup();
+    notes.retain(|note| fs::read(note).is_ok_and(|text| text.windows(mark.len()).any(|part| part == mark)));
+    for note in &notes {
+        let name = note.file_name().unwrap().to_str().unwrap();
+        let file = match name.strip_prefix("$I") {
+            Some(rest) => note.with_file_name(format!("$R{rest}")),
+            None => note.ancestors().nth(2).unwrap().join("files").join(name.strip_suffix(".trashinfo").unwrap()),
+        };
+        fs::remove_file(note).unwrap();
+        #[cfg(windows)]
+        read_only(&file, false);
+        fs::remove_file(file).unwrap();
+    }
+    notes.len() as u64
 }
 
 /// Files of a cloud folder are counted with what they take up here, never fetched and never removed.

@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use pool::{Start, lock, spread, threads};
 
+#[cfg_attr(windows, path = "bin_windows.rs")]
+#[cfg_attr(target_os = "linux", path = "bin_linux.rs")]
+mod bin;
 mod drives;
 mod pool;
 mod remove;
@@ -159,10 +162,10 @@ impl<'a> Entry<'a> {
 }
 
 /// Remembers files with several names (hard links), so that their bytes count once. For sums over `walk`, as
-/// `measure` does it. May be asked from several threads. Hard links are seen on Linux and on local NTFS drives.
+/// `measure` does it. May be asked from several threads. FAT and exFAT have no hard links.
 pub struct HardLinks {
     /// Split, because on Windows every file has to be asked about: a listing does not say how many names it has.
-    seen: [Mutex<HashSet<(u64, u64)>>; 64],
+    seen: [Mutex<HashSet<FileId>>; 64],
 }
 
 impl Default for HardLinks {
@@ -191,6 +194,9 @@ pub fn walk(folder: &Path, each: &(dyn Fn(&Entry) -> Go + Sync)) {
     crawl(folder, &AtomicBool::new(false), threads(), &|| (), &|_: &mut (), entry: &Entry| each(entry));
 }
 
+/// Volume and number: what the names of one file have in common.
+pub(crate) type FileId = (u64, u128);
+
 /// What the system says about one file or folder.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Info {
@@ -209,8 +215,8 @@ pub(crate) struct Info {
     pub modified: i64,
     /// See `Entry::touched`.
     pub touched: i64,
-    /// Volume and number of a file that has, or on Windows may have, more than one name.
-    pub file: Option<(u64, u64)>,
+    /// Only in a listing, of a file that has, or on Windows may have, more than one name.
+    pub file: Option<FileId>,
     /// How many names the file has. Zero when nobody said.
     pub names: u64,
 }
@@ -277,6 +283,7 @@ pub(crate) fn crawl<S: Send>(
             return vec![state];
         }
     };
+    let _many = sys::many_handles();
     let volume = sys::Volume::of(&root);
     let ids = AtomicU32::new(1);
     let root = Dir { path: folder.to_path_buf(), name: OsString::new(), from: From::Open(root), id: 0 };

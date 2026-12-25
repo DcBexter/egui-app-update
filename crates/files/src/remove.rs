@@ -7,8 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
+use crate::bin::Bin;
 use crate::pool::{Start, lock, spread, threads};
-use crate::{Entry, Info, open_plain, sys};
+use crate::{Entry, FileId, Info, open_plain, sys};
 
 /// Where removal may happen. The folder stays open as long as the place lives, and removal works from that handle.
 pub struct Place {
@@ -92,8 +93,11 @@ pub struct Gone {
     pub folders: u64,
     /// Links, whatever they led to.
     pub links: u64,
-    /// Bytes of the files that are gone. A file with several names (hard links) counts once all of them are.
+    /// How long the files were, and what they took up on the drive. A file with several names (hard links) counts once
+    /// all of them are gone. What went into the recycle bin counts too, although it takes up its place until the bin
+    /// is emptied.
     pub bytes: u64,
+    pub on_disk: u64,
     pub skipped: Vec<Skip>,
 }
 
@@ -128,7 +132,7 @@ pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, 
             return total;
         }
     };
-    sys::allow_many_handles();
+    let _many = sys::many_handles();
     let root = Node {
         handle: RwLock::new(Some(root)),
         path: place.real.clone(),
@@ -152,10 +156,14 @@ pub fn remove(place: &Place, which: &(dyn Fn(&Entry) -> bool + Sync), way: Way, 
         total.folders += part.folders;
         total.links += part.links;
         total.bytes += part.bytes;
+        total.on_disk += part.on_disk;
         total.skipped.extend(part.skipped);
     }
     let linked = job.linked.into_inner().unwrap_or_else(PoisonError::into_inner);
-    total.bytes += linked.values().filter(|file| file.gone >= file.names).map(|file| file.bytes).sum::<u64>();
+    for file in linked.values().filter(|file| file.gone >= file.names) {
+        total.bytes += file.bytes;
+        total.on_disk += file.on_disk;
+    }
     if stop.load(Ordering::Relaxed) {
         total.skipped.push(Skip { path: place.real.clone(), why: Why::Stopped });
     }
@@ -200,11 +208,14 @@ enum Work {
 /// So many files of one folder go to one thread at a time.
 const PART: usize = 128;
 
-/// A file with several names, some of them removed.
+/// A file with several names, seen before any of them was removed.
 struct Linked {
     names: u64,
     gone: u64,
     bytes: u64,
+    on_disk: u64,
+    /// When a name goes, the system says the file was touched. That was us, so the time from before counts.
+    touched: i64,
 }
 
 struct Job<'a> {
@@ -212,7 +223,7 @@ struct Job<'a> {
     way: Way,
     stop: &'a AtomicBool,
     deep: bool,
-    linked: Mutex<HashMap<(u64, u64), Linked>>,
+    linked: Mutex<HashMap<FileId, Linked>>,
 }
 
 impl Job<'_> {
@@ -306,17 +317,19 @@ impl Job<'_> {
     fn files(&self, node: &Node, names: &[OsString], gone: &mut Gone) {
         let guard = node.open();
         let Some(folder) = &*guard else { return };
+        let mut bin = None;
         for name in names {
             if self.stopped() {
                 return;
             }
-            let (file, info) = match sys::look(folder, name) {
+            let (file, mut info) = match sys::look(folder, name) {
                 Ok(found) => found,
                 Err(e) => {
                     gone.failed(&node.path, name, &e);
                     continue;
                 }
             };
+            let linked = self.linked(&file, &mut info);
             if info.enters() || !(self.which)(&Entry { last: true, ..Entry::new(&node.path, name, &info) }) {
                 continue;
             }
@@ -325,26 +338,47 @@ impl Job<'_> {
                 continue;
             }
             let done = match self.way {
-                Way::Bin if !info.link => recycle(&node.path.join(name), folder, name, file),
+                Way::Bin if !info.link => match bin.get_or_insert_with(|| Bin::open(folder, &node.path)) {
+                    Ok(bin) => bin.take(folder, name, file),
+                    Err(e) => {
+                        gone.skip(&node.path, name, why_of(e));
+                        continue;
+                    }
+                },
                 _ => sys::delete_file(folder, name, file),
             };
             match done {
                 Ok(()) if info.link => gone.links += 1,
                 Ok(()) => {
                     gone.files += 1;
-                    match info.file.filter(|_| info.names > 1) {
-                        Some(id) => {
-                            let mut linked = lock(&self.linked);
-                            let file = linked.entry(id).or_insert(Linked { names: 0, gone: 0, bytes: info.bytes });
-                            file.names = file.names.max(info.names);
-                            file.gone += 1;
+                    match linked.and_then(|id| lock(&self.linked).get_mut(&id).map(|file| file.gone += 1)) {
+                        Some(()) => {}
+                        None => {
+                            gone.bytes += info.bytes;
+                            gone.on_disk += info.on_disk;
                         }
-                        None => gone.bytes += info.bytes,
                     }
                 }
                 Err(e) => gone.failed(&node.path, name, &e),
             }
         }
+    }
+
+    /// Remembers a file with several names, and finds it again when a name of it is all that is left.
+    fn linked(&self, file: &sys::File, info: &mut Info) -> Option<FileId> {
+        let mut linked = lock(&self.linked);
+        if info.names < 2 && linked.is_empty() {
+            return None;
+        }
+        let id = sys::id(file)?;
+        if info.names > 1 {
+            let Info { names, bytes, on_disk, touched, .. } = *info;
+            linked.entry(id).or_insert(Linked { names, gone: 0, bytes, on_disk, touched });
+        }
+        linked.get(&id).map(|file| {
+            info.touched = info.touched.min(file.touched);
+            id
+        })
     }
 
     /// Marks one part of a folder done. After the last one the folder goes, if it is wanted and empty, and then its
@@ -376,24 +410,6 @@ fn keep(info: &Info) -> Option<Why> {
     } else {
         None
     }
-}
-
-/// The recycle bin takes nothing but a path. So the system is asked right before where the file just checked is now:
-/// when any folder on the way was moved or exchanged, that is another path, and the file stays.
-fn recycle(path: &Path, folder: &sys::Handle, name: &OsStr, file: sys::File) -> io::Result<()> {
-    if sys::path_of(folder, name, file)?.as_os_str() != path.as_os_str() {
-        return Err(io::Error::other("moved meanwhile"));
-    }
-    trash::delete(path).map_err(|e| match e {
-        // COPYENGINE_E_SHARING_VIOLATION_SRC, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION
-        trash::Error::Os { code, .. } if code as u32 == 0x8027_0027 => io::ErrorKind::ResourceBusy.into(),
-        trash::Error::Os { code, .. } if matches!(code as u32, 0x8027_0021 | 0x8027_0002) => {
-            io::ErrorKind::PermissionDenied.into()
-        }
-        #[cfg(target_os = "linux")]
-        trash::Error::FileSystem { source, .. } => source,
-        other => io::Error::other(other.to_string()),
-    })
 }
 
 fn why_of(e: &io::Error) -> Why {

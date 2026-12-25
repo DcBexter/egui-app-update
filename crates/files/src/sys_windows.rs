@@ -1,7 +1,7 @@
 //! Windows: folders are listed and changed through handles. Only the first folder is opened by its path. Every other
 //! folder and file is opened relative to the handle of its parent, itself and never what it may point to, so a link
 //! swapped in on the way cannot lead a call somewhere else. Paths may have the full 32,767 characters of Windows.
-//! What lies deeper, after a long folder was moved into another, no program can open: it is reported as unreadable.
+//! What lies deeper, after a long folder was moved into another, has no path any more and is reached by its number.
 //! Listing takes one call per 64 KiB of entries, which bring size, time, attributes and the kind of link along.
 
 use std::cell::RefCell;
@@ -17,9 +17,10 @@ use std::ptr::{null, null_mut};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_BASIC_INFORMATION, FILE_COMPRESSION_INFORMATION, FILE_DIRECTORY_FILE, FILE_FULL_DIR_INFORMATION,
-    FILE_INFORMATION_CLASS, FILE_INTERNAL_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL,
-    FILE_OPEN_REPARSE_POINT, FILE_STANDARD_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAttributeTagInformation,
-    FileBasicInformation, FileCompressionInformation, FileFullDirectoryInformation, FileIdFullDirectoryInformation,
+    FILE_ID_INFORMATION, FILE_INFORMATION_CLASS, FILE_INTERNAL_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_BY_FILE_ID, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_STANDARD_INFORMATION,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileAttributeTagInformation, FileBasicInformation, FileCompressionInformation,
+    FileFullDirectoryInformation, FileIdExtdDirectoryInformation, FileIdFullDirectoryInformation, FileIdInformation,
     FileInternalInformation, FileStandardInformation, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile,
 };
 use windows_sys::Win32::Foundation::{
@@ -47,7 +48,7 @@ use windows_sys::Win32::System::SystemServices::{
     IO_REPARSE_TAG_WCI, IO_REPARSE_TAG_WOF,
 };
 
-use crate::Info;
+use crate::{FileId, Info};
 
 /// An open folder.
 pub(crate) type Handle = OwnedHandle;
@@ -57,20 +58,35 @@ pub(crate) type File = OwnedHandle;
 
 const LIST: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
-/// The volume a listing is on.
+/// The volume a listing is on, as far as its files have numbers that tell them apart.
 #[derive(Default)]
-pub(crate) struct Volume {
-    /// Its number, when the numbers of its files tell them apart: on a local NTFS drive. FAT and exFAT have none, and
-    /// a share may lead to several drives of the other computer, whose numbers mean nothing to each other.
-    serial: Option<u64>,
+pub(crate) enum Volume {
+    /// FAT and exFAT, or nobody asked.
+    #[default]
+    Without,
+    Ntfs(u64),
+    /// ReFS: its numbers have 128 bits.
+    Refs(u64),
+    /// On another computer. A share may lead to several drives there, with the same numbers for different files.
+    Share,
 }
 
 impl Volume {
     pub(crate) fn of(handle: &Handle) -> Volume {
         let (mut name, mut serial) = ([0u16; 32], 0);
         let mut remote = FILE_REMOTE_PROTOCOL_INFO::default();
-        // SAFETY: the handle is open, all buffers live through the calls and have the sizes passed
-        let own = unsafe {
+        // SAFETY: the handle is open, both buffers live through the calls and have the sizes passed
+        unsafe {
+            // Only answered for files of another computer.
+            if GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                FileRemoteProtocolInfo,
+                (&raw mut remote).cast(),
+                size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+            ) != 0
+            {
+                return Volume::Share;
+            }
             GetVolumeInformationByHandleW(
                 handle.as_raw_handle(),
                 null_mut(),
@@ -80,18 +96,35 @@ impl Volume {
                 null_mut(),
                 name.as_mut_ptr(),
                 name.len() as u32,
-            ) != 0
-                // Only answered for files of another computer.
-                && GetFileInformationByHandleEx(
-                    handle.as_raw_handle(),
-                    FileRemoteProtocolInfo,
-                    (&raw mut remote).cast(),
-                    size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
-                ) == 0
-        };
-        let ntfs = name.starts_with(&[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0]);
-        Volume { serial: (own && ntfs).then_some(serial.into()) }
+            );
+        }
+        match String::from_utf16_lossy(&name).trim_end_matches('\0') {
+            "NTFS" => Volume::Ntfs(serial.into()),
+            "ReFS" => Volume::Refs(serial.into()),
+            _ => Volume::Without,
+        }
     }
+
+    /// The way of listing that brings the numbers along.
+    fn class(&self) -> FILE_INFORMATION_CLASS {
+        if matches!(self, Volume::Refs(_)) { FileIdExtdDirectoryInformation } else { FileIdFullDirectoryInformation }
+    }
+
+    /// What tells a file apart from all others.
+    fn file(&self, number: u128, size: i64, written: i64) -> Option<FileId> {
+        match self {
+            Volume::Ntfs(serial) | Volume::Refs(serial) => Some((*serial, number)),
+            Volume::Share => shared_id(number, size, written),
+            Volume::Without => None,
+        }
+    }
+}
+
+/// Without knowing the drive: the same number is the same file only with the same size and time. Two names of one file
+/// always have them. Zero and all ones stand for no number.
+fn shared_id(number: u128, size: i64, written: i64) -> Option<FileId> {
+    let known = !matches!(number, 0 | u128::MAX) && number != u64::MAX.into();
+    known.then_some(((size as u64).rotate_left(32) ^ written as u64, number))
 }
 
 /// Opens a folder by its path, only to be asked about and to start from. A link as the last part is opened itself.
@@ -119,7 +152,36 @@ fn open_child(parent: &Handle, name: &OsStr, access: u32, options: u32) -> io::R
     if text.is_empty() || is_dot(&text) || text.iter().any(|c| matches!(c, 0x5c | 0x2f | 0x3a)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a plain name"));
     }
-    open_wide(parent, &text, access, options)
+    match open_wide(parent, &text, access, options) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidFilename => open_by_number(parent, &text, access, options),
+        opened => opened,
+    }
+}
+
+/// Opens a child whose whole path is longer than Windows allows. Opened by its number it has none, and what lies in it
+/// opens as usual. Only the child itself can neither be moved nor removed like that.
+///
+/// A number alone would also lead somewhere else. So the folder is asked once more afterwards whether the child was
+/// still in it.
+fn open_by_number(parent: &Handle, name: &[u16], access: u32, options: u32) -> io::Result<Handle> {
+    let number = number_of(parent, name)?;
+    let text = [0, 16, 32, 48].map(|bits| (number >> bits) as u16);
+    let child = open_wide(parent, &text, access, options | FILE_OPEN_BY_FILE_ID)?;
+    if number_of(parent, name)? == number { Ok(child) } else { Err(io::ErrorKind::NotFound.into()) }
+}
+
+/// The number of a child, from the listing of its folder.
+fn number_of(parent: &Handle, name: &[u16]) -> io::Result<u64> {
+    let mut found = None;
+    let class = FileIdFullDirectoryInformation;
+    let listed = batches(&reopen(parent)?, &mut vec![0; BUFFER], class, &mut |_, this, rest| {
+        if this == name {
+            found = Some(rest[9]);
+        }
+        found.is_none()
+    });
+    listed.map_err(|(Failed::First(e) | Failed::Later(e))| e)?;
+    found.ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 /// Opens `text` relative to `parent`, or `parent` itself when it is empty. Never follows a link, never fetches
@@ -199,12 +261,24 @@ pub(crate) fn info(handle: &Handle) -> io::Result<Info> {
     times(&mut info, [basic.LastWriteTime, basic.CreationTime, basic.ChangeTime]);
     info.mounted = tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT && is_mount(handle);
     info.names = standard.NumberOfLinks.into();
-    if info.names > 1 && !info.folder {
-        let mut id = FILE_INTERNAL_INFORMATION::default();
-        query(handle, FileInternalInformation, &mut id)?;
-        info.file = Some((0, id.IndexNumber as u64));
+    if basic.FileAttributes & PACKED != 0 {
+        info.on_disk = packed_size(handle).unwrap_or(info.on_disk);
     }
     Ok(info)
+}
+
+/// Tells an open file apart from all others. The names it has share this.
+pub(crate) fn id(file: &File) -> Option<FileId> {
+    let (mut basic, mut standard) = (FILE_BASIC_INFORMATION::default(), FILE_STANDARD_INFORMATION::default());
+    query(file, FileBasicInformation, &mut basic).ok()?;
+    query(file, FileStandardInformation, &mut standard).ok()?;
+    let mut long = FILE_ID_INFORMATION::default();
+    let mut short = FILE_INTERNAL_INFORMATION::default();
+    let number = match query(file, FileIdInformation, &mut long) {
+        Ok(()) => u128::from_le_bytes(long.FileId.Identifier),
+        Err(_) => query(file, FileInternalInformation, &mut short).map(|()| short.IndexNumber as u64).ok()?.into(),
+    };
+    shared_id(number, standard.EndOfFile, basic.LastWriteTime)
 }
 
 /// Attributes and the kind of reparse point, in our words.
@@ -345,9 +419,9 @@ pub(crate) fn list(
     // Taken out, not borrowed: `each` is the caller's code and may list something itself.
     let mut buf = BUF.take();
     buf.resize(BUFFER, 0);
-    let listed = match batches(dir, &mut buf, FileIdFullDirectoryInformation, volume, each) {
+    let listed = match entries(dir, &mut buf, volume.class(), volume, each) {
         // Not every file system knows this way of listing. Asked without the numbers of the files, all do.
-        Err(Failed::First(_)) => batches(dir, &mut buf, FileFullDirectoryInformation, volume, each),
+        Err(Failed::First(_)) => entries(dir, &mut buf, FileFullDirectoryInformation, &Volume::Without, each),
         other => other,
     };
     BUF.set(buf);
@@ -360,18 +434,51 @@ enum Failed {
     Later(io::Error),
 }
 
-/// One call per batch, until Windows says there is no more.
-fn batches(
+/// Lists in one way, in our words.
+fn entries(
     dir: &Handle,
     buf: &mut [u64],
     class: FILE_INFORMATION_CLASS,
     volume: &Volume,
     each: &mut dyn FnMut(&OsStr, Option<&Info>) -> bool,
 ) -> Result<(), Failed> {
-    let mut first = true;
     // Reused for every name: most are valid UTF-16 and need no memory of their own.
     let mut text = String::new();
     let mut exact = OsString::new();
+    batches(dir, buf, class, &mut |entry, name, rest| {
+        let long = class == FileIdExtdDirectoryInformation;
+        // The kind of link: in a field of its own, or in place of the size of something links do not have.
+        let tag = if long { (rest[8] >> 32) as u32 } else { entry.EaSize };
+        let mut info = facts(entry.FileAttributes, tag, entry.EndOfFile, entry.AllocationSize);
+        times(&mut info, [entry.LastWriteTime, entry.CreationTime, entry.ChangeTime]);
+        let shown = name_of(name, &mut text, &mut exact);
+        if !info.folder && !info.link {
+            // Of compressed and sparse files the listing does not say what they really take up.
+            if entry.FileAttributes & PACKED != 0 {
+                info.on_disk = open_child(dir, shown, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_NON_DIRECTORY_FILE)
+                    .ok()
+                    .and_then(|file| packed_size(&file))
+                    .unwrap_or(info.on_disk);
+            }
+            if class != FileFullDirectoryInformation {
+                let high = if long { u128::from(rest[10]) << 64 } else { 0 };
+                info.file = volume.file(high | u128::from(rest[9]), entry.EndOfFile, entry.LastWriteTime);
+            }
+        }
+        each(shown, Some(&info))
+    })
+}
+
+/// One call per batch, until Windows says there is no more. `each` gets every entry with its name and the memory it
+/// lies in, and returns whether to go on.
+#[allow(clippy::type_complexity)]
+fn batches(
+    dir: &Handle,
+    buf: &mut [u64],
+    class: FILE_INFORMATION_CLASS,
+    each: &mut dyn FnMut(&FILE_FULL_DIR_INFORMATION, &[u16], &[u64]) -> bool,
+) -> Result<(), Failed> {
+    let mut first = true;
     loop {
         let mut io = IO_STATUS_BLOCK::default();
         // SAFETY: the buffer is aligned to eight bytes and has the length passed, the handle is open for listing
@@ -403,22 +510,8 @@ fn batches(
             let Some((entry, name, next)) = entry(rest, class) else {
                 return Err(Failed::Later(io::ErrorKind::InvalidData.into()));
             };
-            if !is_dot(name) {
-                let mut info = facts(entry.FileAttributes, entry.EaSize, entry.EndOfFile, entry.AllocationSize);
-                times(&mut info, [entry.LastWriteTime, entry.CreationTime, entry.ChangeTime]);
-                let shown = name_of(name, &mut text, &mut exact);
-                if !info.folder && !info.link {
-                    // Of compressed and sparse files the listing does not say what they really take up.
-                    if entry.FileAttributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
-                        info.on_disk = packed_size(dir, shown).unwrap_or(info.on_disk);
-                    }
-                    if class == FileIdFullDirectoryInformation {
-                        info.file = volume.serial.map(|serial| (serial, rest[9]));
-                    }
-                }
-                if !each(shown, Some(&info)) {
-                    return Ok(());
-                }
+            if !is_dot(name) && !each(&entry, name, rest) {
+                return Ok(());
             }
             match next {
                 Some(next) => rest = next,
@@ -431,13 +524,16 @@ fn batches(
 /// The first entry in `rest`, its name, and what follows. `None` when the entry does not fit in there, which no file
 /// system should do.
 ///
-/// Both ways of listing start alike. The one with numbers has the number of the file at byte 72 and the name at 80,
-/// the other has the name at 68.
+/// All ways of listing start alike. Without numbers the name is at byte 68. The short number is at byte 72 and the name
+/// at 80. With the long number the kind of link is at byte 68, the number at 72 and the name at 88.
 #[allow(clippy::type_complexity)]
 fn entry(rest: &[u64], class: FILE_INFORMATION_CLASS) -> Option<(FILE_FULL_DIR_INFORMATION, &[u16], Option<&[u64]>)> {
     const HEAD: usize = size_of::<FILE_FULL_DIR_INFORMATION>();
     let len = size_of_val(rest);
-    let name_at = if class == FileIdFullDirectoryInformation { 80 } else { 68 };
+    let name_at = [(FileIdExtdDirectoryInformation, 88), (FileIdFullDirectoryInformation, 80)]
+        .into_iter()
+        .find_map(|(with_number, at)| (with_number == class).then_some(at))
+        .unwrap_or(68);
     if len < HEAD.max(name_at) {
         return None;
     }
@@ -472,11 +568,13 @@ fn is_dot(name: &[u16]) -> bool {
     matches!(name, [0x2e] | [0x2e, 0x2e])
 }
 
+/// Files with one of these take up less than they are long.
+const PACKED: u32 = FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE;
+
 /// What a compressed or sparse file really takes up. Asking does not fetch anything.
-fn packed_size(dir: &Handle, name: &OsStr) -> Option<u64> {
-    let file = open_child(dir, name, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_NON_DIRECTORY_FILE).ok()?;
+fn packed_size(file: &Handle) -> Option<u64> {
     let mut packed = FILE_COMPRESSION_INFORMATION::default();
-    query(&file, FileCompressionInformation, &mut packed).ok()?;
+    query(file, FileCompressionInformation, &mut packed).ok()?;
     Some(packed.CompressedFileSize.max(0) as u64)
 }
 
@@ -487,9 +585,10 @@ pub(crate) fn look(parent: &Handle, name: &OsStr) -> io::Result<(File, Info)> {
     Ok((file, info))
 }
 
-/// Where the file is now, by its handle.
-pub(crate) fn path_of(_: &Handle, _: &OsStr, file: File) -> io::Result<PathBuf> {
-    real_path(&file)
+/// The same file, open in a way that lets others move or remove it. As long as it is open, Windows moves none of the
+/// folders it lies in, so its path leads there and nowhere else.
+pub(crate) fn hold(file: File) -> io::Result<Handle> {
+    open_wide(&file, &[], FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0)
 }
 
 pub(crate) fn delete_file(_: &Handle, _: &OsStr, file: File) -> io::Result<()> {
@@ -556,15 +655,19 @@ fn set<T>(handle: &Handle, class: FILE_INFO_BY_HANDLE_CLASS, value: &T) -> io::R
 }
 
 /// Windows has no limit worth raising.
-pub(crate) fn allow_many_handles() {}
+pub(crate) struct ManyHandles;
+
+pub(crate) fn many_handles() -> ManyHandles {
+    ManyHandles
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Both ways of listing say the same. The second one is for file systems that do not know the first.
+    /// All ways of listing say the same. The last one is for file systems that do not know the others.
     #[test]
-    fn both_ways_of_listing() {
+    fn all_ways_of_listing() {
         let dir = open_path(&std::env::temp_dir()).and_then(|dir| reopen(&dir)).unwrap();
         let listed = |class| {
             let mut found = Vec::new();
@@ -573,15 +676,16 @@ mod tests {
                 found.push((name.to_os_string(), info.unwrap().folder));
                 true
             };
-            assert!(batches(&dir, &mut buf, class, &Volume::default(), each).is_ok());
+            assert!(entries(&dir, &mut buf, class, &Volume::default(), each).is_ok());
             found
         };
         // Other tests create and remove folders there meanwhile, so only what is not theirs is compared.
         let stable = |list: Vec<(OsString, bool)>| {
             list.into_iter().filter(|(name, _)| !name.to_string_lossy().starts_with("files-test")).collect::<Vec<_>>()
         };
-        let (one, two) = (FileIdFullDirectoryInformation, FileFullDirectoryInformation);
-        assert!((0..20).any(|_| stable(listed(one)) == stable(listed(two))));
+        for class in [FileIdFullDirectoryInformation, FileIdExtdDirectoryInformation] {
+            assert!((0..20).any(|_| stable(listed(class)) == stable(listed(FileFullDirectoryInformation))));
+        }
     }
 
     /// What does not fit into the buffer is refused, not read.
@@ -617,7 +721,12 @@ mod tests {
         assert_eq!(of(0, 0), (true, false, false), "unknown");
         assert_eq!(of(0, 0x9000_601A), (false, true, false), "OneDrive, content is here");
         assert_eq!(of(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 0x9000_601A), (false, true, true), "OneDrive, it is not");
+        assert_eq!(of(0, 0x44), (false, true, false), "a storage program that is not from Microsoft");
         assert_eq!(of(0, IO_REPARSE_TAG_WOF), (false, false, false), "compressed by Windows");
+        assert_eq!(of(0, IO_REPARSE_TAG_APPEXECLINK), (false, false, false), "starts an app from the store");
+        for (tag, special) in [(0x8000_0023, true), (0x8000_0024, true), (0x8000_7777, true), (0x9000_601A, false)] {
+            assert_eq!(facts(FILE_ATTRIBUTE_REPARSE_POINT, tag, 0, 0).special, special, "socket, pipe, unknown, cloud");
+        }
     }
 
     #[test]

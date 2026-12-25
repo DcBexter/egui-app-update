@@ -36,13 +36,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Laufwerke, die sich anders verhalten als die des Rechners: FAT32, exFAT und eine Freigabe für files
+      # Laufwerke, die sich anders verhalten als die des Rechners: FAT32, exFAT, ReFS und eine Freigabe für files
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          foreach ($art in @{ fs = 'fat32'; buchstabe = 'R' }, @{ fs = 'exfat'; buchstabe = 'S' }) {
+          foreach ($art in @{ fs = 'fat32'; mb = 300; buchstabe = 'R' }, @{ fs = 'exfat'; mb = 300; buchstabe = 'S' }, @{ fs = 'refs'; mb = 20000; buchstabe = 'T' }) {
             @(
-              "create vdisk file=$env:RUNNER_TEMP\$($art.fs).vhdx maximum=300 type=expandable"
+              "create vdisk file=$env:RUNNER_TEMP\$($art.fs).vhdx maximum=$($art.mb) type=expandable"
               'attach vdisk'
               'create partition primary'
               "format fs=$($art.fs) quick"
@@ -51,8 +51,8 @@ jobs:
             if ($LASTEXITCODE) { exit 1 }
           }
           $freigabe = "\\localhost\$($env:RUNNER_TEMP -replace ':', '$$')"
-          Get-Item R:\, S:\, $freigabe -ErrorAction Stop
-          "FILES_TEST_PLACES=R:\;S:\;$freigabe" >> $env:GITHUB_ENV
+          Get-Item R:\, S:\, T:\, $freigabe -ErrorAction Stop
+          "FILES_TEST_PLACES=R:\;S:\;T:\;$freigabe" >> $env:GITHUB_ENV
       - if: runner.os == 'Linux'
         run: |
           truncate -s 100M "$RUNNER_TEMP/fat32"
