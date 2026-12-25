@@ -62,6 +62,17 @@ jobs:
       - uses: $/ablauf/pruefen
       # ohne Features bindet das Crate nichts ein
       - run: cargo clippy --locked -p rust-bausteine --all-features -- -D warnings
+      # echte Setups mit installer/basis.iss: Update ohne Fragen, neue Option, Abbruch
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 10
+        run: ablauf/test_setup.ps1
+      - if: runner.os == 'Windows' && !cancelled() && env.SETUP_BILDER
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: setup-bilder
+          path: ${{ env.SETUP_BILDER }}
+          retention-days: 7
 
   skripte:
     name: Skripte

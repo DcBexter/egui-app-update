@@ -189,6 +189,12 @@ jobs:
           if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $env:VERSION) { throw 'Nicht genau ein Eintrag mit der neuen Version' }
           $exe = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) "$env:NAME.lnk")).TargetPath
           if ((Get-FileHash $exe).Hash -ne (Get-FileHash "dist\$env:DATEI.exe").Hash) { throw 'Noch das alte Programm' }
+          # so startet es die Update-Funktion: Nach allem hat es schon einmal gefragt, also muss es ohne Klick durchlaufen
+          $setup = Start-Process "dist\$env:DATEI-Setup.exe" '/UPDATE=1 /CURRENTUSER' -PassThru
+          $null = $setup.Handle
+          if (!$setup.WaitForExit(90000)) { throw 'Das Update wartet auf jemanden' }
+          if ($setup.ExitCode) { throw "Update: $($setup.ExitCode)" }
+          Get-ChildItem $dir -Recurse -Include *.exe.alt, *.dll.alt | Remove-Item # macht sonst das Programm nach dem Start
           & $own installiert $dir
           Start-Process $entries[0].UninstallString.Trim('"') '/VERYSILENT /SUPPRESSMSGBOXES' -Wait
           for ($i = 0; $i -lt 20 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
