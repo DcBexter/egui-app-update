@@ -27,6 +27,21 @@ for skip in &gone.skipped {
 
 `measure`, `walk` und `remove` arbeiten mit mehreren Threads, sobald es sich lohnt. `stop` beendet sie vorzeitig.
 
+Ein Ordner geht auch als Ganzes in den Papierkorb, wenn alles darin gehen darf. Sonst passiert nichts, und das Programm bekommt den Ort zurück:
+
+```rust
+match Place::open_if(folder, &may_go)?.into_bin(&which, &stop) {
+    Ok(gone) => println!("{} Dateien, ein Eintrag im Papierkorb", gone.files),
+    Err(stays) => drop(files::remove(&stays.place, &which, Way::Bin, &stop)), // wie bisher einzeln, Grund in `stays.why`
+}
+```
+
+## Threads
+
+Alle Aufrufe im Programm teilen sich höchstens 23 Threads. Sie entstehen beim ersten Bedarf, bleiben und schlafen, solange nichts zu tun ist. Der aufrufende Thread arbeitet immer selbst mit und wartet nie auf einen freien. Deshalb kann `each` oder `which` selbst wieder etwas aus diesem Baustein aufrufen, und mehrere Aufrufe stören sich nicht. Eine Panik darin erreicht den Aufrufer, die Threads arbeiten weiter. Der Papierkorb von Windows hat zwei eigene Threads.
+
+`map(&liste, &|eintrag| …)` verteilt eigene Arbeit auf dieselben Threads und liefert die Antworten in der Reihenfolge der Liste. Die Einträge dürfen nicht aufeinander warten.
+
 ## Messen und durchsuchen
 
 - **Verknüpfungen** meldet `walk` mit `is_link` und geht nicht hinein. Dazu zählen Junctions und Ordner, in die ein anderes Laufwerk eingehängt ist: Gezählt wird immer nur ein Laufwerk.
@@ -40,7 +55,7 @@ for skip in &gone.skipped {
 
 ## Löschen
 
-- **Wo:** `Place::open_if` bekommt vom Programm gesagt, ob ein Ort erlaubt ist. Es nennt ihm den wirklichen Ort, vom System am geöffneten Ordner erfragt, den auch `real` liefert. Der Baustein kennt keine Ordner des Systems oder des Benutzers. Abgelehnt werden immer `..`, Verknüpfungen und ganze Laufwerke, auch in einem Ordner eingehängte.
+- **Wo:** `Place::open_if` bekommt vom Programm gesagt, ob ein Ort erlaubt ist. Es nennt ihm den wirklichen Ort, vom System am geöffneten Ordner erfragt, den auch `real` liefert. Der Baustein kennt keine Ordner des Systems oder des Benutzers. Abgelehnt werden immer `..`, Verknüpfungen und ganze Laufwerke, auch in einem Ordner eingehängte. Für Dateien direkt auf einem Laufwerk gibt es `open_flat_if`: Es nimmt auch dessen Wurzel an, `remove` geht dort aber in keinen Unterordner.
 - **Was:** `which` wird zu jeder Datei und jedem Ordner gefragt, zu Dateien direkt vor dem Löschen noch einmal. `last()` kennzeichnet die letzte Frage, zum Beispiel für eine Anzeige des Fortschritts. Ordner gehen nur, wenn sie dann leer sind. `flat` lässt Unterordner ganz aus, `remove_empty` entfernt am Ende den Ordner selbst.
 - **Verknüpfungen** gehen selbst, wenn `which` sie annimmt, nie ihr Ziel. Eingehängte Laufwerke bleiben immer.
 - **Schreibgeschütztes** geht mit, wenn `which` es annimmt. `readonly()` sagt es vorher.
@@ -50,6 +65,8 @@ for skip in &gone.skipped {
 - **Endgültig (`Way::ForGood`):** Jede Datei wird über den geöffneten Ordner erreicht, in dem sie liegt. Tauscht jemand unterwegs einen Ordner gegen eine Verknüpfung, führt das nirgendwohin.
 - **Papierkorb (`Way::Bin`) unter Windows:** Die Shell nimmt nur einen Pfad an. Die geprüfte Datei bleibt dabei geöffnet, so lange lässt Windows keinen Ordner auf dem Weg zu ihr verschieben. Wer im selben Ordner schreiben darf, könnte nur noch genau diese eine Datei austauschen. Deshalb wird danach geprüft, ob die geprüfte Datei im Papierkorb liegt. Wenn nicht, geht die andere an ihren Platz zurück, wie unter Linux, und der Fund steht in `skipped`. Was nicht in den Papierkorb passt oder wo es keinen gibt (Freigaben), bleibt liegen.
 - **Papierkorb unter Linux:** nach freedesktop.org, über die geöffneten Ordner: im Profil, wenn er auf demselben Laufwerk liegt, sonst `.Trash/<uid>` oder `.Trash-<uid>` an dessen Wurzel, nur als echter Ordner des Benutzers. Kopiert wird nie. Geht beides nicht, bleibt die Datei liegen.
+
+- **Ganze Ordner in den Papierkorb (`into_bin`):** ein Zug und ein Eintrag, samt leeren Ordnern und Verknüpfungen (nur sie selbst). `remove` legt dagegen jede Datei einzeln hinein, und Verknüpfungen und leere Ordner sind danach weg. `which` wird vorher zu jedem Eintrag einmal gefragt, `last()` ist dabei nie gesetzt. Lehnt es einen ab, oder würde `remove` einen liegen lassen (Cloud, Sockets, eingehängte Laufwerke, Gesperrtes), bleibt alles, wie es ist. Ebenso, wenn der Papierkorb den Ordner nicht nimmt. Endgültig gelöscht wird nie. Was ein Programm nach der Frage noch hineinlegt, geht mit in den Papierkorb. Der Ordner bleibt dabei geöffnet und wird danach verglichen wie eine einzelne Datei: Tauscht ihn jemand gegen eine Verknüpfung, bleiben beide. Lange Pfade in dem Ordner stören auch unter Windows nicht, nur sein eigener darf nicht länger als 259 Zeichen sein.
 
 ## Gut zu wissen
 

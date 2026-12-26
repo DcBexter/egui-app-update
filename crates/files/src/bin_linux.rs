@@ -14,16 +14,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::pool::{POOL, Pool};
 use crate::sys::{self, File, Handle, ask, child_name, file_id, open_below};
 
-/// Moving within a drive is quick, so as many as `pool` ever starts.
-pub(crate) const THREADS: usize = 64;
-
-/// Nothing has to be prepared.
-pub(crate) struct Ready;
-
-pub(crate) fn ready() -> Ready {
-    Ready
+/// Runs what puts files into the bin. Any thread can do that, and moving within a drive is quick.
+pub(crate) fn run(work: &(dyn Fn(&'static Pool) + Sync)) {
+    work(&POOL);
 }
 
 /// The way from one folder into the trash of its drive.
@@ -91,7 +87,7 @@ impl Bin {
         Ok(Bin { files, info, folder: folder.to_path_buf() })
     }
 
-    /// Moves a file of `folder` into the trash. `file` is the one that was checked.
+    /// Moves a file of `folder` into the trash, or a folder with all that is in it. `file` is the one that was checked.
     pub(crate) fn take(&self, folder: &Handle, name: &OsStr, file: File) -> io::Result<()> {
         let from = child_name(name)?;
         // Held open, because on FAT a file keeps its number only as long as somebody knows it.

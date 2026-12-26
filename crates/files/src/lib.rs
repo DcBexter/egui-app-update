@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use pool::{Start, lock, spread, threads};
+use pool::{POOL, lock, spread, threads};
 
 #[cfg_attr(windows, path = "bin_windows.rs")]
 #[cfg_attr(target_os = "linux", path = "bin_linux.rs")]
@@ -24,7 +24,8 @@ mod sys;
 pub mod tree;
 
 pub use drives::{Drive, Kind, drives};
-pub use remove::{Gone, Place, Skip, Way, Why, remove};
+pub use pool::map;
+pub use remove::{Gone, Place, Skip, Stays, Way, Why, remove};
 
 /// Totals of a folder.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -368,7 +369,7 @@ fn crawl_by<S: Send>(
     let _many = sys::many_handles();
     let job = Crawl { open, volume: sys::Volume::of(&root), ids: AtomicU32::new(1), stop };
     let root = Dir { path: folder.to_path_buf(), name: OsString::new(), from: From::Open(root), id: 0 };
-    spread(vec![root], stop, threads, Start::Here, init, &|dir: Dir, state: &mut S, found: &mut Vec<Dir>| {
+    spread(&POOL, vec![root], stop, threads, init, &|dir: Dir, state: &mut S, found: &mut Vec<Dir>| {
         read(&job, dir, state, each, found)
     })
 }
