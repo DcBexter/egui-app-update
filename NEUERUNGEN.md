@@ -1,3 +1,18 @@
+## Neu in 0.4.15
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.15
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- `files`: Alle Aufrufe teilen sich höchstens 23 Threads, die bleiben. Bisher entstanden für jeden größeren Ordner neue, und was andere Bibliotheken je Thread anlegen (etwa Grafiktreiber), blieb danach als Speicher belegt. Viele kleine Ordner nacheinander gehen deutlich schneller. `walk_with` nimmt mit dem aufrufenden Thread höchstens 24.
+- `files`: `map` verteilt eigene Arbeit auf dieselben Threads.
+- `files`: `Place::into_bin` legt einen Ordner als Ganzes in den Papierkorb, samt Verknüpfungen und leeren Ordnern, wenn das Programm jeden Eintrag darin freigibt. Sonst bleibt alles, wie es ist, und `Stays` nennt den Grund.
+- `files`: `Place::open_flat_if` nimmt für Dateien direkt darin auch die Wurzel eines Laufwerks an.
+
 ## Neu in 0.4.14
 
 - **Updates über das Setup:** Wurde das Programm in Windows mit dem Setup installiert, bringt ein Update jetzt alles mit, auch neue Menüpunkte und Verknüpfungen, und in den Windows-Einstellungen steht die richtige Version. Ihre Antworten von der ersten Installation gelten weiter. Gefragt wird nur, wenn eine Option neu dazukommt.
