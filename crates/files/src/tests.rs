@@ -1078,6 +1078,7 @@ fn folders_go_into_the_recycle_bin_as_a_whole() {
             assert_eq!((gone.bytes, gone.on_disk, gone.skipped.len()), (sum.bytes, sum.on_disk, 0), "{base:?}");
             assert!(!dir.exists() && entries.len() == 1, "{base:?}: {entries:?}");
             assert_eq!(content(&entries[0].1), before, "{base:?}");
+            read_only(&entries[0].1.join("sub/keep.txt"), false);
             fs::create_dir(&*dir).unwrap();
             assert_eq!(empty_from_bin(&open(&dir)), 1);
         }
@@ -1148,6 +1149,7 @@ fn swapped_links_on_the_way_into_the_bin() {
     }
     let (dir, outside) = (scratch(), scratch());
     let (sub, aside, inner) = (dir.join("sub"), dir.join("aside"), dir.join("sub/inner"));
+    let before = content(&outside);
     let done = AtomicBool::new(false);
     let mut went = 0;
     std::thread::scope(|scope| {
@@ -1176,7 +1178,10 @@ fn swapped_links_on_the_way_into_the_bin() {
     for (_, entry) in in_bin(open(&dir).real()) {
         assert!(!fs::symlink_metadata(&entry).unwrap().is_symlink(), "never the link in place of the folder");
     }
-    assert_eq!(measure(&outside, &GO).files, 3);
+    // `new.log` may have been written through the link, by the lines above.
+    let mut after = content(&outside);
+    after.retain(|(path, _)| path != Path::new("new.log"));
+    assert_eq!(after, before);
     empty_from_bin(&open(&dir));
     unlink(&inner);
 }
@@ -1187,6 +1192,7 @@ fn folders_too_large_for_the_bin_are_not_lost() {
     if !system_tests() {
         return;
     }
+    let mut stayed = Vec::new();
     for base in places().iter().skip(1) {
         let dir = scratch_in(base);
         for name in ["large", "sub/large"] {
@@ -1197,12 +1203,17 @@ fn folders_too_large_for_the_bin_are_not_lost() {
         let place = open(&dir);
         let real = place.real().to_path_buf();
         let done = place.into_bin(&|_| true, &GO);
-        println!("{base:?}: {:?}", done.as_ref().map_err(|stays| &stays.why));
+        if let Err(stays) = &done {
+            stayed.push((base.clone(), stays.why.clone()));
+        }
         let there = if done.is_ok() { in_bin(&real)[0].1.clone() } else { dir.to_path_buf() };
         assert_eq!(measure(&there, &GO).bytes, before.bytes, "{base:?}");
         let _ = fs::create_dir(&*dir);
         empty_from_bin(&open(&dir));
     }
+    // The one of FAT32 has 300 MB, and its bin a tenth of that.
+    let small = |(base, _): &(PathBuf, _)| base.starts_with(r"R:\");
+    assert!(!cfg!(windows) || stayed.iter().any(small), "{stayed:?}");
 }
 
 /// Files of a cloud folder are counted with what they take up here, never fetched and never removed.

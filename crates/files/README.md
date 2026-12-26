@@ -38,7 +38,7 @@ match Place::open_if(folder, &may_go)?.into_bin(&which, &stop) {
 
 ## Threads
 
-Alle Aufrufe im Programm teilen sich höchstens 15 Threads. Sie entstehen beim ersten Bedarf, bleiben und schlafen, solange nichts zu tun ist. Der aufrufende Thread arbeitet immer selbst mit und wartet nie auf einen freien. Deshalb kann `each` oder `which` selbst wieder etwas aus diesem Baustein aufrufen, und mehrere Aufrufe stören sich nicht. Eine Panik darin erreicht den Aufrufer, die Threads arbeiten weiter. Der Papierkorb von Windows hat zwei eigene Threads.
+Alle Aufrufe im Programm teilen sich höchstens 23 Threads. Sie entstehen beim ersten Bedarf, bleiben und schlafen, solange nichts zu tun ist. Der aufrufende Thread arbeitet immer selbst mit und wartet nie auf einen freien. Deshalb kann `each` oder `which` selbst wieder etwas aus diesem Baustein aufrufen, und mehrere Aufrufe stören sich nicht. Eine Panik darin erreicht den Aufrufer, die Threads arbeiten weiter. Der Papierkorb von Windows hat zwei eigene Threads.
 
 `map(&liste, &|eintrag| …)` verteilt eigene Arbeit auf dieselben Threads und liefert die Antworten in der Reihenfolge der Liste. Die Einträge dürfen nicht aufeinander warten.
 

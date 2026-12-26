@@ -14,7 +14,16 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The threads for everything here. Each calling thread works beside them.
-pub(crate) static POOL: Pool = Pool::new(15);
+///
+/// Measured under Windows on 16 cores with 32 threads, together with the calling one, in milliseconds. The first column
+/// is how it was before, with 32 new threads for each folder:
+///
+/// | folder                     | new ones | 8    | 16   | 24   | 32   |
+/// |----------------------------|----------|------|------|------|------|
+/// | 27,000 entries             | 21.2     | 32.0 | 23.4 | 21.7 | 21.2 |
+/// | 4,000 folders, 40 deep     | 23.6     | 39.1 | 25.0 | 22.5 | 21.5 |
+/// | the one of the system      | 1429     | 1651 | 1303 | 1404 | 1468 |
+pub(crate) static POOL: Pool = Pool::new(23);
 
 /// How many threads work on one call: one per core, at least four because reading waits, at most those of `POOL`.
 pub(crate) fn threads() -> usize {
