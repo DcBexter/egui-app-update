@@ -906,6 +906,7 @@ fn walks_within_walks() {
 /// However often something is called, the threads stay the same: each new one would have a number of its own.
 #[test]
 fn no_new_threads_for_each_call() {
+    const BINS: usize = 5;
     let dir = scratch();
     for i in 0..300 {
         fs::create_dir_all(dir.join(format!("d{i}/e"))).unwrap();
@@ -926,11 +927,13 @@ fn no_new_threads_for_each_call() {
             remove(&open(&dir), &which, way, &GO)
         };
         remove(Way::ForGood);
-        if round < 5 {
+        if round < BINS {
             remove(Way::Bin);
         }
     }
-    let (seen, most) = (lock(&seen).len(), 1 + pool::POOL.most + if cfg!(windows) { 2 } else { 0 });
+    // The two for the recycle bin of Windows. When other tests keep both busy, a call gets a thread of its own.
+    let for_bin = if cfg!(windows) { 2 + BINS } else { 0 };
+    let (seen, most) = (lock(&seen).len(), 1 + pool::POOL.most + for_bin);
     assert!((2..=most).contains(&seen), "{seen} threads, there may be {most}");
 }
 
